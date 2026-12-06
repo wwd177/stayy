@@ -6,10 +6,12 @@ import { svgIcon } from './icons';
 
 export function formatInlineMarkdown(escapedLine: string, ticketMap: Map<string, string> | null = null): string {
   const codeSlots: string[] = [];
-  let s = escapedLine.replace(/`([^`\n]+)`/g, (_, code: string) => {
-    const idx = codeSlots.push(`<code>${code}</code>`) - 1;
-    return `\x00C${idx}\x00`;
-  });
+  let s = String(escapedLine || '')
+    .replace(/\x00/g, '')
+    .replace(/`([^`\n]+)`/g, (_, code: string) => {
+      const idx = codeSlots.push(`<code>${code}</code>`) - 1;
+      return `\x00C${idx}\x00`;
+    });
   // Markdown images: /dl/ local media loads automatically; external https?:// renders a click-to-load gate
   // to block prompt-injection data exfiltration and passive IP/Referer leaks.
   s = s.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|\/dl\/)[^\s)]+)\)/g, (_, alt: string, url: string) => {
@@ -54,7 +56,10 @@ export function formatInlineMarkdown(escapedLine: string, ticketMap: Map<string,
     const idx = codeSlots.push(`<a href="${url}" target="_blank" rel="noopener">${label}</a>`) - 1;
     return `\x00C${idx}\x00`;
   });
-  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, prefix: string, url: string) => {
+    const idx = codeSlots.push(`<a href="${url}" target="_blank" rel="noopener">${url}</a>`) - 1;
+    return `${prefix}\x00C${idx}\x00`;
+  });
   s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
   s = s.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=[^\w*]|$)/g, '$1<em>$2</em>');

@@ -21,7 +21,14 @@ const WIN_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function isUncPath(p) {
-  return /^\\\\/.test(String(p || ''));
+  return /^[\\/]{2}/.test(String(p || ''));
+}
+
+function realpathNativeSafe(p) {
+  if (typeof fs.realpathSync.native === 'function') {
+    return fs.realpathSync.native(p);
+  }
+  return fs.realpathSync(p);
 }
 
 function normalizeForCompare(p) {
@@ -88,7 +95,7 @@ function resolveSafeWorkspacePath(workspaceDir, inputPath, { allowRoot = false, 
   if (!workspaceDir || isUncPath(workspaceDir) || !fs.existsSync(workspaceDir)) {
     throw new Error('当前会话未绑定有效的工作区目录');
   }
-  const realRoot = fs.realpathSync(workspaceDir);
+  const realRoot = realpathNativeSafe(workspaceDir);
 
   let rawInput = String(inputPath || '.').trim();
   if (!rawInput) rawInput = '.';
@@ -127,10 +134,16 @@ function resolveSafeWorkspacePath(workspaceDir, inputPath, { allowRoot = false, 
   }
 
   // Walk ancestor chain using lstatSync directly (catches dangling symlinks where existsSync returns false!)
+  // Also canonicalize on-disk casing via realpathSync.native for existing paths & existing parent dirs on Windows.
   const parts = relFromRoot ? relFromRoot.split(path.sep) : [];
-  let walk = realRoot;
+  let canonicalFullPath = realRoot;
+  let hitNonExistent = false;
   for (let i = 0; i < parts.length; i++) {
-    walk = path.join(walk, parts[i]);
+    if (hitNonExistent) {
+      canonicalFullPath = path.join(canonicalFullPath, parts[i]);
+      continue;
+    }
+    const walk = path.join(canonicalFullPath, parts[i]);
     let lst = null;
     try {
       lst = fs.lstatSync(walk);
@@ -139,6 +152,8 @@ function resolveSafeWorkspacePath(workspaceDir, inputPath, { allowRoot = false, 
         if (!forWrite && i === parts.length - 1) {
           throw new Error(`文件或目录不存在: ${relFromRoot.replace(/\\/g, '/')}`);
         }
+        hitNonExistent = true;
+        canonicalFullPath = walk;
         continue;
       }
       throw err;
@@ -146,16 +161,22 @@ function resolveSafeWorkspacePath(workspaceDir, inputPath, { allowRoot = false, 
     if (lst.isSymbolicLink()) {
       throw new Error(`安全沙箱拦截：禁止通过符号链接或目录联结读写文件 (${relFromRoot})`);
     }
-    const realWalk = fs.realpathSync(walk);
+    const realWalk = realpathNativeSafe(walk);
     if (!isInsideRoot(realRoot, realWalk)) {
       throw new Error(`安全沙箱拦截：目标真实路径超出工作区边界`);
     }
+    canonicalFullPath = realWalk;
   }
+
+  if (!isInsideRoot(realRoot, canonicalFullPath)) {
+    throw new Error(`安全沙箱拦截：目标真实路径超出工作区边界`);
+  }
+  const canonicalRel = relFromRoot ? path.relative(realRoot, canonicalFullPath).replace(/\\/g, '/') : '.';
 
   return {
     realRoot,
-    fullPath: candidate,
-    relPath: relFromRoot ? relFromRoot.replace(/\\/g, '/') : '.'
+    fullPath: canonicalFullPath,
+    relPath: canonicalRel || '.'
   };
 }
 
@@ -703,7 +724,7 @@ function getWorkspaceTreeForUi(workspaceDir, maxDepth = 4, maxTotal = 360) {
   if (!workspaceDir || isUncPath(workspaceDir) || !fs.existsSync(workspaceDir)) return [];
   let realRoot;
   try {
-    realRoot = fs.realpathSync(workspaceDir);
+    realRoot = realpathNativeSafe(workspaceDir);
   } catch (_) {
     return [];
   }

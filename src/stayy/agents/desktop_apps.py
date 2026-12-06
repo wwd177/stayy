@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -373,10 +374,15 @@ def discover_desktop_ai_apps(
 def launch_desktop_ai_app(
     app_id: str,
     registered_entry: dict[str, Any] | None,
+    *,
+    before_spawn: Callable[[], bool] | None = None,
+    spawn_guard: Callable[[Callable[[], Any]], tuple[bool, Any]] | None = None,
 ) -> tuple[bool, bool, str]:
     """Zero-trust launch or focus of a registered desktop AI executable (strictly zero args).
 
     Returns `(ok, focused, human_note)`.
+    `before_spawn` / `spawn_guard` allow callers to hold revocation locks strictly around the
+    authorization check & spawn instant, never across `tasklist` or focus polling `time.sleep`.
     """
     if not APP_ID_RE.match((app_id or "").strip()):
         return False, False, "非法的应用标识符"
@@ -402,25 +408,43 @@ def launch_desktop_ai_app(
         if cur_digest != snap_digest or (snap_size is not None and cur_size != int(snap_size)):
             return False, False, f"{registered_entry.get('name', app_id)} 程序内容自发现后发生变化，已拦截启动，请先刷新列表"
 
+    def _can_proceed() -> bool:
+        return True if before_spawn is None else bool(before_spawn())
+
+    def _run_spawn_guarded(fn: Callable[[], Any]) -> tuple[bool, Any]:
+        if spawn_guard is not None:
+            return spawn_guard(fn)
+        if not _can_proceed():
+            return False, None
+        return True, fn()
+
     stem = str(registered_entry.get("process_stem") or exe_path.stem)
     pnames = tuple(registered_entry.get("process_names") or (exe_path.name.lower(),))
     running_imgs = _running_process_names_win32()
     already_running = exe_path.name.lower() in running_imgs or any(pn in running_imgs for pn in pnames)
 
     if already_running:
+        if not _can_proceed():
+            return False, False, "配对已撤销，应用启动已拦截"
         focused = _focus_window_by_process_win32(stem)
         if focused:
             return True, True, f"已将「{registered_entry['name']}」置前到电脑屏幕，请在放大镜中操作"
         # App may be minimized to system tray without a visible HWND: wake single-instance window cleanly
         try:
-            subprocess.Popen(
-                [str(exe_path)],
-                cwd=str(exe_path.parent),
-                env=sanitized_subprocess_env(),
-                close_fds=True,
+            allowed_wake, _ = _run_spawn_guarded(
+                lambda: subprocess.Popen(
+                    [str(exe_path)],
+                    cwd=str(exe_path.parent),
+                    env=sanitized_subprocess_env(),
+                    close_fds=True,
+                )
             )
+            if not allowed_wake:
+                return False, False, "配对已撤销，应用启动已拦截"
             for _ in range(4):
                 time.sleep(0.25)
+                if not _can_proceed():
+                    return False, False, "配对已撤销，应用启动已拦截"
                 if _focus_window_by_process_win32(stem):
                     return True, True, f"已唤醒并将「{registered_entry['name']}」置前到电脑屏幕，请在放大镜中操作"
         except Exception:
@@ -428,18 +452,24 @@ def launch_desktop_ai_app(
         return True, False, f"「{registered_entry['name']}」已在运行但未能自动置前（已保持画面只读提示，请切屏核对）"
 
     try:
-        subprocess.Popen(
-            [str(exe_path)],
-            cwd=str(exe_path.parent),
-            env=sanitized_subprocess_env(),
-            close_fds=True,
+        allowed_start, _ = _run_spawn_guarded(
+            lambda: subprocess.Popen(
+                [str(exe_path)],
+                cwd=str(exe_path.parent),
+                env=sanitized_subprocess_env(),
+                close_fds=True,
+            )
         )
     except Exception as exc:
         return False, False, f"启动「{registered_entry['name']}」失败：{exc}"
+    if not allowed_start:
+        return False, False, "配对已撤销，应用启动已拦截"
 
     focused = False
     for _ in range(6):
         time.sleep(0.25)
+        if not _can_proceed():
+            break
         if _focus_window_by_process_win32(stem):
             focused = True
             break

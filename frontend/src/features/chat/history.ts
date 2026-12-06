@@ -471,7 +471,8 @@ export function renderHistoryBatch(
   hist: HistoryItem[],
   preserveScroll = false,
   allowDestructiveRebuild = true,
-  incomingWindowStart?: number
+  incomingWindowStart?: number,
+  incomingHasMore?: boolean
 ): void {
   const chatScroll = $('chatScroll');
   if (!chatScroll) return;
@@ -644,9 +645,16 @@ export function renderHistoryBatch(
   chatScroll.innerHTML = '';
   resetRenderedHistoryState();
   state.renderedHistoryConvKey = state.activeConvId ? convKey : '';
-  state.renderedHistoryHasMore = wantMore;
+  state.historyWindowStart = effectiveWinStart;
+  const resolvedHasMore =
+    typeof incomingHasMore === 'boolean'
+      ? incomingHasMore || effectiveWinStart > 0
+      : effectiveWinStart > 0 || Boolean(state.hasMoreHistory);
+  state.hasMoreHistory = resolvedHasMore;
+  const rebuildWantMore = Boolean(state.hasMoreHistory && state.activeConvId);
+  state.renderedHistoryHasMore = rebuildWantMore;
 
-  if (wantMore) {
+  if (rebuildWantMore) {
     const bar = document.createElement('div');
     bar.className = 'load-more-bar';
     const btn = document.createElement('button');
@@ -751,18 +759,26 @@ export function prependOlderHistoryBatch(
   (hist || []).forEach((h, idx) => {
     cacheHistoryMediaTickets(h);
     const rawId = h && h.id ? String(h.id) : `hist-abs-${state.historyWindowStart + idx}-${String((h && h.role) || 'msg')}`;
-    if (seenExisting.has(rawId)) return;
-    seenExisting.add(rawId);
-    const obj: HistoryItem = h && h.id === rawId ? h : Object.assign({}, h || { role: 'user' }, { id: rawId });
+    let nid = rawId;
+    if (seenExisting.has(nid)) {
+      const absIdx = state.historyWindowStart + idx;
+      nid = `${rawId}#${absIdx}`;
+      let dupSeq = 2;
+      while (seenExisting.has(nid)) {
+        nid = `${rawId}#${absIdx}_${dupSeq++}`;
+      }
+    }
+    seenExisting.add(nid);
+    const obj: HistoryItem = h && h.id === nid ? h : Object.assign({}, h || { role: 'user' }, { id: nid });
     const sig = computeHistoryItemSig(obj);
     if (obj.role === 'user') appendUserBubble(obj, false);
     else finalizeAssistantBubble(obj, false);
-    const rowEl = document.getElementById('row-' + rawId);
+    const rowEl = document.getElementById('row-' + nid);
     if (rowEl && rowEl.parentNode === chatScroll && anchorNode && rowEl !== anchorNode) {
       chatScroll.insertBefore(rowEl, anchorNode);
     }
-    prependedIds.push(rawId);
-    state.renderedMsgSigs.set(rawId, sig);
+    prependedIds.push(nid);
+    state.renderedMsgSigs.set(nid, sig);
   });
 
   if (prependedIds.length > 0) {

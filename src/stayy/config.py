@@ -32,6 +32,23 @@ def _parse_csv(value: str | None) -> tuple[str, ...]:
     return tuple(part.strip() for part in value.split(",") if part.strip())
 
 
+def _parse_local_llm_ports(value: str | None) -> tuple[int, ...]:
+    """Parse allowed loopback LLM ports; explicit none/off/false disables loopback LLM endpoints."""
+    if value is None:
+        return (11434, 1234)
+    cleaned = value.strip()
+    if not cleaned:
+        return (11434, 1234)
+    if cleaned.lower() in {"none", "off", "false", "0", "disabled"}:
+        return ()
+    ports = tuple(
+        int(p)
+        for p in _parse_csv(cleaned)
+        if p.isdigit() and 1 <= int(p) <= 65535
+    )
+    return ports or (11434, 1234)
+
+
 def resolve_agy_executable(configured: str) -> str:
     """Resolve agy binary path, checking common install locations on Windows / macOS / Linux."""
     configured = configured.strip() or "agy"
@@ -286,12 +303,7 @@ class BridgeConfig:
             stayy_frontend_v2=_parse_bool(_get("STAYY_FRONTEND_V2"), False),
             headless=_parse_bool(_get("STAYY_HEADLESS"), False),
             stayy_allow_agent_write=_parse_bool(_get("STAYY_ALLOW_AGENT_WRITE"), False),
-            stayy_allow_local_llm_ports=tuple(
-                int(p)
-                for p in _parse_csv(_get("STAYY_ALLOW_LOCAL_LLM_PORTS") or "11434,1234")
-                if p.isdigit() and 1 <= int(p) <= 65535
-            )
-            or (11434, 1234),
+            stayy_allow_local_llm_ports=_parse_local_llm_ports(_get("STAYY_ALLOW_LOCAL_LLM_PORTS")),
             deepseek_api_key=(_get("DEEPSEEK_API_KEY") or "").strip(),
             deepseek_base_url=(_get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com/v1").strip().rstrip("/"),
             deepseek_model=(_get("DEEPSEEK_MODEL") or "deepseek-chat").strip() or "deepseek-chat",

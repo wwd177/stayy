@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import os
 import shutil
 import sys
@@ -89,14 +90,15 @@ def _decode_proc_hex_addr(hex_ip: str) -> str:
             return raw
     if len(raw) == 32:
         try:
-            if raw == "0" * 32:
-                return "::"
-            if raw[:24] in {"0000000000000000FFFF0000", "00000000000000000000FFFF"}:
-                v4 = bytes.fromhex(raw[24:])
-                return ".".join(str(x) for x in reversed(v4))
-            return "::"
+            # /proc/net/tcp6 encodes IPv6 as four 32-bit little-endian words on x86_64/arm64 Linux hosts
+            raw_bytes = bytes.fromhex(raw)
+            v6_bytes = b"".join(raw_bytes[i : i + 4][::-1] for i in range(0, 16, 4))
+            addr = ipaddress.IPv6Address(v6_bytes)
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return addr.compressed
         except Exception:
-            return "::"
+            return raw
     return raw
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -293,10 +294,22 @@ class AgentRegistry:
     def desktop_app_entry(self, app_id: str) -> dict[str, Any] | None:
         return self._desktop_apps.get((app_id or "").strip().lower())
 
-    def launch_desktop_app(self, app_id: str) -> tuple[bool, bool, str]:
+    def launch_desktop_app(
+        self,
+        app_id: str,
+        *,
+        refresh_after: bool = True,
+        before_spawn: Callable[[], bool] | None = None,
+        spawn_guard: Callable[[Callable[[], Any]], tuple[bool, Any]] | None = None,
+    ) -> tuple[bool, bool, str]:
         entry = self.desktop_app_entry(app_id)
-        ok, focused, note = launch_desktop_ai_app(app_id, entry)
-        if ok:
+        ok, focused, note = launch_desktop_ai_app(
+            app_id,
+            entry,
+            before_spawn=before_spawn,
+            spawn_guard=spawn_guard,
+        )
+        if ok and refresh_after:
             self.refresh()
         return ok, focused, note
 

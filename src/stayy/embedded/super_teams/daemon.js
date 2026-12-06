@@ -72,7 +72,7 @@ async function main() {
   const cfg = await readBootstrapLineFromStdin();
   const hexKey = String(cfg?.vaultMasterKeyHex || '').trim();
   const bridgeToken = String(cfg?.bridgeToken || '').trim();
-  const dataDir = path.resolve(String(cfg?.dataDir || ''));
+  const rawDataDir = String(cfg?.dataDir || '').trim();
   const appRoot = path.resolve(String(cfg?.appRoot || path.resolve(__dirname, '..', '..', '..')));
   const pythonExe = String(cfg?.pythonExe || '').trim();
   const allowedWorkspaceRoots = Array.isArray(cfg?.allowedWorkspaceRoots) ? cfg.allowedWorkspaceRoots : [];
@@ -84,9 +84,10 @@ async function main() {
   if (bridgeToken.length < 16) {
     throw new Error('Invalid bridgeToken');
   }
-  if (!dataDir) {
+  if (!rawDataDir) {
     throw new Error('Missing dataDir');
   }
+  const dataDir = path.resolve(rawDataDir);
 
   const masterKeyBuf = Buffer.from(hexKey, 'hex');
   // Scrub bootstrap sensitive strings from memory references
@@ -99,7 +100,7 @@ async function main() {
   }
   globalThis.__stayyAllowedLocalLlmPorts = allowedLocalLlmPorts;
 
-  const store = new AppStore(appRoot, dataDir, { masterKeyBuf });
+  const store = new AppStore(appRoot, dataDir, { masterKeyBuf, allowedWorkspaceRoots });
   let bridge = null;
   const emitEvent = (channel, payload) => {
     bridge?.broadcast(channel, payload);
@@ -131,6 +132,15 @@ async function main() {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    try {
+      const busyChatIds =
+        typeof orchestrator?.getBusyChatIds === 'function' ? orchestrator.getBusyChatIds() : [];
+      for (const cid of busyChatIds) {
+        try {
+          orchestrator.stopChat(cid);
+        } catch (_) {}
+      }
+    } catch (_) {}
     try {
       bridge?.close();
     } catch (_) {}

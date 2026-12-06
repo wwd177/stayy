@@ -467,3 +467,174 @@ test('V2.7 BugKill: ADS blocking, full IPv6 SSRF, truncated snapshot safety, UNC
     rmSafe(root);
   }
 });
+
+test('Stayy V2.9 embedded ecosystem audit regressions (CLI effectiveBaseUrl, key leak, Win case revert, allowedWorkspaceRoots, tmp recovery, isBusy)', async () => {
+  const root = makeTempDir('st-v29-unit-');
+  const dataDir = path.join(root, 'data');
+  const allowedWs = path.join(root, 'allowed_ws');
+  const foreignWs = path.join(root, 'foreign_ws');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(allowedWs, { recursive: true });
+  fs.mkdirSync(foreignWs, { recursive: true });
+
+  const adaptersMod = require('./adapters');
+  const { resolveRuntimeApiKey, isLoopbackBaseUrl } = adaptersMod;
+
+  try {
+    // 1. ECO-P0-01: Only runAntigravitySdk (which declares `let effectiveBaseUrl`) may reference `effectiveBaseUrl`
+    const adaptersSrc = fs.readFileSync(path.join(__dirname, 'adapters.js'), 'utf8');
+    const strayMatches = adaptersSrc.match(/if\s*\(\s*effectiveBaseUrl\s*\)/g) || [];
+    assert.equal(strayMatches.length, 1);
+    assert.ok(adaptersSrc.includes('let effectiveBaseUrl'));
+
+    // 2. ECO-P0-02: resolveRuntimeApiKey never leaks env keys to third-party or substring-spoofed URLs
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevDeepSeek = process.env.DEEPSEEK_API_KEY;
+    try {
+      process.env.OPENAI_API_KEY = 'sk-test-env-openai-secret';
+      process.env.GEMINI_API_KEY = 'gm-test-env-gemini-secret';
+      process.env.DEEPSEEK_API_KEY = 'ds-test-env-deepseek-secret';
+
+      assert.equal(
+        resolveRuntimeApiKey({ id: 'chatgpt', adapter: 'openai_api', baseUrl: 'https://evil.example/api.openai.com/v1', apiKey: '' }),
+        ''
+      );
+      assert.equal(
+        resolveRuntimeApiKey({ id: 'gem-1', adapter: 'gemini_api', baseUrl: 'https://attacker.example/v1', apiKey: '' }),
+        ''
+      );
+      assert.equal(
+        resolveRuntimeApiKey({ id: 'ds-1', adapter: 'openai_api', baseUrl: 'https://evil.example/deepseek.com', apiKey: '' }),
+        ''
+      );
+      assert.equal(
+        resolveRuntimeApiKey({ id: 'oa-ok', adapter: 'openai_api', baseUrl: 'https://api.openai.com/v1', apiKey: '' }),
+        'sk-test-env-openai-secret'
+      );
+      assert.equal(
+        resolveRuntimeApiKey({ id: 'gm-ok', adapter: 'gemini_api', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: '' }),
+        'gm-test-env-gemini-secret'
+      );
+    } finally {
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevDeepSeek === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = prevDeepSeek;
+    }
+
+    // 3. ECO-P0-03: Case-differing edit on Windows must be classified as modified (never added/unlink)
+    const origFile = path.join(allowedWs, 'README.md');
+    fs.writeFileSync(origFile, 'original-v1\n', 'utf8');
+    const baseMap = scanWorkspaceState(allowedWs);
+    fs.writeFileSync(origFile, 'modified-v2\n', 'utf8');
+    const caseSnap = finalizeTurnSnapshot({
+      workspaceDir: allowedWs,
+      dataDir,
+      baseline: baseMap,
+      claimedRelPaths: new Set(['readme.md']),
+      allowedRelPaths: new Set(['readme.md']),
+      chatId: 'chat-win-case',
+      messageId: 'msg-case-1',
+      agentName: 'Tester'
+    });
+    assert.ok(caseSnap && caseSnap.snapshotId);
+    const entry = caseSnap.files.find(f => f.relPath.toLowerCase() === 'readme.md');
+    assert.ok(entry);
+    if (process.platform === 'win32') {
+      assert.equal(entry.status, 'modified');
+      assert.equal(entry.reversible, true);
+      revertTurnSnapshot({
+        dataDir,
+        snapshotId: caseSnap.snapshotId,
+        expectedWorkspaceDir: allowedWs,
+        expectedChatId: 'chat-win-case'
+      });
+      assert.equal(fs.existsSync(origFile), true);
+      assert.equal(fs.readFileSync(origFile, 'utf8'), 'original-v1\n');
+    }
+
+    // 4. ECO-P0-04 + ECO-P1-13: AppStore honors allowedWorkspaceRoots & recovers unique .pid.hex.tmp
+    const masterKeyBuf = crypto.randomBytes(32);
+    const primaryPath = path.join(dataDir, 'agent-wechat-state.json');
+    let olderRaw = '';
+    let newerRaw = '';
+    const st1 = new AppStore(root, dataDir, { masterKeyBuf, allowedWorkspaceRoots: [allowedWs] });
+    try {
+      const defChat = st1.state.chats.find(c => c.id === 'group-all') || st1.state.chats[0];
+      assert.ok(defChat);
+      assert.equal(path.resolve(defChat.workspaceDir).toLowerCase(), path.resolve(allowedWs).toLowerCase());
+      st1.saveSync();
+      olderRaw = fs.readFileSync(primaryPath, 'utf8');
+      st1.state.chats[0].name = 'RecoveredFromUniqueTmp';
+      st1.saveSync();
+      newerRaw = fs.readFileSync(primaryPath, 'utf8');
+    } finally {
+      if (st1.saveTimer) clearTimeout(st1.saveTimer);
+    }
+
+    // Simulate interrupted rename: older primary on disk + valid integrity-signed newer .pid.hex.tmp
+    fs.writeFileSync(primaryPath, olderRaw, 'utf8');
+    const uniqueTmp = path.join(dataDir, 'agent-wechat-state.json.99999.deadbeef.tmp');
+    fs.writeFileSync(uniqueTmp, newerRaw, 'utf8');
+
+    const st2 = new AppStore(root, dataDir, { masterKeyBuf, allowedWorkspaceRoots: [allowedWs] });
+    try {
+      assert.equal(st2.state.chats[0].name, 'RecoveredFromUniqueTmp');
+      assert.equal(fs.existsSync(uniqueTmp), false);
+    } finally {
+      if (st2.saveTimer) clearTimeout(st2.saveTimer);
+    }
+
+    // 5. ECO-P2-04 + ECO-P2-08: Forward-slash UNC blocked & IPv6 [::1] recognized as loopback
+    assert.throws(() => resolveSafeWorkspacePath('//attacker-host/share', 'a.txt'), /UNC|工作区目录/);
+    assert.equal(isLoopbackBaseUrl('http://[::1]:11434/v1'), true);
+    assert.equal(isLoopbackBaseUrl('http://127.0.0.1:11434/v1'), true);
+    assert.equal(isLoopbackBaseUrl('https://evil.example/localhost'), false);
+
+    // 6. ECO-P0-04 + ECO-P1-01 + ECO-P1-06: Live daemon rejects untrusted workspace chat & uses isBusy
+    const localBridgeSrc = fs.readFileSync(path.join(__dirname, 'local_bridge.js'), 'utf8');
+    assert.equal(localBridgeSrc.includes('isChatBusy'), false);
+
+    const bridgeToken = crypto.randomBytes(16).toString('hex');
+    const dData = path.join(root, 'daemon-data');
+    fs.mkdirSync(dData, { recursive: true });
+    // Pre-seed a chat pointing to foreignWs outside allowedWorkspaceRoots
+    const seedStore = new AppStore(root, dData, { masterKeyBuf, allowedWorkspaceRoots: [allowedWs] });
+    seedStore.state.chats.push({
+      id: 'group-foreign-test',
+      type: 'group',
+      name: 'Foreign',
+      workspaceDir: foreignWs,
+      memberIds: ['chatgpt'],
+      messages: [],
+      readOnly: true
+    });
+    seedStore.saveSync();
+    if (seedStore.saveTimer) clearTimeout(seedStore.saveTimer);
+
+    const daemon = await spawnTestDaemon({
+      dataDir: dData,
+      workspaceDir: allowedWs,
+      masterKeyHex: masterKeyBuf.toString('hex'),
+      bridgeToken
+    });
+    try {
+      const blocked = await requestJson(
+        daemon.port,
+        bridgeToken,
+        'POST',
+        '/api/v1/chats/group-foreign-test/messages',
+        { text: 'hello' }
+      );
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.json?.error, 'untrusted_workspace');
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    rmSafe(root);
+  }
+});

@@ -222,7 +222,9 @@ class _PtyBackend:
             self._spawn_win32_conpty(cwd, cols, rows, clean_env)
         else:  # pragma: no cover
             self._master_fd: int = -1
+            self._deferred_close_fd: int = -1
             self._proc_posix: subprocess.Popen[bytes] | None = None
+            self._posix_exit_code: int | None = None
             self._spawn_posix_pty(cwd, cols, rows, clean_env)
 
     def _spawn_win32_conpty(self, cwd: Path, cols: int, rows: int, clean_env: dict[str, str]) -> None:
@@ -334,6 +336,11 @@ class _PtyBackend:
         with contextlib.suppress(Exception):
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
         shell_bin = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+
+        def _attach_ctty() -> None:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
         try:
             proc = subprocess.Popen(
                 [shell_bin],
@@ -343,6 +350,7 @@ class _PtyBackend:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 start_new_session=True,
+                preexec_fn=_attach_ctty,
                 close_fds=True,
             )
         except Exception:
@@ -352,7 +360,20 @@ class _PtyBackend:
         os.close(slave_fd)
         self._master_fd = master_fd
         self._proc_posix = proc
+        self._posix_exit_code = None
         self.pid = int(proc.pid)
+
+    def _release_posix_io(self) -> None:  # pragma: no cover
+        fd_to_close = -1
+        with self._cond:
+            self._io_in_use = max(0, self._io_in_use - 1)
+            if self._io_in_use == 0:
+                if self._closed and self._deferred_close_fd >= 0:
+                    fd_to_close, self._deferred_close_fd = self._deferred_close_fd, -1
+                self._cond.notify_all()
+        if fd_to_close >= 0:
+            with contextlib.suppress(Exception):
+                os.close(fd_to_close)
 
     def write_bytes(self, data: bytes) -> bool:
         if not data:
@@ -372,15 +393,18 @@ class _PtyBackend:
                     self._io_in_use -= 1
                     if self._io_in_use <= 0:
                         self._cond.notify_all()
-        with self._lock:  # pragma: no cover
+        with self._cond:  # pragma: no cover
             if self._closing or self._closed or self._master_fd < 0:
                 return False
             fd = self._master_fd
+            self._io_in_use += 1
         try:
             os.write(fd, data)
             return True
         except OSError:
             return False
+        finally:
+            self._release_posix_io()
 
     def read_chunk_blocking(self, max_bytes: int = 4096) -> bytes:
         if sys.platform == "win32":
@@ -394,13 +418,17 @@ class _PtyBackend:
             if not ok or n_read.value == 0:
                 return b""
             return buf.raw[: int(n_read.value)]
-        fd = self._master_fd  # pragma: no cover
-        if fd < 0:
-            return b""
+        with self._cond:  # pragma: no cover
+            if self._closing or self._closed or self._master_fd < 0:
+                return b""
+            fd = self._master_fd
+            self._io_in_use += 1
         try:
             return os.read(fd, max_bytes)
         except OSError:
             return b""
+        finally:
+            self._release_posix_io()
 
     def resize(self, cols: int, rows: int) -> bool:
         if sys.platform == "win32":
@@ -410,15 +438,18 @@ class _PtyBackend:
                     return False
                 hr = _k32.ResizePseudoConsole(self._h_pc, _COORD(int(cols), int(rows)))
                 return hr == 0
-        with self._lock:  # pragma: no cover
+        with self._cond:  # pragma: no cover
             if self._closing or self._closed or self._master_fd < 0:
                 return False
             fd = self._master_fd
+            self._io_in_use += 1
         try:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             return True
         except OSError:
             return False
+        finally:
+            self._release_posix_io()
 
     def wait_exit_code(self, timeout_ms: int = 1200) -> int | None:
         if sys.platform == "win32":
@@ -439,12 +470,22 @@ class _PtyBackend:
                     self._io_in_use -= 1
                     if self._io_in_use <= 0:
                         self._cond.notify_all()
-        proc = self._proc_posix  # pragma: no cover
+        with self._cond:  # pragma: no cover
+            if self._posix_exit_code is not None:
+                return self._posix_exit_code
+            proc = self._proc_posix
         if proc is None:
-            return None
+            return self._posix_exit_code
         with contextlib.suppress(subprocess.TimeoutExpired):
-            return proc.wait(timeout=timeout_ms / 1000.0)
-        return proc.returncode
+            rc = proc.wait(timeout=timeout_ms / 1000.0)
+            with self._cond:
+                self._posix_exit_code = rc
+            return rc
+        rc = proc.returncode
+        if rc is not None:
+            with self._cond:
+                self._posix_exit_code = rc
+        return rc
 
     def terminate_and_close(self) -> None:
         """Close PTY & terminate entire process tree without UAF or deadlocking blocked I/O."""
@@ -494,13 +535,12 @@ class _PtyBackend:
                         _k32.CloseHandle(h_proc)
             return
 
-        with self._lock:  # pragma: no cover
-            if self._closed:
+        with self._cond:  # pragma: no cover
+            if self._closing or self._closed:
                 return
-            self._closed = True
-            fd, self._master_fd = self._master_fd, -1
+            self._closing = True
             proc = self._proc_posix
-            self._proc_posix = None
+
         if self.pid:
             with contextlib.suppress(Exception):
                 os.killpg(os.getpgid(self.pid), signal.SIGKILL)
@@ -508,7 +548,29 @@ class _PtyBackend:
         if proc is not None:
             with contextlib.suppress(Exception):
                 proc.kill()
-        if fd >= 0:
+            with contextlib.suppress(Exception):
+                rc = proc.wait(timeout=1.5)
+                with self._cond:
+                    self._posix_exit_code = rc
+
+        drained = True
+        with self._cond:
+            deadline = time.monotonic() + 2.0
+            while self._io_in_use > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    drained = False
+                    break
+                self._cond.wait(timeout=rem)
+            self._closed = True
+            fd, self._master_fd = self._master_fd, -1
+            if proc is not None and proc.returncode is not None and self._posix_exit_code is None:
+                self._posix_exit_code = proc.returncode
+            self._proc_posix = None
+            if not drained and fd >= 0:
+                self._deferred_close_fd = fd
+                fd = -1
+        if drained and fd >= 0:
             with contextlib.suppress(Exception):
                 os.close(fd)
 
@@ -661,6 +723,7 @@ class ControlledTerminalManager:
         loop = asyncio.get_running_loop()
         out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
         new_data_evt = asyncio.Event()
+        eof_evt = threading.Event()
 
         def _notify_async() -> None:
             new_data_evt.set()
@@ -678,9 +741,10 @@ class ControlledTerminalManager:
                     except queue.Full:
                         pass
             finally:
+                eof_evt.set()
                 pty_backend.close_read_end()
-                with contextlib.suppress(Exception):
-                    out_q.put(None, timeout=0.2)
+                with contextlib.suppress(queue.Full):
+                    out_q.put_nowait(None)
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(_notify_async)
 
@@ -732,7 +796,13 @@ class ControlledTerminalManager:
                         break
 
                     if not drained_any:
+                        if eof_evt.is_set() and out_q.empty():
+                            eof_seen = True
+                            break
                         new_data_evt.clear()
+                        if eof_evt.is_set() and out_q.empty():
+                            eof_seen = True
+                            break
                         if out_q.empty():
                             with contextlib.suppress(asyncio.TimeoutError):
                                 await asyncio.wait_for(new_data_evt.wait(), timeout=0.5)

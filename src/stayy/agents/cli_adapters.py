@@ -8,9 +8,11 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
+from ..conversations import is_safe_conv_id_segment
 from .base import (
     CREATE_NO_WINDOW,
     AgentRunResult,
@@ -94,6 +96,20 @@ def discover_copilot_installation(local_app_data: Path | None = None) -> dict[st
     return {}
 
 
+def _validate_cli_session_and_model(session_id: str = "", model: str = "") -> tuple[str, str]:
+    clean_sid = (session_id or "").strip()
+    if clean_sid and not is_safe_conv_id_segment(clean_sid):
+        raise ValueError("非法的 CLI 会话 ID（禁止以 - 开头或含路径/控制字符）")
+    clean_model = (model or "").strip()
+    if clean_model and (
+        len(clean_model) > 128
+        or clean_model.startswith("-")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in clean_model)
+    ):
+        raise ValueError("非法的 CLI 模型名称")
+    return clean_sid, clean_model
+
+
 def build_dsh_command(
     install_info: dict[str, str],
     *,
@@ -101,6 +117,7 @@ def build_dsh_command(
     allow_write: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build safe argument list & env for DeepSeek Harness headless CLI (default read-only, approval never)."""
+    clean_sid, _ = _validate_cli_session_and_model(session_id=session_id)
     perm_mode = "workspace-write" if allow_write else "read-only"
     cli_args = [
         "--profile",
@@ -111,8 +128,8 @@ def build_dsh_command(
         "--approval-policy",
         "never",
     ]
-    if session_id:
-        cli_args.extend(["--session-id", session_id])
+    if clean_sid:
+        cli_args.extend(["--session-id", clean_sid])
     cli_args.append("-")
 
     extra_env: dict[str, str] = {}
@@ -132,6 +149,7 @@ def build_workbuddy_command(
     allow_write: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build safe argument list & env for WorkBuddy headless CLI (strictly read-only & no `-y` by default)."""
+    clean_sid, clean_model = _validate_cli_session_and_model(session_id=session_id, model=model)
     tools_arg = "default" if allow_write else "Read,Glob,Grep,LS"
     perm_mode = "acceptEdits" if allow_write else "dontAsk"
     cmd = [
@@ -146,10 +164,10 @@ def build_workbuddy_command(
         "--tools",
         tools_arg,
     ]
-    if session_id:
-        cmd.extend(["--resume", session_id])
-    if model:
-        cmd.extend(["--model", model])
+    if clean_sid:
+        cmd.extend(["--resume", clean_sid])
+    if clean_model:
+        cmd.extend(["--model", clean_model])
 
     extra_env: dict[str, str] = {"CODEBUDDY_SKIP_GIT_BASH_CHECK": "1"}
     if install_info.get("product_json"):
@@ -166,6 +184,7 @@ def build_copilot_command(
     allow_write: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build safe argument list for GitHub Copilot CLI (non-interactive, read-only tool denials by default)."""
+    clean_sid, clean_model = _validate_cli_session_and_model(session_id=session_id, model=model)
     safe_prompt = f" {prompt}" if prompt.lstrip().startswith("-") else prompt
     cmd = [
         install_info["exe"],
@@ -177,10 +196,10 @@ def build_copilot_command(
     ]
     if not allow_write:
         cmd.extend(["--deny-tool", "write", "--deny-tool", "shell"])
-    if session_id:
-        cmd.append(f"--resume={session_id}")
-    if model:
-        cmd.extend(["--model", model])
+    if clean_sid:
+        cmd.append(f"--resume={clean_sid}")
+    if clean_model:
+        cmd.extend(["--model", clean_model])
     return cmd, {}
 
 
@@ -212,23 +231,26 @@ async def run_cli_agent_turn(
     cb = callbacks or AgentTurnCallbacks()
     cwd = _resolve_cwd(workspace)
 
-    if store == "dsh":
-        cmd, base_env = build_dsh_command(install_info, session_id=session_id, allow_write=allow_write)
-        stdin_payload = prompt.encode("utf-8")
-    elif store == "workbuddy":
-        cmd, base_env = build_workbuddy_command(
-            install_info, session_id=session_id, model=model, allow_write=allow_write
-        )
-        stdin_payload = prompt.encode("utf-8")
-    elif store == "copilot":
-        if len(prompt or "") > 24000:
-            return AgentRunResult(ok=False, error="Copilot CLI 单次指令超过 24000 字命令行安全上限，请精简后再试")
-        cmd, base_env = build_copilot_command(
-            install_info, prompt=prompt, session_id=session_id, model=model, allow_write=allow_write
-        )
-        stdin_payload = None
-    else:
-        return AgentRunResult(ok=False, error=f"不支持的原生 CLI 类型：{store}")
+    try:
+        if store == "dsh":
+            cmd, base_env = build_dsh_command(install_info, session_id=session_id, allow_write=allow_write)
+            stdin_payload = prompt.encode("utf-8")
+        elif store == "workbuddy":
+            cmd, base_env = build_workbuddy_command(
+                install_info, session_id=session_id, model=model, allow_write=allow_write
+            )
+            stdin_payload = prompt.encode("utf-8")
+        elif store == "copilot":
+            if len(prompt or "") > 24000:
+                return AgentRunResult(ok=False, error="Copilot CLI 单次指令超过 24000 字命令行安全上限，请精简后再试")
+            cmd, base_env = build_copilot_command(
+                install_info, prompt=prompt, session_id=session_id, model=model, allow_write=allow_write
+            )
+            stdin_payload = None
+        else:
+            return AgentRunResult(ok=False, error=f"不支持的原生 CLI 类型：{store}")
+    except ValueError as exc:
+        return AgentRunResult(ok=False, error=str(exc))
 
     if cancel_event is not None and cancel_event.is_set():
         return AgentRunResult(ok=False, aborted=True, error="任务已取消")
@@ -244,6 +266,8 @@ async def run_cli_agent_turn(
     extra_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         extra_kwargs["creationflags"] = CREATE_NO_WINDOW
+    else:
+        extra_kwargs["start_new_session"] = True
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -258,16 +282,6 @@ async def run_cli_agent_turn(
         )
     except OSError as exc:
         return AgentRunResult(ok=False, error=f"启动 {store} 失败：{exc}")
-    if cb.on_proc_started:
-        await cb.on_proc_started(proc)
-
-    if stdin_payload is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_payload)
-            await proc.stdin.drain()
-            proc.stdin.close()
-        except Exception:
-            pass
 
     collected_text: list[str] = []
     collected_thought: list[str] = []
@@ -275,6 +289,7 @@ async def run_cli_agent_turn(
     fatal_err = ""
     plain_lines: list[str] = []
     stderr_lines: list[str] = []
+    deadline = time.monotonic() + max(0.2, float(timeout_sec))
 
     async def _drain_stderr() -> None:
         assert proc.stderr is not None
@@ -434,13 +449,67 @@ async def run_cli_agent_turn(
             if cb.on_delta:
                 await cb.on_delta(wb_snapshot)
 
-    stderr_task = asyncio.create_task(_drain_stderr())
-    cancel_task = asyncio.create_task(_watch_cancel()) if cancel_event is not None else None
+    cancel_task: asyncio.Task[None] | None = None
+    stderr_task: asyncio.Task[None] | None = None
     rc: int | None = None
     timed_out = False
     try:
-        await asyncio.wait_for(asyncio.gather(_read_stdout(), proc.wait()), timeout=timeout_sec)
-        rc = proc.returncode
+        cancel_task = asyncio.create_task(_watch_cancel()) if cancel_event is not None else None
+        stderr_task = asyncio.create_task(_drain_stderr())
+
+        if cb.on_proc_started:
+            await cb.on_proc_started(proc)
+
+        if cancel_event is not None and cancel_event.is_set():
+            if proc.returncode is None and proc.pid:
+                await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
+        else:
+            if stdin_payload is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_payload)
+                    rem_stdin = deadline - time.monotonic()
+                    if rem_stdin <= 0:
+                        raise asyncio.TimeoutError()
+                    drain_task = asyncio.create_task(proc.stdin.drain())
+                    if cancel_event is not None:
+                        cancel_wait = asyncio.create_task(cancel_event.wait())
+                        done_s, pending_s = await asyncio.wait(
+                            {drain_task, cancel_wait},
+                            timeout=rem_stdin,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for pt in pending_s:
+                            pt.cancel()
+                        if pending_s:
+                            await asyncio.gather(*pending_s, return_exceptions=True)
+                        if not done_s:
+                            raise asyncio.TimeoutError()
+                        if drain_task in done_s:
+                            drain_task.result()
+                    else:
+                        await asyncio.wait_for(drain_task, timeout=rem_stdin)
+                    proc.stdin.close()
+                except asyncio.TimeoutError:
+                    raise
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                except Exception:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    if not (cancel_event is not None and cancel_event.is_set()):
+                        raise
+
+            if not (cancel_event is not None and cancel_event.is_set()):
+                rem_exec = deadline - time.monotonic()
+                if rem_exec <= 0:
+                    raise asyncio.TimeoutError()
+                await asyncio.wait_for(asyncio.gather(_read_stdout(), proc.wait()), timeout=rem_exec)
+                rc = proc.returncode
     except asyncio.TimeoutError:
         timed_out = True
         if proc.pid:
@@ -450,13 +519,19 @@ async def run_cli_agent_turn(
         except Exception:
             pass
     finally:
+        if proc.stdin is not None:
+            try:
+                if not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
         if cancel_task is not None:
             cancel_task.cancel()
-        stderr_task.cancel()
-        await asyncio.gather(
-            *[t for t in (cancel_task, stderr_task) if t is not None],
-            return_exceptions=True,
-        )
+        if stderr_task is not None:
+            stderr_task.cancel()
+        tasks_to_gather = [t for t in (cancel_task, stderr_task) if t is not None]
+        if tasks_to_gather:
+            await asyncio.gather(*tasks_to_gather, return_exceptions=True)
         if proc.returncode is None:
             if proc.pid:
                 try:

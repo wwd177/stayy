@@ -1543,7 +1543,8 @@ async def test_chatgpt_ios_ui_steps_timeline_and_canvas_sandbox(tmp_path: Path):
     assert 'id="inChatSearchBar"' in html
     assert 'id="drawerProjectsBox"' in html
     assert 'id="canvasFrame"' in html
-    assert 'sandbox="allow-scripts"' in html
+    assert 'sandbox=""' in html
+    assert 'sandbox="allow-scripts"' not in html
     assert "allow-same-origin" not in html
     assert "new DOMParser()" in html
     assert "doc.head.prepend(cspEl)" in html

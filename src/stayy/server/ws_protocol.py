@@ -240,7 +240,7 @@ class WsProtocolMixin:
         if req is not None:
             origin_hdr = (req.headers.get("Origin") or "").strip()
             host_hdr = (req.headers.get("Host") or "").strip()
-            if origin_hdr and not self._is_allowed_origin(origin_hdr, host_hdr, req.headers):
+            if origin_hdr and not self._is_allowed_origin(origin_hdr, host_hdr, req.headers, connection=ws):
                 logger.warning("Blocked cross-origin WS handshake from Origin=%s (%s)", origin_hdr, ip)
                 await ws.close(code=4003, reason="Forbidden Origin")
                 return
@@ -368,6 +368,14 @@ class WsProtocolMixin:
             while True:
                 umsg, queued_bytes = await upload_q.get()
                 try:
+                    if not _is_ws_valid():
+                        for stale_st in list(uploads.values()):
+                            try:
+                                stale_st.abort()
+                            except Exception:
+                                pass
+                        uploads.clear()
+                        continue
                     max_upload = wp_attr("MAX_UPLOAD_BYTES", MAX_UPLOAD_BYTES)
                     inbox_dir = wp_attr("PROJECT_INBOX_DIR", PROJECT_INBOX_DIR)
                     upload_state_cls = wp_attr("_UploadState", _UploadState)
@@ -391,6 +399,11 @@ class WsProtocolMixin:
                         inbox_dir.mkdir(parents=True, exist_ok=True)
                         dest = inbox_dir / f"pwa_{int(time.time())}_{uuid.uuid4().hex[:5]}_{safe_name}"
                         uploads[uid] = upload_state_cls(dest, safe_name, size)
+                        if not _is_ws_valid():
+                            st_rev = uploads.pop(uid, None)
+                            if st_rev is not None:
+                                st_rev.abort()
+                            continue
                         await self._safe_send(ws, {"type": "upload_ack", "upload_id": uid})
                     elif utype == "upload_chunk":
                         uid = str(umsg.get("upload_id") or "")
@@ -400,6 +413,10 @@ class WsProtocolMixin:
                         try:
                             chunk_bytes = base64.b64decode(str(umsg.get("data") or ""))
                             await asyncio.to_thread(state.write, chunk_bytes)
+                            if not _is_ws_valid():
+                                state.abort()
+                                uploads.pop(uid, None)
+                                continue
                             await self._safe_send(
                                 ws,
                                 {
@@ -412,20 +429,31 @@ class WsProtocolMixin:
                         except Exception as exc:
                             state.abort()
                             uploads.pop(uid, None)
-                            err_txt = f"上传出错：{exc}"
-                            await self._safe_send(ws, {"type": "upload_error", "upload_id": uid, "text": err_txt})
-                            await self._safe_send(ws, {"type": "toast", "level": "err", "text": err_txt})
+                            if _is_ws_valid():
+                                err_txt = f"上传出错：{exc}"
+                                await self._safe_send(ws, {"type": "upload_error", "upload_id": uid, "text": err_txt})
+                                await self._safe_send(ws, {"type": "toast", "level": "err", "text": err_txt})
                     elif utype == "upload_complete":
                         uid = str(umsg.get("upload_id") or "")
                         state = uploads.pop(uid, None)
                         if state is None:
                             continue
+                        if not _is_ws_valid():
+                            state.abort()
+                            continue
                         try:
                             final_path = await asyncio.to_thread(state.finalize)
                         except Exception as exc:
-                            err_txt = f"上传校验未通过：{exc}"
-                            await self._safe_send(ws, {"type": "upload_error", "upload_id": uid, "text": err_txt})
-                            await self._safe_send(ws, {"type": "toast", "level": "err", "text": err_txt})
+                            if _is_ws_valid():
+                                err_txt = f"上传校验未通过：{exc}"
+                                await self._safe_send(ws, {"type": "upload_error", "upload_id": uid, "text": err_txt})
+                                await self._safe_send(ws, {"type": "toast", "level": "err", "text": err_txt})
+                            continue
+                        if not _is_ws_valid():
+                            try:
+                                final_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                             continue
                         prune_inbox(inbox_dir, keep=40, prefix_only="pwa_")
                         is_img = final_path.suffix.lower() in ALLOWED_IMAGE_EXTS
@@ -527,33 +555,40 @@ class WsProtocolMixin:
             if req_mid and inf and str(inf.get("msg_id") or "") != req_mid:
                 await self._safe_send(ws, {"type": "toast", "level": "info", "text": "该轮生成已结束。"})
                 return
+            target_mid = str(inf.get("msg_id") or "") if inf else ""
+            added_cancel_id = False
+            if target_mid and target_mid not in self._cancelled_reply_ids:
+                self._cancelled_reply_ids.add(target_mid)
+                added_cancel_id = True
             killed = False
             ide_attempted = False
-            if inf and inf.get("pc_ide_cid") and self._pc_window_canceller is not None:
-                ide_attempted = True
-                if await asyncio.to_thread(self._pc_window_canceller, str(inf["pc_ide_cid"])):
+            try:
+                if inf and inf.get("pc_ide_cid") and self._pc_window_canceller is not None:
+                    ide_attempted = True
+                    if await asyncio.to_thread(self._pc_window_canceller, str(inf["pc_ide_cid"])):
+                        killed = True
+                proc_cdx = self._slot_codex_procs.get(cur_slot)
+                if proc_cdx is not None and proc_cdx.returncode is None:
+                    try:
+                        if proc_cdx.pid:
+                            await asyncio.to_thread(kill_pid_tree_sync, proc_cdx.pid)
+                        else:
+                            proc_cdx.terminate()
+                        killed = True
+                    except Exception:
+                        pass
+                ag_cancel = self._active_agent_cancels.get(cur_slot)
+                if ag_cancel is not None:
+                    ag_cancel.set()
                     killed = True
-            proc_cdx = self._slot_codex_procs.get(cur_slot)
-            if proc_cdx is not None and proc_cdx.returncode is None:
-                try:
-                    if sys.platform == "win32" and proc_cdx.pid:
-                        await asyncio.to_thread(_kill_process_tree_win32, proc_cdx.pid)
-                    else:
-                        proc_cdx.terminate()
+                ag_proc = self._active_agent_procs.get(cur_slot)
+                if ag_proc is not None and ag_proc.returncode is None and ag_proc.pid:
+                    await asyncio.to_thread(kill_pid_tree_sync, ag_proc.pid)
                     killed = True
-                except Exception:
-                    pass
-            ag_cancel = self._active_agent_cancels.get(cur_slot)
-            if ag_cancel is not None:
-                ag_cancel.set()
-                killed = True
-            ag_proc = self._active_agent_procs.get(cur_slot)
-            if ag_proc is not None and ag_proc.returncode is None and ag_proc.pid:
-                await asyncio.to_thread(kill_pid_tree_sync, ag_proc.pid)
-                killed = True
-            killed = (await self._session_for_slot(cur_slot).cancel_current()) or killed
-            if killed and inf and inf.get("msg_id"):
-                self._cancelled_reply_ids.add(str(inf["msg_id"]))
+                killed = (await self._session_for_slot(cur_slot).cancel_current()) or killed
+            finally:
+                if added_cancel_id and not killed:
+                    self._cancelled_reply_ids.discard(target_mid)
             dropped_queue = bool(self._slot_followup_queue.pop(cur_slot, None))
             if killed:
                 await self._safe_send(ws, {"type": "toast", "level": "info", "text": "已停止当前生成。"})
@@ -846,7 +881,7 @@ class WsProtocolMixin:
             await self._safe_send(ws, {"type": "agents_catalog", "agents": self.agent_registry.public_catalog()})
 
         async def _run_desktop_app_launch(req_app_id: str) -> None:
-            def _do_launch_guarded() -> tuple[bool, bool, str, str]:
+            def _check_launch_auth() -> str:
                 with self._revoke_exec_lock:
                     if not self.execution_guard.is_ws_authorized(
                         ws,
@@ -854,14 +889,63 @@ class WsProtocolMixin:
                         conn_sid=conn_sid,
                         session_exp_ts=session_exp_ts,
                     ):
-                        return False, False, "配对已撤销，应用启动已拦截", "revoked"
+                        return "revoked"
                     if not self._build_capabilities()["remote_desktop"]["enabled"]:
-                        return False, False, "当前主机未启用远程桌面控制", "capabilities_denied"
-                    ok_l, foc_l, note_l = self.agent_registry.launch_desktop_app(req_app_id)
-                    return ok_l, foc_l, note_l, ""
+                        return "capabilities_denied"
+                return ""
 
-            ok_app, focused_app, note_app, err_code = await asyncio.to_thread(_do_launch_guarded)
-            if not _is_ws_valid() or err_code == "revoked":
+            pre_err = _check_launch_auth()
+            if pre_err == "revoked":
+                try:
+                    await ws.close(code=4001, reason="Revoked")
+                except Exception:
+                    pass
+                return
+            if pre_err == "capabilities_denied":
+                await self._safe_send(
+                    ws,
+                    {
+                        "type": "desktop_app_launched",
+                        "ok": False,
+                        "app_id": req_app_id,
+                        "focused": False,
+                        "note": "当前主机未启用远程桌面控制",
+                        "code": "capabilities_denied",
+                    },
+                )
+                return
+
+            def _guarded_spawn(fn: Any) -> tuple[bool, Any]:
+                with self._revoke_exec_lock:
+                    if not self.execution_guard.is_ws_authorized(
+                        ws,
+                        conn_epoch=conn_epoch,
+                        conn_sid=conn_sid,
+                        session_exp_ts=session_exp_ts,
+                    ) or not self._build_capabilities()["remote_desktop"]["enabled"]:
+                        return False, None
+                    return True, fn()
+
+            def _do_launch_unlocked() -> tuple[bool, bool, str]:
+                if "launch_desktop_app" in getattr(self.agent_registry, "__dict__", {}):
+                    return self.agent_registry.launch_desktop_app(req_app_id)
+                return self.agent_registry.launch_desktop_app(
+                    req_app_id,
+                    refresh_after=False,
+                    before_spawn=lambda: _check_launch_auth() == "",
+                    spawn_guard=_guarded_spawn,
+                )
+
+            ok_app, focused_app, note_app = await asyncio.to_thread(_do_launch_unlocked)
+            if not _is_ws_valid():
+                try:
+                    await ws.close(code=4001, reason="Revoked")
+                except Exception:
+                    pass
+                return
+            if ok_app and "launch_desktop_app" not in getattr(self.agent_registry, "__dict__", {}):
+                await asyncio.to_thread(self.agent_registry.refresh)
+            if not _is_ws_valid():
                 try:
                     await ws.close(code=4001, reason="Revoked")
                 except Exception:
@@ -883,7 +967,6 @@ class WsProtocolMixin:
                     "app_id": req_app_id,
                     "focused": focused_app,
                     "note": note_app,
-                    **({"code": err_code} if err_code else {}),
                 },
             )
             if ok_app:
@@ -1374,22 +1457,32 @@ class WsProtocolMixin:
                 await self._safe_send(ws, {"type": "ai_cleaner_overview", **ov})
 
         async def _run_ai_cleaner_launch() -> None:
-            def _do_aic_launch_guarded() -> tuple[bool, bool, str, str]:
-                with self._revoke_exec_lock:
-                    if not self.execution_guard.is_ws_authorized(
-                        ws,
-                        conn_epoch=conn_epoch,
-                        conn_sid=conn_sid,
-                        session_exp_ts=session_exp_ts,
-                    ):
-                        return False, False, "配对已撤销，应用启动已拦截", "revoked"
-                    if not self._build_capabilities()["remote_desktop"]["enabled"]:
-                        return False, False, "当前主机未启用远程桌面控制", "capabilities_denied"
-                    ok_l, foc_l, note_l = self.ai_cleaner_service.launch_desktop_gui()
-                    return ok_l, foc_l, note_l, ""
+            with self._revoke_exec_lock:
+                if not self.execution_guard.is_ws_authorized(
+                    ws,
+                    conn_epoch=conn_epoch,
+                    conn_sid=conn_sid,
+                    session_exp_ts=session_exp_ts,
+                ):
+                    err_code = "revoked"
+                elif not self._build_capabilities()["remote_desktop"]["enabled"]:
+                    err_code = "capabilities_denied"
+                else:
+                    err_code = ""
 
-            ok_app, focused_app, note_app, err_code = await asyncio.to_thread(_do_aic_launch_guarded)
-            if not _is_ws_valid() or err_code == "revoked":
+            if err_code == "revoked":
+                try:
+                    await ws.close(code=4001, reason="Revoked")
+                except Exception:
+                    pass
+                return
+            if err_code == "capabilities_denied":
+                ok_app, focused_app, note_app = False, False, "当前主机未启用远程桌面控制"
+            else:
+                ok_app, focused_app, note_app = await asyncio.to_thread(
+                    self.ai_cleaner_service.launch_desktop_gui
+                )
+            if not _is_ws_valid():
                 try:
                     await ws.close(code=4001, reason="Revoked")
                 except Exception:
@@ -2368,13 +2461,25 @@ class WsProtocolMixin:
                     _spawn_ws_task(_run_pc_system_inspect(), coalesce_key="pc_system_inspect")
 
                 elif mtype == "pc_clipboard_get":
-                    if not self.remote_clipboard_enabled:
+                    if not self.execution_guard.is_capability_authorized(
+                        ws,
+                        "remote_clipboard",
+                        conn_epoch=conn_epoch,
+                        conn_sid=conn_sid,
+                        session_exp_ts=session_exp_ts,
+                    ):
                         await _deny_capability("remote_clipboard", "远程剪贴板默认关闭，请在电脑端启动器开启")
                         continue
                     _spawn_ws_task(_run_pc_clipboard_get())
 
                 elif mtype == "pc_clipboard_set":
-                    if not self.remote_clipboard_enabled:
+                    if not self.execution_guard.is_capability_authorized(
+                        ws,
+                        "remote_clipboard",
+                        conn_epoch=conn_epoch,
+                        conn_sid=conn_sid,
+                        session_exp_ts=session_exp_ts,
+                    ):
                         await _deny_capability("remote_clipboard", "远程剪贴板默认关闭，请在电脑端启动器开启")
                         continue
                     _spawn_ws_task(_run_pc_clipboard_set(str(msg.get("text") or "")))
@@ -2507,46 +2612,83 @@ class WsProtocolMixin:
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
-            if hasattr(self, "_st_subscribers"):
-                self._st_subscribers.discard(ws)
-                if not self._st_subscribers:
-                    await self._stop_super_teams_sse()
-            await self._unsubscribe_live_screen(ws)
-            await self.task_runner.cancel_by_ws(ws, reason="client_disconnected")
-            if hasattr(self, "terminal_manager"):
-                await self.terminal_manager.cancel_by_ws(ws, reason="client_disconnected")
-            if hasattr(self, "ai_cleaner_service"):
-                if hasattr(self.ai_cleaner_service, "cancel_plans_for_ws"):
-                    await self.ai_cleaner_service.cancel_plans_for_ws(ws, reason="client_disconnected")
-                else:
-                    await self.ai_cleaner_service.cancel_plans_for_session(
-                        conn_sid or f"ws-{id(ws)}", reason="client_disconnected"
-                    )
-            to_cancel: list[asyncio.Task[None]] = list(ws_tasks)
-            if upload_task is not None:
-                to_cancel.append(upload_task)
-            for wt in to_cancel:
-                wt.cancel()
-            if to_cancel:
-                await asyncio.gather(*to_cancel, return_exceptions=True)
-            while not upload_q.empty():
-                try:
-                    _um, _qb = upload_q.get_nowait()
-                    upload_q.task_done()
-                except asyncio.QueueEmpty:
-                    break
-            pending_upload_bytes = 0
-            for st in uploads.values():
-                st.abort()
-            async with self._clients_lock:
-                self._clients.discard(ws)
-                self._client_epochs.pop(ws, None)
-                self._client_expiries.pop(ws, None)
-                self._client_session_ids.pop(ws, None)
             try:
-                fl_ok = await asyncio.to_thread(self.audit_logger.flush)
-                if not fl_ok:
-                    logger.warning("Failed to flush audit log on WS disconnect: %s", self.audit_logger.last_write_error)
-            except Exception as exc:
-                logger.warning("Audit flush error on WS disconnect: %s", exc)
-            logger.info("Stayy 客户端已断开 (%s)", ip)
+                if hasattr(self, "_st_subscribers"):
+                    self._st_subscribers.discard(ws)
+                    if not self._st_subscribers:
+                        try:
+                            await self._stop_super_teams_sse()
+                        except Exception as exc:
+                            logger.debug("Cleanup _stop_super_teams_sse error: %s", exc)
+                try:
+                    await self._unsubscribe_live_screen(ws)
+                except Exception as exc:
+                    logger.debug("Cleanup _unsubscribe_live_screen error: %s", exc)
+                if hasattr(self, "task_runner"):
+                    try:
+                        await self.task_runner.cancel_by_ws(ws, reason="client_disconnected")
+                    except Exception as exc:
+                        logger.debug("Cleanup task_runner.cancel_by_ws error: %s", exc)
+                if hasattr(self, "terminal_manager"):
+                    try:
+                        await self.terminal_manager.cancel_by_ws(ws, reason="client_disconnected")
+                    except Exception as exc:
+                        logger.debug("Cleanup terminal_manager.cancel_by_ws error: %s", exc)
+                if hasattr(self, "ai_cleaner_service"):
+                    try:
+                        if hasattr(self.ai_cleaner_service, "cancel_plans_for_ws"):
+                            await self.ai_cleaner_service.cancel_plans_for_ws(ws, reason="client_disconnected")
+                        else:
+                            await self.ai_cleaner_service.cancel_plans_for_session(
+                                conn_sid or f"ws-{id(ws)}", reason="client_disconnected"
+                            )
+                    except Exception as exc:
+                        logger.debug("Cleanup ai_cleaner_service error: %s", exc)
+            finally:
+                to_cancel: list[asyncio.Task[None]] = list(ws_tasks)
+                if upload_task is not None:
+                    to_cancel.append(upload_task)
+                for wt in to_cancel:
+                    wt.cancel()
+                try:
+                    if to_cancel:
+                        try:
+                            await asyncio.gather(*to_cancel, return_exceptions=True)
+                        except Exception as exc:
+                            logger.debug("Cleanup ws_tasks gather error: %s", exc)
+                    try:
+                        async with self._clients_lock:
+                            self._clients.discard(ws)
+                            self._client_epochs.pop(ws, None)
+                            self._client_expiries.pop(ws, None)
+                            self._client_session_ids.pop(ws, None)
+                    except Exception as exc:
+                        logger.debug("Cleanup _clients_lock error: %s", exc)
+                    try:
+                        fl_ok = await asyncio.to_thread(self.audit_logger.flush)
+                        if not fl_ok:
+                            logger.warning(
+                                "Failed to flush audit log on WS disconnect: %s",
+                                self.audit_logger.last_write_error,
+                            )
+                    except Exception as exc:
+                        logger.warning("Audit flush error on WS disconnect: %s", exc)
+                finally:
+                    while not upload_q.empty():
+                        try:
+                            _um, _qb = upload_q.get_nowait()
+                            upload_q.task_done()
+                        except asyncio.QueueEmpty:
+                            break
+                    pending_upload_bytes = 0
+                    for st in list(uploads.values()):
+                        try:
+                            st.abort()
+                        except Exception:
+                            pass
+                    uploads.clear()
+                    self._clients.discard(ws)
+                    self._client_epochs.pop(ws, None)
+                    self._client_expiries.pop(ws, None)
+                    self._client_session_ids.pop(ws, None)
+                    logger.info("Stayy 客户端已断开 (%s)", ip)

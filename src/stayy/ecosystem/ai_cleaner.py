@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -103,6 +104,33 @@ def _redact_candidate_path(raw_path: str) -> str:
     return f"{drive}\\...\\{parts[-2]}\\{parts[-1]}"
 
 
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\\/\s'\"<>|:,;)]+(?:[\\/][^\\/\s'\"<>|:,;)]+)*)"
+)
+_WIN_USERS_RE = re.compile(r"([A-Za-z]:[\\/][Uu]sers[\\/])[^\\/\s'\"<>|:,;)]+")
+_UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(/[Hh]ome/)[^/\s'\"<>|:,;)]+")
+
+
+def _redact_text_paths(text: str) -> str:
+    """Redact home directory, Windows/Unix usernames, and absolute drive path prefixes from arbitrary free text."""
+    out = str(text or "")
+    if not out:
+        return ""
+    home_orig = str(Path.home()).rstrip("\\/")
+    if home_orig:
+        home_pat = re.escape(home_orig).replace(r"\\", r"[\\/]")
+        out = re.sub(
+            home_pat + r"(?=$|[\\/\s'\"<>|:,;)])",
+            lambda _m: "~",
+            out,
+            flags=re.IGNORECASE,
+        )
+    out = _WIN_ABS_PATH_RE.sub(lambda m: _redact_candidate_path(m.group(1)), out)
+    out = _WIN_USERS_RE.sub(r"\1<user>", out)
+    out = _UNIX_HOME_RE.sub(r"\1<user>", out)
+    return out
+
+
 def _extract_nonneg_int(val: Any) -> int | None:
     if isinstance(val, bool) or val is None:
         return None
@@ -153,8 +181,8 @@ def _project_candidate(raw: Any) -> dict[str, Any] | None:
         "fileCount": _extract_nonneg_int(raw.get("fileCount")),
         "junctionCount": max(0, int(raw.get("junctionCount") or 0)),
         "recentSkippedCount": max(0, int(raw.get("recentSkippedCount") or 0)),
-        "officialCommand": str(raw.get("officialCommand") or "")[:240],
-        "reason": str(raw.get("reason") or "")[:300],
+        "officialCommand": _redact_text_paths(str(raw.get("officialCommand") or ""))[:240],
+        "reason": _redact_text_paths(str(raw.get("reason") or ""))[:300],
         "scanSkippedReasons": reasons,
     }
 
@@ -178,7 +206,7 @@ def _project_zone_report(raw: Any) -> dict[str, Any] | None:
         "accessDeniedCount": max(0, int(raw.get("accessDeniedCount") or 0)),
         "ioErrorCount": max(0, int(raw.get("ioErrorCount") or 0)),
         "elapsedMs": max(0, int(raw.get("elapsedMs") or 0)),
-        "errorMessage": str(raw.get("errorMessage") or "")[:240] if raw.get("errorMessage") else "",
+        "errorMessage": _redact_text_paths(str(raw.get("errorMessage") or ""))[:240] if raw.get("errorMessage") else "",
         "running": bool(raw.get("running")),
         "runningProcessCount": max(0, int(raw.get("runningProcessCount") or 0)),
         "safeOnlineBytes": _extract_nonneg_int(raw.get("safeOnlineBytes")),
@@ -255,22 +283,52 @@ async def _read_stream_capped(stream: asyncio.StreamReader | None, limit: int) -
         chunks.append(chunk)
 
 
+async def _drain_stream_capped(stream: asyncio.StreamReader | None, max_keep: int) -> tuple[bytes, bool]:
+    """Keep up to `max_keep` leading bytes while continuing to drain `stream` to EOF to prevent pipe deadlock."""
+    if stream is None:
+        return b"", False
+    kept = bytearray()
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            return bytes(kept), truncated
+        remain = max_keep - len(kept)
+        if remain > 0:
+            kept.extend(chunk[:remain])
+        if len(chunk) > remain:
+            truncated = True
+
+
 async def _read_capped_line(stream: asyncio.StreamReader | None, limit: int) -> tuple[bytes, bool]:
-    """Read one newline-terminated line cleanly up to `limit` bytes."""
+    """Read one newline-terminated line cleanly up to `limit` bytes without hitting StreamReader's 64KB readline cap.
+    Preserves any trailing bytes after `\n` back into the StreamReader buffer so subsequent reads never lose data.
+    """
     if stream is None:
         return b"", False
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = await stream.readline()
+        chunk = await stream.read(65536)
         if not chunk:
+            return b"".join(chunks), False
+        nl = chunk.find(b"\n")
+        if nl >= 0:
+            line_part = chunk[: nl + 1]
+            leftover = chunk[nl + 1 :]
+            if leftover:
+                buf = getattr(stream, "_buffer", None)
+                if isinstance(buf, bytearray):
+                    buf[:0] = leftover
+            total += len(line_part)
+            if total > limit:
+                return b"", True
+            chunks.append(line_part)
             return b"".join(chunks), False
         total += len(chunk)
         if total > limit:
             return b"", True
         chunks.append(chunk)
-        if chunk.endswith(b"\n"):
-            return b"".join(chunks), False
 
 
 def _format_bytes_compact(size_bytes: int) -> str:
@@ -542,7 +600,7 @@ class AiCleanerService:
             return {"ok": False, "error_code": "cancelled", "message": "已取消本次空间体检扫描"}
 
         if exit_code not in allowed_exit_codes:
-            err_msg = err_bytes.decode("utf-8-sig", errors="replace").strip()[:200]
+            err_msg = _redact_text_paths(err_bytes.decode("utf-8-sig", errors="replace").strip())[:200]
             return {
                 "ok": False,
                 "error_code": f"exit_{exit_code}",
@@ -682,10 +740,17 @@ class AiCleanerService:
                 pass
         pid = int(proc.pid) if proc and proc.pid else 0
         if job is not None:
-            await asyncio.to_thread(job.terminate, pid_fallback=pid)
+            use_fast_job_kill = bool(sys.platform == "win32" and getattr(job, "attached", False))
+            await asyncio.to_thread(job.terminate, pid_fallback=0 if use_fast_job_kill else pid)
+            if use_fast_job_kill and proc is not None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except Exception:
+                    if pid:
+                        await asyncio.to_thread(kill_pid_tree_sync, pid)
         elif pid:
             await asyncio.to_thread(kill_pid_tree_sync, pid)
-        if proc is not None:
+        if proc is not None and proc.returncode is None:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=3.0)
             except Exception:
@@ -737,7 +802,8 @@ class AiCleanerService:
                 }
             self._busy_kind = "plan"
             plan_id = f"plan-{uuid.uuid4().hex[:10]}"
-            self._pending_plan = {
+            planning_done = asyncio.Event()
+            plan_ref: dict[str, Any] = {
                 "plan_id": plan_id,
                 "state": "PLANNING",
                 "mode": clean_mode,
@@ -750,62 +816,63 @@ class AiCleanerService:
                 "job": None,
                 "stderr_task": None,
                 "timeout_handle": None,
+                "planning_done": planning_done,
                 "rows": [],
                 "valid_ids": frozenset(),
                 "aborted_by": "",
             }
+            self._pending_plan = plan_ref
 
-        if stale is not None:
-            await self._terminate_plan_process(stale)
-
-        def _cleanup_failed_slot() -> None:
-            if self._pending_plan and self._pending_plan.get("plan_id") == plan_id:
-                self._pending_plan = None
-                self._busy_kind = ""
-
-        ok_bin, cmd_prefix, err_bin = self._verify_snapshot_before_exec()
-        if not ok_bin:
-            async with self._state_lock:
-                _cleanup_failed_slot()
-            return {"ok": False, "error_code": "binary_unavailable", "message": err_bin}
-
-        full_cmd = [*cmd_prefix, "--automation-apply"]
         proc: asyncio.subprocess.Process | None = None
         job = Win32JobObject()
         stderr_task: asyncio.Task[Any] | None = None
+        keep_ready_slot = False
         try:
+            if stale is not None:
+                await self._terminate_plan_process(stale)
+
+            ok_bin, cmd_prefix, err_bin = await asyncio.to_thread(self._verify_snapshot_before_exec)
+            if not ok_bin:
+                return {"ok": False, "error_code": "binary_unavailable", "message": err_bin}
+
+            if plan_ref.get("aborted_by") or plan_ref.get("state") == "ABORTING":
+                return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
+
+            full_cmd = [*cmd_prefix, "--automation-apply"]
             proc = await asyncio.create_subprocess_exec(
                 *full_cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=MAX_AUTOMATION_LINE_BYTES + 1024,
                 env=sanitized_subprocess_env(),
                 creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             if sys.platform == "win32" and proc.pid and not job.assign_pid(proc.pid):
-                job.terminate(pid_fallback=proc.pid)
+                await asyncio.to_thread(job.terminate, pid_fallback=proc.pid)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
-                async with self._state_lock:
-                    _cleanup_failed_slot()
                 return {
                     "ok": False,
                     "error_code": "job_bind_failed",
                     "message": "无法为清理子进程绑定安全 Job Object 容器，已中止启动",
                 }
 
-            stderr_task = asyncio.create_task(_read_stream_capped(proc.stderr, MAX_STDERR_BYTES))
+            stderr_task = asyncio.create_task(_drain_stream_capped(proc.stderr, MAX_STDERR_BYTES))
             async with self._state_lock:
-                cur = self._pending_plan
-                if not cur or cur.get("plan_id") != plan_id or cur.get("aborted_by"):
+                if (
+                    self._pending_plan is not plan_ref
+                    or plan_ref.get("aborted_by")
+                    or plan_ref.get("state") == "ABORTING"
+                ):
                     aborted = True
                 else:
                     aborted = False
-                    cur["proc"] = proc
-                    cur["job"] = job
-                    cur["stderr_task"] = stderr_task
+                    plan_ref["proc"] = proc
+                    plan_ref["job"] = job
+                    plan_ref["stderr_task"] = stderr_task
             if aborted:
                 await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
                 return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
@@ -820,8 +887,6 @@ class AiCleanerService:
             )
             if line_overflow:
                 await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                async with self._state_lock:
-                    _cleanup_failed_slot()
                 return {"ok": False, "error_code": "output_overflow", "message": "清理助手输出计划体积超限，已安全终止"}
 
             line_text = line_bytes.decode("utf-8-sig", errors="replace").strip()
@@ -832,22 +897,18 @@ class AiCleanerService:
                     if asyncio.current_task() and asyncio.current_task().cancelling():
                         raise
                     err_b = b""
-                err_msg = err_b.decode("utf-8-sig", errors="replace").strip()
+                err_msg_raw = err_b.decode("utf-8-sig", errors="replace").strip()
+                err_msg_safe = _redact_text_paths(err_msg_raw)
                 try:
                     rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except asyncio.TimeoutError:
                     await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
                     rc = -1
                 job.close()
-                aborted_reason = ""
-                async with self._state_lock:
-                    cur_ab = self._pending_plan
-                    if cur_ab and cur_ab.get("plan_id") == plan_id:
-                        aborted_reason = str(cur_ab.get("aborted_by") or "")
-                    _cleanup_failed_slot()
+                aborted_reason = str(plan_ref.get("aborted_by") or "")
                 if aborted_reason:
                     return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
-                low_err = err_msg.lower()
+                low_err = err_msg_raw.lower()
                 if "incomplete" in low_err and "partial" in low_err:
                     return {
                         "ok": False,
@@ -867,7 +928,7 @@ class AiCleanerService:
                     "ok": False,
                     "error_code": f"exit_{rc}",
                     "mode": clean_mode,
-                    "message": err_msg[:220] or f"无法生成清理计划（退出码 {rc}）",
+                    "message": err_msg_safe[:220] or f"无法生成清理计划（退出码 {rc}）",
                 }
 
             parsed = json.loads(line_text)
@@ -900,8 +961,6 @@ class AiCleanerService:
             if not redacted_rows:
                 # Nothing to clean: tear down cleanly immediately with zero deletions
                 await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                async with self._state_lock:
-                    _cleanup_failed_slot()
                 return {
                     "ok": True,
                     "mode": clean_mode,
@@ -919,20 +978,22 @@ class AiCleanerService:
                 asyncio.create_task(self.cancel_daily_safe_plan(plan_id, force=True, reason="expired"))
 
             async with self._state_lock:
-                cur = self._pending_plan
-                if not cur or cur.get("plan_id") != plan_id or cur.get("aborted_by"):
+                if (
+                    self._pending_plan is not plan_ref
+                    or plan_ref.get("aborted_by")
+                    or plan_ref.get("state") == "ABORTING"
+                ):
                     aborted_late = True
                 else:
                     aborted_late = False
-                    cur["state"] = "READY"
-                    cur["rows"] = redacted_rows
-                    cur["valid_ids"] = frozenset(valid_ids)
-                    cur["expires_mono"] = time.monotonic() + ttl_sec
-                    cur["timeout_handle"] = loop.call_later(ttl_sec, _on_ttl_expire)
+                    plan_ref["state"] = "READY"
+                    plan_ref["rows"] = redacted_rows
+                    plan_ref["valid_ids"] = frozenset(valid_ids)
+                    plan_ref["expires_mono"] = time.monotonic() + ttl_sec
+                    plan_ref["timeout_handle"] = loop.call_later(ttl_sec, _on_ttl_expire)
+                    keep_ready_slot = True
             if aborted_late:
                 await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                async with self._state_lock:
-                    _cleanup_failed_slot()
                 return {"ok": False, "error_code": "cancelled", "message": "清理计划在准备完成前已取消"}
 
             return {
@@ -952,18 +1013,20 @@ class AiCleanerService:
                 )
             except Exception:
                 pass
-            _cleanup_failed_slot()
             raise
         except asyncio.TimeoutError:
             await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-            async with self._state_lock:
-                _cleanup_failed_slot()
             return {"ok": False, "error_code": "timeout", "message": "生成安全清理预览超时，已取消"}
         except Exception:
             await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-            async with self._state_lock:
-                _cleanup_failed_slot()
             return {"ok": False, "error_code": "plan_error", "message": "生成冻结清理计划失败，请稍后重试或打开桌面端核实"}
+        finally:
+            if not keep_ready_slot:
+                job.close()
+                if self._pending_plan is plan_ref:
+                    self._pending_plan = None
+                    self._busy_kind = ""
+            planning_done.set()
 
     async def apply_daily_safe_plan(
         self,
@@ -1074,6 +1137,7 @@ class AiCleanerService:
                 }
 
             err_msg = err_bytes.decode("utf-8-sig", errors="replace").strip()
+            err_msg_safe = _redact_text_paths(err_msg)
             if "RequiresLargeCleanupConfirmation" in err_msg or "second confirmation in the GUI" in err_msg:
                 return {
                     "ok": False,
@@ -1089,14 +1153,14 @@ class AiCleanerService:
                     "ok": False,
                     "error_code": f"exit_{exit_code}",
                     "mode": clean_mode,
-                    "message": err_msg[:220] or f"清理助手异常退出（退出码 {exit_code}）",
+                    "message": err_msg_safe[:220] or f"清理助手异常退出（退出码 {exit_code}）",
                 }
             if not out_text:
                 return {
                     "ok": False,
                     "error_code": f"exit_{exit_code}",
                     "mode": clean_mode,
-                    "message": err_msg[:220] or f"清理助手未返回回执（退出码 {exit_code}）",
+                    "message": err_msg_safe[:220] or f"清理助手未返回回执（退出码 {exit_code}）",
                 }
 
             audit_obj = json.loads(out_text)
@@ -1167,6 +1231,21 @@ class AiCleanerService:
                 self._pending_plan = None
                 self._busy_kind = ""
 
+    async def _finalize_plan_abort(self, target: dict[str, Any], prev_state: str) -> None:
+        try:
+            await self._terminate_plan_process(target)
+            if prev_state == "PLANNING":
+                planning_done = target.get("planning_done")
+                if isinstance(planning_done, asyncio.Event):
+                    try:
+                        await asyncio.wait_for(planning_done.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            if prev_state != "COMMITTING" and self._pending_plan is target:
+                self._pending_plan = None
+                self._busy_kind = ""
+
     async def cancel_daily_safe_plan(
         self,
         plan_id: str = "",
@@ -1177,6 +1256,7 @@ class AiCleanerService:
     ) -> dict[str, Any]:
         req_pid = str(plan_id or "").strip()
         target: dict[str, Any] | None = None
+        prev_state = ""
         async with self._state_lock:
             cur = self._pending_plan
             if cur is None:
@@ -1185,71 +1265,77 @@ class AiCleanerService:
                 return {"ok": False, "error_code": "plan_mismatch", "message": "清理计划编号不匹配"}
             if not force and owner_sid and cur.get("owner_sid") != str(owner_sid):
                 return {"ok": False, "error_code": "plan_owner_mismatch", "message": "无权取消其他会话创建的清理计划"}
+            prev_state = str(cur.get("state") or "")
+            if reason == "expired" and prev_state == "COMMITTING":
+                return {"ok": False, "error_code": "already_committing", "message": "清理计划已进入提交阶段，忽略超时回调"}
             cur["aborted_by"] = reason
+            if prev_state != "COMMITTING":
+                cur["state"] = "ABORTING"
             target = cur
-            if cur.get("state") != "COMMITTING":
-                self._pending_plan = None
-                self._busy_kind = ""
         if target is not None:
-            await self._terminate_plan_process(target)
+            await self._finalize_plan_abort(target, prev_state)
         return {"ok": True, "plan_id": str((target or {}).get("plan_id") or ""), "message": "已取消本次冻结清理计划"}
 
     async def cancel_plans_for_ws(self, ws: Any, *, reason: str = "client_disconnected") -> None:
         if ws is None:
             return
         target: dict[str, Any] | None = None
+        prev_state = ""
         async with self._state_lock:
             cur = self._pending_plan
             if cur is not None and cur.get("owner_ws") is ws:
+                prev_state = str(cur.get("state") or "")
                 cur["aborted_by"] = reason
+                if prev_state != "COMMITTING":
+                    cur["state"] = "ABORTING"
                 target = cur
-                if cur.get("state") != "COMMITTING":
-                    self._pending_plan = None
-                    self._busy_kind = ""
         if target is not None:
-            await self._terminate_plan_process(target)
+            await self._finalize_plan_abort(target, prev_state)
 
     async def cancel_plans_for_session(self, session_id: str, *, reason: str = "session_revoked") -> None:
         clean_sid = str(session_id or "").strip()
         if not clean_sid:
             return
         target: dict[str, Any] | None = None
+        prev_state = ""
         async with self._state_lock:
             cur = self._pending_plan
             if cur is not None and cur.get("owner_sid") == clean_sid:
+                prev_state = str(cur.get("state") or "")
                 cur["aborted_by"] = reason
+                if prev_state != "COMMITTING":
+                    cur["state"] = "ABORTING"
                 target = cur
-                if cur.get("state") != "COMMITTING":
-                    self._pending_plan = None
-                    self._busy_kind = ""
         if target is not None:
-            await self._terminate_plan_process(target)
+            await self._finalize_plan_abort(target, prev_state)
 
     async def cancel_plans_below_epoch(self, min_epoch: int, *, reason: str = "revoke_all") -> None:
         target: dict[str, Any] | None = None
+        prev_state = ""
         async with self._state_lock:
             cur = self._pending_plan
             if cur is not None and int(cur.get("owner_epoch") or 0) < int(min_epoch):
+                prev_state = str(cur.get("state") or "")
                 cur["aborted_by"] = reason
+                if prev_state != "COMMITTING":
+                    cur["state"] = "ABORTING"
                 target = cur
-                if cur.get("state") != "COMMITTING":
-                    self._pending_plan = None
-                    self._busy_kind = ""
         if target is not None:
-            await self._terminate_plan_process(target)
+            await self._finalize_plan_abort(target, prev_state)
 
     async def cancel_all_plans(self, *, reason: str = "shutdown") -> None:
         target: dict[str, Any] | None = None
+        prev_state = ""
         async with self._state_lock:
             cur = self._pending_plan
             if cur is not None:
+                prev_state = str(cur.get("state") or "")
                 cur["aborted_by"] = reason
+                if prev_state != "COMMITTING":
+                    cur["state"] = "ABORTING"
                 target = cur
-                if cur.get("state") != "COMMITTING":
-                    self._pending_plan = None
-                    self._busy_kind = ""
         if target is not None:
-            await self._terminate_plan_process(target)
+            await self._finalize_plan_abort(target, prev_state)
 
     async def shutdown(self) -> None:
         await self.cancel_all_plans(reason="shutdown")

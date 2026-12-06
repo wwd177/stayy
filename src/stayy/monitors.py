@@ -168,35 +168,8 @@ def build_topology_from_rects(
     )
 
 
-def _ensure_dpi_aware_win32() -> None:
-    if sys.platform != "win32":
-        return
-    try:
-        user32 = ctypes.windll.user32
-        try:
-            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        except Exception:
-            user32.SetProcessDPIAware()
-    except Exception:
-        pass
-
-
-def enumerate_monitors() -> MonitorTopology:
-    """Enumerate live Windows displays in Per-Monitor V2 DPI coordinates with safe fallback."""
-    if sys.platform != "win32":
-        return build_topology_from_rects(
-            [("DISPLAY1", 0, 0, 1920, 1080, True)],
-            virtual_bounds=(0, 0, 1920, 1080),
-        )
-
-    _ensure_dpi_aware_win32()
+if sys.platform == "win32":
     from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    vx = int(user32.GetSystemMetrics(76))
-    vy = int(user32.GetSystemMetrics(77))
-    vw = max(1, int(user32.GetSystemMetrics(78)))
-    vh = max(1, int(user32.GetSystemMetrics(79)))
 
     class RECT(ctypes.Structure):
         _fields_ = [
@@ -215,37 +188,84 @@ def enumerate_monitors() -> MonitorTopology:
             ("szDevice", wintypes.WCHAR * 32),
         ]
 
-    hmonitor_t = getattr(wintypes, "HMONITOR", ctypes.c_void_p)
+    _HMONITOR_T = getattr(wintypes, "HMONITOR", ctypes.c_void_p)
     monitor_enum_proc = ctypes.WINFUNCTYPE(
-        wintypes.BOOL, hmonitor_t, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM
+        wintypes.BOOL, _HMONITOR_T, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM
     )
-    user32.EnumDisplayMonitors.argtypes = [
+
+    _WIN32_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+    _WIN32_USER32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _WIN32_USER32.GetSystemMetrics.restype = ctypes.c_int
+    _WIN32_USER32.EnumDisplayMonitors.argtypes = [
         wintypes.HDC,
         ctypes.POINTER(RECT),
         monitor_enum_proc,
         wintypes.LPARAM,
     ]
-    user32.EnumDisplayMonitors.restype = wintypes.BOOL
-    user32.GetMonitorInfoW.argtypes = [hmonitor_t, ctypes.POINTER(MONITORINFOEXW)]
-    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _WIN32_USER32.EnumDisplayMonitors.restype = wintypes.BOOL
+    _WIN32_USER32.GetMonitorInfoW.argtypes = [_HMONITOR_T, ctypes.POINTER(MONITORINFOEXW)]
+    _WIN32_USER32.GetMonitorInfoW.restype = wintypes.BOOL
+    _SET_DPI_CONTEXT = getattr(_WIN32_USER32, "SetProcessDpiAwarenessContext", None)
+    if _SET_DPI_CONTEXT is not None:
+        _SET_DPI_CONTEXT.argtypes = [ctypes.c_void_p]
+        _SET_DPI_CONTEXT.restype = wintypes.BOOL
+    _SET_DPI_AWARE = getattr(_WIN32_USER32, "SetProcessDPIAware", None)
+    if _SET_DPI_AWARE is not None:
+        _SET_DPI_AWARE.argtypes = []
+        _SET_DPI_AWARE.restype = wintypes.BOOL
+
+
+def _ensure_dpi_aware_win32() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        if _SET_DPI_CONTEXT is not None:
+            try:
+                _SET_DPI_CONTEXT(ctypes.c_void_p(-4))
+                return
+            except Exception:
+                pass
+        if _SET_DPI_AWARE is not None:
+            _SET_DPI_AWARE()
+    except Exception:
+        pass
+
+
+def enumerate_monitors() -> MonitorTopology:
+    """Enumerate live Windows displays in Per-Monitor V2 DPI coordinates with safe fallback."""
+    if sys.platform != "win32":
+        return build_topology_from_rects(
+            [("DISPLAY1", 0, 0, 1920, 1080, True)],
+            virtual_bounds=(0, 0, 1920, 1080),
+        )
+
+    _ensure_dpi_aware_win32()
+
+    vx = int(_WIN32_USER32.GetSystemMetrics(76))
+    vy = int(_WIN32_USER32.GetSystemMetrics(77))
+    vw = max(1, int(_WIN32_USER32.GetSystemMetrics(78)))
+    vh = max(1, int(_WIN32_USER32.GetSystemMetrics(79)))
 
     collected: list[tuple[str, int, int, int, int, bool]] = []
 
     @monitor_enum_proc
     def _cb(hmon, _hdc, _lprc, _lparam):
-        info = MONITORINFOEXW()
-        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
-        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
-            r = info.rcMonitor
-            w = max(1, int(r.right) - int(r.left))
-            h = max(1, int(r.bottom) - int(r.top))
-            is_prim = bool(int(info.dwFlags) & 1)
-            dev = str(info.szDevice or "").strip() or f"DISPLAY{len(collected) + 1}"
-            collected.append((dev, int(r.left), int(r.top), w, h, is_prim))
+        try:
+            info = MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if _WIN32_USER32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                r = info.rcMonitor
+                w = max(1, int(r.right) - int(r.left))
+                h = max(1, int(r.bottom) - int(r.top))
+                is_prim = bool(int(info.dwFlags) & 1)
+                dev = str(info.szDevice or "").strip() or f"DISPLAY{len(collected) + 1}"
+                collected.append((dev, int(r.left), int(r.top), w, h, is_prim))
+        except Exception:
+            pass
         return True
 
     try:
-        user32.EnumDisplayMonitors(None, None, _cb, 0)
+        _WIN32_USER32.EnumDisplayMonitors(None, None, _cb, 0)
     except Exception:
         collected.clear()
 

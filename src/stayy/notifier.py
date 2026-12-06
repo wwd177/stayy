@@ -70,14 +70,32 @@ def _scrub_url_secrets(err_text: str, raw_url: str) -> str:
     return s
 
 
+_CLOUD_METADATA_IPS: frozenset[str] = frozenset({"169.254.169.254", "100.100.100.200"})
+
+
 def _is_disallowed_ip(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private_host: bool
 ) -> bool:
-    # Always block link-local (169.254.0.0/16 cloud metadata), multicast, and unspecified
-    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+    check_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    # Always block cloud metadata IPs, link-local (169.254.0.0/16), multicast, and unspecified
+    if (
+        str(check_ip) in _CLOUD_METADATA_IPS
+        or check_ip.is_link_local
+        or check_ip.is_multicast
+        or check_ip.is_unspecified
+    ):
         return True
     if not allow_private_host:
-        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved:
+        if (
+            check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_reserved
+            or not check_ip.is_global
+        ):
             return True
     return False
 
@@ -107,10 +125,13 @@ def resolve_and_validate_webhook_url(
         return False, f"{label} 缺少有效主机名", []
     if allowed_hosts is not None and host not in allowed_hosts:
         return False, f"{label} 域名不在官方安全白名单中 ({redact_url(s)})", []
-    if host in {"localhost", "metadata.google.internal"} and not allow_private_host:
+    if host == "metadata.google.internal" or (host == "localhost" and not allow_private_host):
         return False, f"{label} 禁止指向本机或元数据域名", []
 
-    port = parsed.port or 443
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return False, f"{label} 端口格式无效 ({redact_url(s)})", []
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -365,7 +386,7 @@ class BarkNotifier:
         self._seen_events: OrderedDict[str, float] = OrderedDict()
         self._last_sent_mono: float = 0.0
         self._pending_coalesced: bool = False
-        self._pending_kind: str = "approval"
+        self._pending_kind: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -412,26 +433,30 @@ class BarkNotifier:
             if self._last_sent_mono > 0.0 and (now - self._last_sent_mono) < self.cooldown_seconds:
                 return False, "coalesced_in_cooldown"
 
-            send_kind = self._pending_kind
+            send_kind = self._pending_kind or "approval"
             self._pending_coalesced = False
-            self._pending_kind = "approval"
+            self._pending_kind = ""
             self._last_sent_mono = now
             target_url = self.push_url
             allow_priv = self.allow_private_host
 
         try:
-            ok, detail = self._sender_fn(
-                target_url,
-                kind=send_kind,
-                allow_private_host=allow_priv,
-            )
-        except TypeError:
-            ok, detail = self._sender_fn(target_url, allow_private_host=allow_priv)
+            try:
+                ok, detail = self._sender_fn(
+                    target_url,
+                    kind=send_kind,
+                    allow_private_host=allow_priv,
+                )
+            except TypeError:
+                ok, detail = self._sender_fn(target_url, allow_private_host=allow_priv)
+        except Exception as exc:
+            ok = False
+            detail = f"Bark 推送异常 ({redact_url(target_url)}): {_scrub_url_secrets(str(exc), target_url)}"
         if not ok:
             with self._lock:
-                self._pending_coalesced = True
-                if not self._pending_kind or send_kind == "approval":
+                if not self._pending_coalesced or send_kind == "approval":
                     self._pending_kind = send_kind
+                self._pending_coalesced = True
                 if self._last_sent_mono == now:
                     self._last_sent_mono = now - self.cooldown_seconds + min(5.0, self.cooldown_seconds)
             logger.warning("%s", detail)
@@ -581,7 +606,7 @@ class MultiChannelNotifier:
         self._seen_events: OrderedDict[str, float] = OrderedDict()
         self._last_sent_mono: float = 0.0
         self._pending_coalesced: bool = False
-        self._pending_kind: str = "approval"
+        self._pending_kind: str = ""
 
     def configured_channels(self) -> list[str]:
         channels: list[str] = []
@@ -660,22 +685,26 @@ class MultiChannelNotifier:
             if self._last_sent_mono > 0.0 and (now - self._last_sent_mono) < self.cooldown_seconds:
                 return False, "coalesced_in_cooldown"
 
-            send_kind = self._pending_kind
+            send_kind = self._pending_kind or "approval"
             self._pending_coalesced = False
-            self._pending_kind = "approval"
+            self._pending_kind = ""
             self._last_sent_mono = now
             allow_priv = self.allow_private_host
 
         success_msgs: list[str] = []
         fail_msgs: list[str] = []
         for ch_name, ch_url, ch_cid in targets:
-            ok, detail = self._sender_fn(
-                ch_name,
-                ch_url,
-                kind=send_kind,
-                chat_id=ch_cid,
-                allow_private_host=allow_priv,
-            )
+            try:
+                ok, detail = self._sender_fn(
+                    ch_name,
+                    ch_url,
+                    kind=send_kind,
+                    chat_id=ch_cid,
+                    allow_private_host=allow_priv,
+                )
+            except Exception as exc:
+                ok = False
+                detail = f"{ch_name} 推送异常 ({redact_url(ch_url)}): {_scrub_url_secrets(str(exc), ch_url)}"
             if ok:
                 success_msgs.append(detail)
             else:
@@ -686,9 +715,9 @@ class MultiChannelNotifier:
             return True, "; ".join(success_msgs)
 
         with self._lock:
-            self._pending_coalesced = True
-            if not self._pending_kind or send_kind == "approval":
+            if not self._pending_coalesced or send_kind == "approval":
                 self._pending_kind = send_kind
+            self._pending_coalesced = True
             if self._last_sent_mono == now:
                 self._last_sent_mono = now - self.cooldown_seconds + min(5.0, self.cooldown_seconds)
         return False, "; ".join(fail_msgs) or "delivery_failed"

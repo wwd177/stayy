@@ -7,6 +7,7 @@ const {
   requireValidWorkspaceDir,
   supportsEnforcedReadOnly,
   resolveRuntimeApiKey,
+  isLoopbackBaseUrl,
   freezeAttachmentForHistory
 } = require('./adapters');
 const { resolveSafeWorkspacePath, isBlockedSensitiveRelPath } = require('./workspace_tools');
@@ -154,7 +155,14 @@ function collectWorkspaceGitContext(workspaceDir, maxDiffChars = 12000, maxUntra
           skippedUntracked.push(`${relPath}（忽略目录、敏感凭据或二进制文件）`);
           continue;
         }
-        const absPath = path.resolve(workspaceDir, relPath);
+        let absPath = '';
+        try {
+          const safe = resolveSafeWorkspacePath(workspaceDir, relPath, { allowRoot: false });
+          absPath = safe.fullPath;
+        } catch (_) {
+          skippedUntracked.push(`${relPath}（安全沙箱拦截：符号链接、越界或敏感路径）`);
+          continue;
+        }
         try {
           const st = fs.statSync(absPath);
           if (!st.isFile()) {
@@ -320,11 +328,11 @@ function isLikelyConfigured(agent, allAgents = []) {
       return Boolean(agent.cliPath || agent.adapter === 'gemini_cli');
     case 'antigravity_sdk':
     case 'antigravity_gemini': {
-      const isLocalOpenAi = agent.baseUrl && (agent.baseUrl.includes('localhost') || agent.baseUrl.includes('127.0.0.1'));
+      const isLocalOpenAi = isLoopbackBaseUrl(agent.baseUrl);
       return Boolean(agent.cliPath && (ownOrEnvKey || isLocalOpenAi || hasAnySharedKey));
     }
     case 'openai_api': {
-      const isLocal = agent.baseUrl && (agent.baseUrl.includes('localhost') || agent.baseUrl.includes('127.0.0.1'));
+      const isLocal = isLoopbackBaseUrl(agent.baseUrl);
       return Boolean(ownOrEnvKey || isLocal);
     }
     case 'gemini_api':
@@ -911,11 +919,21 @@ class ChatOrchestrator {
           const groupMembers = (chat.memberIds || [])
             .map(id => allAgents.find(a => a.id === id))
             .filter(a => a && a.enabled);
-          const { mentionedAgents } = parseMentions(trimmed, groupMembers);
+          const parsedInterject = parseMentions(trimmed, groupMembers);
+          const interjectAll =
+            parsedInterject.all || (Array.isArray(targetAgentIds) && targetAgentIds.includes('__all__'));
           const chipTargets = Array.isArray(targetAgentIds)
             ? targetAgentIds.map(id => groupMembers.find(a => a.id === id)).filter(Boolean)
             : [];
-          const combinedTargets = [...chipTargets, ...mentionedAgents];
+          const combinedTargetMap = new Map();
+          if (interjectAll) {
+            for (const gm of groupMembers) combinedTargetMap.set(gm.id, gm);
+          } else {
+            for (const ag of [...chipTargets, ...parsedInterject.mentionedAgents]) {
+              if (ag && !combinedTargetMap.has(ag.id)) combinedTargetMap.set(ag.id, ag);
+            }
+          }
+          const combinedTargets = Array.from(combinedTargetMap.values());
           const speakMap = this.activeSpeakCounts.get(chatId);
           const maxRounds = Math.max(1, Math.min(4, Number(chat.maxRounds) || 2));
 
@@ -1099,6 +1117,7 @@ class ChatOrchestrator {
           thinkingEffort,
           readOnly: true,
           disableTools: true,
+          cliTimeoutSec: Number(this.store.getState().settings?.cliTimeoutSec) || 240,
           abortSignal: ctrl.signal,
           callbacks: {
             onDelta: d => {
@@ -1192,6 +1211,7 @@ class ChatOrchestrator {
         thinkingEffort,
         readOnly: true,
         disableTools: true,
+        cliTimeoutSec: Number(this.store.getState().settings?.cliTimeoutSec) || 240,
         abortSignal: abortController.signal,
         callbacks: {
           onDelta: d => {
@@ -1310,6 +1330,7 @@ class ChatOrchestrator {
         thinkingEffort,
         readOnly: true,
         disableTools: true,
+        cliTimeoutSec: Number(this.store.getState().settings?.cliTimeoutSec) || 240,
         abortSignal: abortController.signal,
         callbacks: {
           onDelta: d => {
@@ -1895,6 +1916,7 @@ class ChatOrchestrator {
             thinkingEffort,
             forceReadOnlyOnce
           }).then(msg => {
+            if (abortSignal.aborted) return msg;
             parStages[idx].status = msg?.isError ? 'error' : 'done';
             parStages[idx].durationMs = msg?.durationMs || 0;
             pushParPipeline();
@@ -1968,11 +1990,23 @@ class ChatOrchestrator {
 
           // Final synthesis by Lead Agent if at least 1 specialist contributed (and maxRounds >= 2)
           if (!abortSignal.aborted && ranCount >= 1 && maxRounds >= 2) {
-            // Mark any undispatched interjections already in chat.messages as dispatched so lead synthesis covers them once
             const pendList = this.pendingInterjections.get(chat.id);
             if (Array.isArray(pendList)) {
-              for (const item of pendList) {
-                item.dispatched = true;
+              const undispatched = pendList.filter(it => !it.dispatched);
+              // Tighten synthesis read-only whenever any undispatched interjection demands read-only isolation
+              if (undispatched.some(it => Boolean(it.forceReadOnlyOnce))) {
+                latchedForceRo = true;
+              }
+              for (const item of undispatched) {
+                const hasExplicitTargets = Array.isArray(item.targetAgentIds) && item.targetAgentIds.length > 0;
+                const parsedIt = parseMentions(item.content || '', groupMembers);
+                const hasMentionTargets = parsedIt.all || parsedIt.mentionedAgents.length > 0;
+                const requiresReadOnlySwitch = Boolean(item.forceReadOnlyOnce) && !Boolean(forceReadOnlyOnce) && !chat.readOnly;
+                // Only absorb plain non-targeted, non-mode-switching interjections into synthesis;
+                // targeted or read-only-isolated interjections stay undispatched for drainPendingInterjections().
+                if (!hasExplicitTargets && !hasMentionTargets && !requiresReadOnlySwitch) {
+                  item.dispatched = true;
+                }
               }
             }
             await this.runSingleAgentTurn({
@@ -2436,6 +2470,7 @@ class ChatOrchestrator {
         thinkingEffort: resolvedEffort,
         readOnly: effectiveReadOnly,
         useNativeDiffReview: Boolean(useNativeDiffReview),
+        cliTimeoutSec: Number(this.store.getState().settings?.cliTimeoutSec) || 240,
         abortSignal,
         callbacks: {
           onSession: sid => {
@@ -2526,7 +2561,7 @@ class ChatOrchestrator {
             chat.pinboardSeenVer[agent.id] = `${latestSid}:v${Number(chat.pinboard.version) || 1}`;
           }
           if (regeneratedFromId || (reuseMessage && overrideSessionId === null)) {
-            chat.lastSeenIndex[agent.id] = chat.messages.length;
+            chat.lastSeenIndex[agent.id] = historySnapshotMessages.length;
           } else if (!reuseMessage) {
             const prevIdx = typeof chat.lastSeenIndex[agent.id] === 'number' ? chat.lastSeenIndex[agent.id] : 0;
             chat.lastSeenIndex[agent.id] = Math.max(prevIdx, historySnapshotMessages.length);

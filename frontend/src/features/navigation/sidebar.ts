@@ -20,6 +20,7 @@ import type {
   ConvItem,
   HostEndpoints,
   IdeAction,
+  MediaRef,
   SlotsOverview,
 } from '../../types/protocol';
 import { escapeHtml, hapticTick, showToast } from '../../utils/escape';
@@ -705,7 +706,20 @@ export function renderHeroDeck(): void {
   hero.appendChild(qRow);
 }
 
-export function clearPendingNewConversation(expectedReqId = ''): void {
+function mergeUniqueAttachments(primary: MediaRef[], secondary: MediaRef[]): MediaRef[] {
+  const merged: MediaRef[] = [];
+  const seen = new Set<string>();
+  for (const att of [...primary, ...secondary]) {
+    if (!att || typeof att !== 'object') continue;
+    const key = att.media_id ? `id:${att.media_id}` : `meta:${att.name || ''}:${att.size || 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(att);
+  }
+  return merged;
+}
+
+export function clearPendingNewConversation(expectedReqId = '', rollback = false): void {
   if (expectedReqId && state.pendingNewConvReqId && expectedReqId !== state.pendingNewConvReqId) {
     return;
   }
@@ -713,15 +727,45 @@ export function clearPendingNewConversation(expectedReqId = ''): void {
     clearTimeout(state.pendingNewConvTimer);
     state.pendingNewConvTimer = null;
   }
-  if (state.pendingSwitchDraftSlot) {
-    delete state.slotDrafts[state.pendingSwitchDraftSlot];
-    delete state.slotAttachments[state.pendingSwitchDraftSlot];
+  const prevSnap = state.pendingNewConvPrev;
+  const draftKey = state.pendingSwitchDraftSlot;
+  const msgInput = $('msgInput') as HTMLTextAreaElement | null;
+  const pendingDraftText = rollback
+    ? (msgInput && msgInput.value) || (draftKey ? state.slotDrafts[draftKey] || '' : '')
+    : '';
+  const pendingAtts: MediaRef[] = rollback
+    ? mergeUniqueAttachments(
+        state.pendingAttachments,
+        draftKey && Array.isArray(state.slotAttachments[draftKey]) ? state.slotAttachments[draftKey] : []
+      )
+    : [];
+
+  if (draftKey) {
+    delete state.slotDrafts[draftKey];
+    delete state.slotAttachments[draftKey];
   }
   state.pendingNewConvReqId = '';
   state.pendingNewConvTarget = '';
   state.pendingNewConvFromModeSwitch = false;
   state.pendingSwitchDraftSlot = '';
   state.pendingSwitchDispatch = null;
+  state.pendingNewConvPrev = null;
+
+  if (rollback && prevSnap) {
+    state.activeConvId = prevSnap.prevConvId;
+    state.activeConvStore = prevSnap.prevConvStore;
+    const targetSlot = prevSnap.prevSlot || state.activeSlot || 'default-chat';
+    const origDraft = state.slotDrafts[targetSlot] || '';
+    if (pendingDraftText && pendingDraftText !== origDraft) {
+      state.slotDrafts[targetSlot] = origDraft.trim() ? `${origDraft}\n${pendingDraftText}` : pendingDraftText;
+    }
+    const origAtts = Array.isArray(state.slotAttachments[targetSlot]) ? state.slotAttachments[targetSlot] : [];
+    const mergedAtts = mergeUniqueAttachments(origAtts, pendingAtts);
+    if (mergedAtts.length > 0) {
+      state.slotAttachments[targetSlot] = mergedAtts;
+    }
+    actions.restoreSlotDraft(targetSlot, true);
+  }
 }
 
 function beginPendingNewConversation(targetStore: string, fromModeSwitch = false): string {
@@ -729,17 +773,23 @@ function beginPendingNewConversation(targetStore: string, fromModeSwitch = false
   const msgInput = $('msgInput') as HTMLTextAreaElement | null;
   let carriedDraft = '';
   let carriedAtts = [...state.pendingAttachments];
+  let prevSnapshot = state.pendingNewConvPrev;
   if (wasPending) {
-    carriedDraft = (msgInput && msgInput.value) || '';
     const prevKey = state.pendingSwitchDraftSlot;
-    if (prevKey && Array.isArray(state.slotAttachments[prevKey]) && !carriedAtts.length) {
-      carriedAtts = [...state.slotAttachments[prevKey]];
+    carriedDraft = (msgInput && msgInput.value) || (prevKey ? state.slotDrafts[prevKey] || '' : '');
+    if (prevKey && Array.isArray(state.slotAttachments[prevKey])) {
+      carriedAtts = mergeUniqueAttachments(carriedAtts, state.slotAttachments[prevKey]);
     }
   } else {
+    prevSnapshot = {
+      prevConvId: state.activeConvId,
+      prevConvStore: state.activeConvStore,
+      prevSlot: state.activeSlot || 'default-chat',
+    };
     actions.saveCurrentSlotState();
   }
 
-  clearPendingNewConversation();
+  clearPendingNewConversation('', false);
   const reqId = 'nc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
   const draftKey = 'pending:' + reqId;
   state.pendingNewConvReqId = reqId;
@@ -747,6 +797,7 @@ function beginPendingNewConversation(targetStore: string, fromModeSwitch = false
   state.pendingNewConvFromModeSwitch = fromModeSwitch;
   state.pendingSwitchDraftSlot = draftKey;
   state.pendingSwitchDispatch = null;
+  state.pendingNewConvPrev = prevSnapshot;
   state.activeConvId = '';
   state.activeConvStore = targetStore;
 
@@ -767,7 +818,7 @@ function beginPendingNewConversation(targetStore: string, fromModeSwitch = false
 
   state.pendingNewConvTimer = setTimeout(() => {
     if (state.pendingNewConvReqId !== reqId) return;
-    clearPendingNewConversation(reqId);
+    clearPendingNewConversation(reqId, true);
     refreshHeaderSubtitle();
     actions.refreshSendBtnVisual();
     showToast('切换会话超时，草稿已保留，请重试', 3200);
@@ -1287,7 +1338,7 @@ export function switchAssistantEngineMode(targetMode: string): void {
     );
     showToast(`正在切换至 ${storeDisplayName(targetMode)}...`, 1800);
   } else {
-    clearPendingNewConversation();
+    clearPendingNewConversation('', true);
     showToast('尚未连接电脑网关，请连接后再切换');
   }
   refreshHeaderSubtitle();

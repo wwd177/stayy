@@ -289,8 +289,28 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
       state.superTeamsActiveChat.oldestMessageId = incoming.oldestMessageId;
       state.superTeamsActiveChat.totalMessages = incoming.totalMessages;
     } else {
-      state.superTeamsActiveChat = incoming;
-      state.superTeamsActiveChatId = incoming.id;
+      const prevChat = state.superTeamsActiveChat;
+      const prevMsgs = prevChat && prevChat.id === incoming.id ? prevChat.messages || [] : [];
+      const incMsgs = incoming.messages || [];
+      let mergedIncoming = incoming;
+      if (prevChat && prevChat.id === incoming.id && prevMsgs.length > 0 && incMsgs.length > 0) {
+        const firstIncId = incMsgs[0].id;
+        const overlapIdx = prevMsgs.findIndex((m) => m.id === firstIncId);
+        if (overlapIdx > 0) {
+          const incIds = new Set(incMsgs.map((m) => m.id));
+          const olderPrefix = prevMsgs.slice(0, overlapIdx).filter((m) => !incIds.has(m.id));
+          if (olderPrefix.length > 0) {
+            mergedIncoming = {
+              ...incoming,
+              messages: [...olderPrefix, ...incMsgs],
+              hasMore: prevChat.hasMore,
+              oldestMessageId: prevChat.oldestMessageId || olderPrefix[0].id,
+            };
+          }
+        }
+      }
+      state.superTeamsActiveChat = mergedIncoming;
+      state.superTeamsActiveChatId = mergedIncoming.id;
     }
     syncSummaryFromDetail(state.superTeamsActiveChat);
     const editingFormOpen =
@@ -920,6 +940,13 @@ function sendSuperTeamsMessage(opts: { extraRoundOnly?: boolean; summarizeOnly?:
   const chat = state.superTeamsActiveChat;
   if (!stState?.online || !chat) {
     showToast('Super Teams 引擎当前未在线');
+    return;
+  }
+  if (state.superTeamsSending) {
+    return;
+  }
+  if (chat.busy && chat.type === 'dm') {
+    showToast('当前私聊成员正在回复中，请稍候...');
     return;
   }
   const inp = $('stMsgInput') as HTMLTextAreaElement | null;
@@ -1671,12 +1698,22 @@ export function renderSuperTeamsModal(): void {
     return;
   }
 
-  // Preserve active input drafts & focus when re-rendering shell
+  // Preserve active input drafts, scroll position & focus when re-rendering shell
   // Defer consuming stPendingPrefillDraft until #stMsgInput is actually rendered below
   const prevInputVal = stPendingPrefillDraft || (($('stMsgInput') as HTMLTextAreaElement | null)?.value) || '';
   const prevWasFocused = document.activeElement?.id === 'stMsgInput';
   const prevTaskInputVal = (($('stNewTaskInput') as HTMLInputElement | null)?.value) || '';
   const prevTaskFocused = document.activeElement?.id === 'stNewTaskInput';
+  const prevPbEl = $('stPinboardEditor') as HTMLTextAreaElement | null;
+  const prevPbFocused = document.activeElement?.id === 'stPinboardEditor';
+  const prevPbSelStart = prevPbFocused && prevPbEl ? prevPbEl.selectionStart : null;
+  const prevPbSelEnd = prevPbFocused && prevPbEl ? prevPbEl.selectionEnd : null;
+  const prevMsgListEl = $('stMsgList');
+  const prevMsgListChatId = prevMsgListEl?.dataset.stChatId || '';
+  const prevMsgListTop = prevMsgListEl ? prevMsgListEl.scrollTop : 0;
+  const prevMsgListNearBottom = prevMsgListEl
+    ? prevMsgListEl.scrollHeight - prevMsgListEl.scrollTop - prevMsgListEl.clientHeight < 64
+    : true;
 
   body.innerHTML = '';
   if (stState.embedded && !stState.online) {
@@ -1839,8 +1876,14 @@ export function renderSuperTeamsModal(): void {
     const msgList = document.createElement('div');
     msgList.id = 'stMsgList';
     msgList.className = 'st-msg-list';
+    msgList.dataset.stChatId = activeChat.id;
     mainPane.appendChild(msgList);
-    renderMessagesListOnly(true);
+    if (prevMsgListEl && prevMsgListChatId === activeChat.id && !prevMsgListNearBottom) {
+      renderMessagesListOnly(false);
+      msgList.scrollTop = prevMsgListTop;
+    } else {
+      renderMessagesListOnly(true);
+    }
 
     // Composer Box
     const dock = document.createElement('div');
@@ -1906,7 +1949,8 @@ export function renderSuperTeamsModal(): void {
     if (stPendingPrefillDraft) stPendingPrefillDraft = '';
     ta.addEventListener('keydown', (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
-      if (ev.key === 'Enter' && (!ev.shiftKey || ev.ctrlKey || ev.metaKey)) {
+      const isDesktopWide = typeof window !== 'undefined' && window.innerWidth > 700;
+      if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey || (isDesktopWide && !ev.shiftKey))) {
         ev.preventDefault();
         sendSuperTeamsMessage();
       }
@@ -2016,6 +2060,18 @@ export function renderSuperTeamsModal(): void {
       }
     });
     box.appendChild(ta);
+    if (prevPbFocused && !state.superTeamsActiveSubModal && !ta.disabled) {
+      queueMicrotask(() => {
+        ta.focus();
+        if (prevPbSelStart !== null && prevPbSelEnd !== null) {
+          try {
+            ta.setSelectionRange(prevPbSelStart, prevPbSelEnd);
+          } catch {
+            // Ignore selection restore error
+          }
+        }
+      });
+    }
 
     const acts = document.createElement('div');
     acts.className = 'eco-act-row';

@@ -73,7 +73,7 @@ function discoverCodexExe(hintPath = '') {
   return '';
 }
 
-function discoverLocalEnvironment(appRoot, savedCodexHint = '') {
+function discoverLocalEnvironment(appRoot, savedCodexHint = '', allowedWorkspaceRoots = []) {
   const home = os.homedir();
   const localPrograms = path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs');
 
@@ -103,12 +103,29 @@ function discoverLocalEnvironment(appRoot, savedCodexHint = '') {
     path.join(home, '.gemini', 'antigravity', 'bin', 'agentapi.bat')
   ]);
 
-  const preferredWorkspace = fs.existsSync('F:\\')
-    ? 'F:\\SuperTeams'
-    : path.join(home, '.gemini', 'antigravity', 'scratch');
-  try {
-    fs.mkdirSync(preferredWorkspace, { recursive: true });
-  } catch (_) {}
+  const hasExplicitRoots = Array.isArray(allowedWorkspaceRoots) && allowedWorkspaceRoots.length > 0;
+  let preferredWorkspace = '';
+  if (hasExplicitRoots) {
+    for (const rawRoot of allowedWorkspaceRoots) {
+      const cleanRoot = String(rawRoot || '').trim();
+      if (!cleanRoot || /^[\\/]{2}/.test(cleanRoot)) continue;
+      try {
+        const absRoot = path.resolve(cleanRoot);
+        const lst = fs.lstatSync(absRoot);
+        if (lst.isDirectory() && !lst.isSymbolicLink()) {
+          preferredWorkspace = fs.realpathSync(absRoot);
+          break;
+        }
+      } catch (_) {}
+    }
+  } else {
+    preferredWorkspace = fs.existsSync('F:\\')
+      ? 'F:\\SuperTeams'
+      : path.join(home, '.gemini', 'antigravity', 'scratch');
+    try {
+      fs.mkdirSync(preferredWorkspace, { recursive: true });
+    } catch (_) {}
+  }
 
   return {
     nodeExe,
@@ -377,13 +394,22 @@ class CredentialVault {
     }
   }
 
-  _persist() {
+  _persist({ scrubBackup = false } = {}) {
     fs.mkdirSync(this.dataDir, { recursive: true });
     const tmp = `${this.vaultPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     const bak = `${this.vaultPath}.bak`;
     const body = JSON.stringify({ version: 2, entries: this.entries }, null, 2);
     fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
-    if (fs.existsSync(this.vaultPath)) {
+    if (scrubBackup) {
+      // Overwrite or remove .bak immediately on deletion so revoked ciphertexts never linger on disk
+      try {
+        fs.writeFileSync(bak, body, { encoding: 'utf8', mode: 0o600 });
+      } catch (_) {
+        try {
+          if (fs.existsSync(bak)) fs.unlinkSync(bak);
+        } catch (_2) {}
+      }
+    } else if (fs.existsSync(this.vaultPath)) {
       try {
         fs.copyFileSync(this.vaultPath, bak);
       } catch (_) {}
@@ -473,7 +499,7 @@ class CredentialVault {
     if (credRef && Object.prototype.hasOwnProperty.call(this.entries, credRef)) {
       delete this.entries[credRef];
       try {
-        this._persist();
+        this._persist({ scrubBackup: true });
       } catch (_) {}
     }
   }
@@ -508,6 +534,7 @@ class AppStore {
   constructor(appRoot, dataDir, options = {}) {
     this.appRoot = appRoot;
     this.dataDir = dataDir;
+    this.allowedWorkspaceRoots = Array.isArray(options.allowedWorkspaceRoots) ? options.allowedWorkspaceRoots : [];
     this.filePath = path.join(dataDir, 'agent-wechat-state.json');
     this.vault = new CredentialVault(dataDir, options.safeStorage || null, {
       masterKeyBuf: options.masterKeyBuf || null
@@ -520,7 +547,7 @@ class AppStore {
         if (ag?.cliPath) savedCodexHint = ag.cliPath;
       }
     } catch (_) {}
-    this.envInfo = discoverLocalEnvironment(appRoot, savedCodexHint);
+    this.envInfo = discoverLocalEnvironment(appRoot, savedCodexHint, this.allowedWorkspaceRoots);
     this.state = null;
     this.saveTimer = null;
     this.load();
@@ -528,11 +555,20 @@ class AppStore {
 
   load() {
     fs.mkdirSync(this.dataDir, { recursive: true });
-    // #15: Parse all intact candidates and select the latest complete recovery point by (_saveSeq, _savedAt)
-    // so a fully written .tmp is NEVER overwritten by an older primary file after an interrupted rename!
+    // #15: Parse all intact candidates (including unique-named .<pid>.<hex>.tmp files) and select the latest complete
+    // recovery point by (_saveSeq, _savedAt) so a fully written .tmp is NEVER overwritten after an interrupted rename!
+    const tmpPattern = /^agent-wechat-state\.json(?:\.\d+\.[0-9a-f]+)?\.tmp$/i;
+    const discoveredTmpPaths = [];
+    try {
+      for (const entryName of fs.readdirSync(this.dataDir)) {
+        if (tmpPattern.test(entryName)) {
+          discoveredTmpPaths.push(path.join(this.dataDir, entryName));
+        }
+      }
+    } catch (_) {}
     const candidateSpecs = [
       { path: this.filePath, rank: 3 },
-      { path: `${this.filePath}.tmp`, rank: 2 },
+      ...discoveredTmpPaths.map(p => ({ path: p, rank: 2 })),
       { path: `${this.filePath}.bak`, rank: 1 }
     ];
     const validCandidates = [];
@@ -579,6 +615,7 @@ class AppStore {
       const primaryWasCorrupt = fs.existsSync(this.filePath) && !validCandidates.some(c => c.path === this.filePath);
       this.state = chosen.state;
 
+      let saveOk = true;
       if (chosen.path !== this.filePath) {
         if (primaryWasCorrupt) {
           try {
@@ -590,11 +627,18 @@ class AppStore {
           }
         }
         this.hydrateAndMigrateCredentials();
-        this.saveSync();
+        saveOk = this.saveSync();
       } else {
         const migratedSecrets = this.hydrateAndMigrateCredentials();
         if (migratedSecrets) {
-          this.saveSync();
+          saveOk = this.saveSync();
+        }
+      }
+      if (saveOk && discoveredTmpPaths.length > 0) {
+        for (const staleTmp of discoveredTmpPaths) {
+          try {
+            if (fs.existsSync(staleTmp)) fs.unlinkSync(staleTmp);
+          } catch (_) {}
         }
       }
       this.repairPathsIfNeeded();
@@ -823,12 +867,20 @@ class AppStore {
       const sanitizedAgents = (this.state.agents || []).map(ag => {
         const manualKey = typeof ag.apiKey === 'string' ? ag.apiKey.trim() : '';
         let credRef = ag.credentialRef || '';
-        const normBase = String(ag.baseUrl || '').trim().toLowerCase();
+        const normBase = String(ag.baseUrl || '').trim();
+        let officialHost = '';
+        if (normBase) {
+          try {
+            officialHost = (new URL(normBase).hostname || '').toLowerCase();
+          } catch (_) {
+            officialHost = '__invalid__';
+          }
+        }
         const isOfficialDefault =
           !normBase ||
-          normBase.includes('api.openai.com') ||
-          normBase.includes('api.deepseek.com') ||
-          normBase.includes('generativelanguage.googleapis.com');
+          officialHost === 'api.openai.com' ||
+          officialHost === 'api.deepseek.com' ||
+          officialHost === 'generativelanguage.googleapis.com';
         const shouldStripEnvDuplicate = isOfficialDefault && isCopiedFromEnvSecret(manualKey) && !credRef;
         if (manualKey && !shouldStripEnvDuplicate) {
           credRef = `vault:agent:${ag.id}`;
@@ -886,6 +938,7 @@ class AppStore {
     }
     const idx = agentData.id ? this.state.agents.findIndex(a => a.id === agentData.id) : -1;
     let targetId = agentData.id;
+    let credentialMutated = false;
 
     if (idx >= 0) {
       const existing = this.state.agents[idx];
@@ -902,6 +955,9 @@ class AppStore {
         // Astra P0-4: Clear previous API key if origin OR pathname changed without supplying a new key
         resolvedKey = '';
       }
+      credentialMutated = Boolean(
+        agentData.clearApiKey || incomingKey || endpointChanged || resolvedKey !== (existing.apiKey || '')
+      );
       const nextPatch = { ...agentData };
       delete nextPatch.clearApiKey;
       nextPatch.apiKey = resolvedKey;
@@ -910,6 +966,8 @@ class AppStore {
     } else {
       const randSuffix = crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       targetId = agentData.id || `agent-${randSuffix}`;
+      const initKey = agentData.clearApiKey ? '' : (agentData.apiKey || '').trim();
+      credentialMutated = Boolean(initKey);
       const newAgent = {
         id: targetId,
         name: agentData.name || '新 Agent',
@@ -921,7 +979,7 @@ class AppStore {
         cliPath: agentData.cliPath || '',
         nodePath: agentData.nodePath || this.envInfo.nodeExe || '',
         model: agentData.model || '',
-        apiKey: agentData.clearApiKey ? '' : (agentData.apiKey || '').trim(),
+        apiKey: initKey,
         baseUrl:
           agentData.baseUrl ||
           ((agentData.adapter || 'openai_api') === 'gemini_api'
@@ -972,7 +1030,15 @@ class AppStore {
       }
     }
 
-    this.scheduleSave();
+    if (credentialMutated) {
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      }
+      this.saveSync();
+    } else {
+      this.scheduleSave();
+    }
     return this.state;
   }
 
@@ -999,7 +1065,11 @@ class AppStore {
       if (c.lastSeenIndex) delete c.lastSeenIndex[agentId];
       if (c.pinboardSeenVer) delete c.pinboardSeenVer[agentId];
     }
-    this.scheduleSave();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.saveSync();
     return this.state;
   }
 

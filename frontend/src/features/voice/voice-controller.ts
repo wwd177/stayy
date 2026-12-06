@@ -9,8 +9,10 @@ let pendingApprovalCallback: (() => void) | null = null;
 let activeRecognition: SpeechRecognitionInstance | null = null;
 let activeVoiceListening = false;
 let activeVoiceUsesCloud = false;
+let voiceProbeInFlight = false;
 
 export function abortActiveVoiceRecognition(): void {
+  voiceProbeInFlight = false;
   const rec = activeRecognition;
   activeRecognition = null;
   activeVoiceListening = false;
@@ -27,7 +29,7 @@ export function abortActiveVoiceRecognition(): void {
 
 function consentStorageKey(hostId: string): string {
   const clean = String(hostId || '').trim();
-  return clean ? `${CONSENT_STORAGE_PREFIX}${clean}${CONSENT_KEY_SUFFIX}` : LEGACY_CONSENT_KEY;
+  return clean ? `${CONSENT_STORAGE_PREFIX}${encodeURIComponent(clean)}${CONSENT_KEY_SUFFIX}` : LEGACY_CONSENT_KEY;
 }
 
 export function hasCloudSttConsent(hostId: string): boolean {
@@ -246,13 +248,25 @@ export function initVoiceBindings(msgInput: HTMLTextAreaElement | null): void {
         activeRecognition.stop();
         return;
       }
-      void probeLocalOnlySupport().then((localOnlySupported) => {
-        if (localOnlySupported) {
-          startRecognition(true);
-          return;
-        }
-        runWithCloudSttConsent(state.activeHostId, () => startRecognition(false));
-      });
+      if (voiceProbeInFlight) return;
+      voiceProbeInFlight = true;
+      const hostAtClick = state.activeHostId;
+      void probeLocalOnlySupport()
+        .then((localOnlySupported) => {
+          if (!voiceProbeInFlight || hostAtClick !== state.activeHostId) {
+            voiceProbeInFlight = false;
+            return;
+          }
+          voiceProbeInFlight = false;
+          if (localOnlySupported) {
+            startRecognition(true);
+            return;
+          }
+          runWithCloudSttConsent(state.activeHostId, () => startRecognition(false));
+        })
+        .catch(() => {
+          voiceProbeInFlight = false;
+        });
     };
   } else if (voiceBtn && msgInput) {
     voiceBtn.onclick = () => {

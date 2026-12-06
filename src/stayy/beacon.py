@@ -30,7 +30,18 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
+from .tunnel_utils import sanitized_stayy_subprocess_env
+
 logger = logging.getLogger(__name__)
+
+
+def _beacon_git_extra() -> dict[str, Any]:
+    env = sanitized_stayy_subprocess_env()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    extra: dict[str, Any] = {"env": env}
+    if sys.platform == "win32":
+        extra["creationflags"] = CREATE_NO_WINDOW
+    return extra
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 PBKDF2_ITERATIONS = 100_000
@@ -170,7 +181,7 @@ def _normalize_safe_beacon_branch(branch: str) -> str | None:
 
 
 def _apply_git_push_rewrites(project_dir: Path, raw_url: str) -> str:
-    extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    extra = _beacon_git_extra()
     cwd_target = str(project_dir) if project_dir.is_dir() else None
     try:
         res = subprocess.run(
@@ -239,7 +250,7 @@ def resolve_explicit_beacon_target(
         remote_url = clean_remote
         is_literal_url = True
     else:
-        extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        extra = _beacon_git_extra()
         try:
             res = subprocess.run(
                 ["git", "remote", "get-url", "--push", "--all", clean_remote],
@@ -492,9 +503,34 @@ def build_static_pwa_bundle(
 ) -> tuple[dict[str, Any], str]:
     """Assemble the static iOS Standalone PWA shell + encrypted `beacon.json` into `stage_dir`."""
     stage_dir.mkdir(parents=True, exist_ok=True)
-    resolved_static = Path(static_dir) if static_dir is not None else (project_dir / "src" / "stayy" / "static")
+    frozen_meipass = (
+        Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        if getattr(sys, "frozen", False)
+        else None
+    )
+    if static_dir is not None:
+        resolved_static = Path(static_dir)
+    else:
+        static_candidates = [
+            project_dir / "src" / "stayy" / "static",
+            project_dir / "stayy" / "static",
+        ]
+        if frozen_meipass is not None:
+            static_candidates.extend(
+                [
+                    frozen_meipass / "stayy" / "static",
+                    frozen_meipass / "src" / "stayy" / "static",
+                ]
+            )
+        resolved_static = next(
+            (cand for cand in static_candidates if (cand / "index.html").is_file()),
+            static_candidates[0],
+        )
     src_html = resolved_static / "index.html"
-    assets_dir = project_dir / "assets"
+    assets_candidates = [project_dir / "assets"]
+    if frozen_meipass is not None:
+        assets_candidates.append(frozen_meipass / "assets")
+    assets_dir = next((cand for cand in assets_candidates if cand.is_dir()), assets_candidates[0])
 
     html_text = src_html.read_text(encoding="utf-8")
     repo_slug = f"{owner}/{repo}"
@@ -780,7 +816,7 @@ def publish_ios_pwa_and_beacon(
     remote_url, owner, repo, pages_url = gh_info
 
     stage_dir = project_dir / ".gh_pages_stage"
-    extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    extra = _beacon_git_extra()
 
     with _BEACON_PUBLISH_LOCK:
         prev_bstate = load_beacon_state(runtime_dir) if runtime_dir is not None else {}
@@ -931,10 +967,10 @@ def publish_ios_pwa_and_beacon(
                 "sw.js",
                 "manifest.json",
                 "beacon.json",
-                "apple-touch-icon.png",
-                "icon-192.png",
-                "icon-512.png",
             ]
+            for icon_name in ("apple-touch-icon.png", "icon-192.png", "icon-512.png"):
+                if (stage_dir / icon_name).is_file():
+                    stage_add_paths.append(icon_name)
             staged_assets_dir = stage_dir / "assets"
             if staged_assets_dir.is_dir() and any(staged_assets_dir.iterdir()):
                 stage_add_paths.append("assets")
@@ -947,7 +983,18 @@ def publish_ios_pwa_and_beacon(
                     f"暂存信标文件失败：{(add_res.stderr or add_res.stdout).strip()[:120]}",
                 )
 
-            c_res = _git("commit", "-m", "chore(pwa): sync encrypted Stayy beacon")
+            c_res = _git(
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "gpg.program=",
+                "-c",
+                "core.hooksPath=",
+                "commit",
+                "--no-verify",
+                "-m",
+                "chore(pwa): sync encrypted Stayy beacon",
+            )
             if c_res.returncode != 0:
                 _record_state("push_failed")
                 return (

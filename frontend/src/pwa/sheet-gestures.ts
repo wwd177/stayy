@@ -2,6 +2,12 @@ import { actions } from '../state/store';
 import { hapticTick } from '../utils/escape';
 
 function closeOverlayById(overlayEl: HTMLElement): void {
+  const sheet = overlayEl.querySelector('.sheet') as HTMLElement | null;
+  if (sheet) {
+    sheet.classList.remove('sheet-dragging');
+    sheet.style.transform = '';
+  }
+  overlayEl.style.opacity = '';
   const id = overlayEl.id;
   if (id === 'deskModal') {
     actions.closeDesktopModal();
@@ -44,16 +50,39 @@ export function initSheetSwipeGestures(): void {
     let lastDy = 0;
     let startTs = 0;
     let sheetHeight = 360;
+    let snapBackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetSheetDragState = (): void => {
+      if (snapBackTimer) {
+        clearTimeout(snapBackTimer);
+        snapBackTimer = null;
+      }
+      dragging = false;
+      lockedDown = false;
+      lastDy = 0;
+      sheet.classList.remove('sheet-dragging');
+      sheet.style.transform = '';
+      overlay.style.opacity = '';
+    };
+
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => {
+        if (!overlay.classList.contains('show')) {
+          resetSheetDragState();
+        }
+      });
+      mo.observe(overlay, { attributes: true, attributeFilter: ['class'] });
+    }
 
     sheet.addEventListener(
       'touchstart',
       (ev) => {
         if (!overlay.classList.contains('show') || ev.touches.length !== 1) {
-          dragging = false;
+          resetSheetDragState();
           return;
         }
         if (overlay.classList.contains('immersive')) {
-          dragging = false;
+          resetSheetDragState();
           return;
         }
         const target = ev.target as HTMLElement | null;
@@ -111,9 +140,17 @@ export function initSheetSwipeGestures(): void {
     );
 
     const finishDrag = () => {
-      if (!dragging) return;
+      if (!dragging) {
+        if (sheet.classList.contains('sheet-dragging') || sheet.style.transform || overlay.style.opacity) {
+          resetSheetDragState();
+        }
+        return;
+      }
       dragging = false;
-      if (!lockedDown) return;
+      if (!lockedDown) {
+        resetSheetDragState();
+        return;
+      }
       lockedDown = false;
 
       sheet.classList.remove('sheet-dragging');
@@ -123,19 +160,25 @@ export function initSheetSwipeGestures(): void {
 
       overlay.style.opacity = '';
       if (shouldDismiss) {
-        sheet.style.transform = '';
+        resetSheetDragState();
         hapticTick(8);
         closeOverlayById(overlay);
       } else {
+        if (snapBackTimer) clearTimeout(snapBackTimer);
         sheet.style.transform = 'translate3d(0, 0, 0)';
-        setTimeout(() => {
-          if (!lockedDown) sheet.style.transform = '';
+        snapBackTimer = setTimeout(() => {
+          snapBackTimer = null;
+          if (!lockedDown) {
+            sheet.classList.remove('sheet-dragging');
+            sheet.style.transform = '';
+            overlay.style.opacity = '';
+          }
         }, 260);
       }
       lastDy = 0;
     };
 
     sheet.addEventListener('touchend', finishDrag, { passive: true });
-    sheet.addEventListener('touchcancel', finishDrag, { passive: true });
+    sheet.addEventListener('touchcancel', resetSheetDragState, { passive: true });
   });
 }

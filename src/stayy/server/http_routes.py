@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import math
 import mimetypes
@@ -245,7 +246,59 @@ class HttpRoutesMixin:
             allowed.add(self._beacon_allowed_origin)
         return allowed
 
-    def _is_allowed_origin(self, origin_hdr: str, host_hdr: str, headers: Headers | None = None) -> bool:
+    @staticmethod
+    def _extract_peer_ip(
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> str | None:
+        if peer_ip is not None:
+            return str(peer_ip).strip()
+        if connection is not None:
+            peer = getattr(connection, "remote_address", None)
+            if isinstance(peer, tuple) and peer:
+                return str(peer[0]).strip()
+        return None
+
+    @staticmethod
+    def _is_loopback_peer_ip(ip_str: str | None) -> bool:
+        if not ip_str:
+            return False
+        s = ip_str.strip().lower()
+        if s in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}:
+            return True
+        try:
+            ip_obj = ipaddress.ip_address(s)
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                return bool(ip_obj.ipv4_mapped.is_loopback)
+            return bool(ip_obj.is_loopback)
+        except ValueError:
+            return False
+
+    def _is_trusted_proxy_peer(
+        self,
+        headers: Headers | None,
+        *,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> bool:
+        if headers is None or not bool(self.config.trust_cf_proxy_headers):
+            return False
+        resolved_peer = self._extract_peer_ip(connection, peer_ip)
+        if resolved_peer is not None:
+            return self._is_loopback_peer_ip(resolved_peer)
+        # Fallback for direct unit-test calls without connection/peer_ip: only trust when Host itself is loopback
+        h_host, _ = self._parse_host_header(str(headers.get("Host") or ""))
+        return self._is_loopback_peer_ip(h_host)
+
+    def _is_allowed_origin(
+        self,
+        origin_hdr: str,
+        host_hdr: str,
+        headers: Headers | None = None,
+        *,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> bool:
         if not origin_hdr:
             return True
         tup = self._origin_tuple_from_url(origin_hdr)
@@ -257,15 +310,20 @@ class HttpRoutesMixin:
         if any(ek_host == tup[1] for _, ek_host, _ in explicit_tups):
             return False
         xf_https = (
-            headers is not None
-            and self.config.trust_cf_proxy_headers
+            self._is_trusted_proxy_peer(headers, connection=connection, peer_ip=peer_ip)
             and (headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
         )
         h_host, _ = self._parse_host_header(host_hdr)
         req_https = bool(xf_https or h_host.endswith(".trycloudflare.com") or h_host.endswith(".ts.net"))
         return tup in self._allowed_origin_tuples(host_hdr, is_https=req_https)
 
-    def _is_same_origin_post(self, headers: Headers | None) -> bool:
+    def _is_same_origin_post(
+        self,
+        headers: Headers | None,
+        *,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> bool:
         if headers is None:
             return True
         sfs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -274,19 +332,26 @@ class HttpRoutesMixin:
         origin_hdr = (headers.get("Origin") or "").strip()
         host_hdr = (headers.get("Host") or "").strip()
         if origin_hdr:
-            return self._is_allowed_origin(origin_hdr, host_hdr, headers)
+            return self._is_allowed_origin(
+                origin_hdr, host_hdr, headers, connection=connection, peer_ip=peer_ip
+            )
         return True
 
-    def _is_https_request(self, headers: Headers | None) -> bool:
+    def _is_https_request(
+        self,
+        headers: Headers | None,
+        *,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> bool:
         xf_proto = (
             (headers.get("X-Forwarded-Proto") or "").strip().lower()
-            if (headers is not None and self.config.trust_cf_proxy_headers)
+            if self._is_trusted_proxy_peer(headers, connection=connection, peer_ip=peer_ip)
             else ""
         )
         if xf_proto == "https":
             return True
         if headers is not None:
-            origin_hdr = (headers.get("Origin") or "").strip()
             host_hdr = (headers.get("Host") or "").strip()
             h_host, _ = self._parse_host_header(host_hdr)
             raw_pub_url = str(getattr(self.config, "public_base_url", "") or "").strip()
@@ -299,24 +364,42 @@ class HttpRoutesMixin:
                 ts_tup = self._origin_tuple_from_url(raw_ts_url)
                 if ts_tup is not None and ts_tup[1] == h_host:
                     return True
-            if origin_hdr.lower().startswith("https://") and self._is_allowed_origin(origin_hdr, host_hdr, headers):
-                return True
+            if h_host.endswith(".trycloudflare.com"):
+                resolved_peer = self._extract_peer_ip(connection, peer_ip)
+                if resolved_peer is None or self._is_loopback_peer_ip(resolved_peer):
+                    return True
         return False
 
-    def _session_cookie_header(self, sess_tok: str, headers: Headers | None, *, max_age: int | None = None) -> str:
-        is_https = self._is_https_request(headers)
+    def _session_cookie_header(
+        self,
+        sess_tok: str,
+        headers: Headers | None,
+        *,
+        max_age: int | None = None,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> str:
+        is_https = self._is_https_request(headers, connection=connection, peer_ip=peer_ip)
         if is_https:
             age = max_age if max_age is not None else 2592000
             return f"__Host-stayy_session={sess_tok}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict; Secure"
         age = max_age if max_age is not None else 86400
         return f"stayy_session={sess_tok}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict"
 
-    def _cors_headers(self, headers: Headers | None) -> dict[str, str]:
+    def _cors_headers(
+        self,
+        headers: Headers | None,
+        *,
+        connection: ServerConnection | None = None,
+        peer_ip: str | None = None,
+    ) -> dict[str, str]:
         if headers is None:
             return {}
         origin_hdr = (headers.get("Origin") or "").strip()
         host_hdr = (headers.get("Host") or "").strip()
-        if origin_hdr and self._is_allowed_origin(origin_hdr, host_hdr, headers):
+        if origin_hdr and self._is_allowed_origin(
+            origin_hdr, host_hdr, headers, connection=connection, peer_ip=peer_ip
+        ):
             p = urlsplit(origin_hdr)
             # Only reflect CORS header when cross-origin (origin netloc != host)
             if p.netloc.strip().lower() != host_hdr.strip().lower():
@@ -598,15 +681,29 @@ class HttpRoutesMixin:
             return default
         return max(min_val, min(max_val, f))
 
+    def _cors_headers_for_request(
+        self,
+        headers: Headers | None,
+        connection: ServerConnection | None = None,
+    ) -> dict[str, str]:
+        if type(self)._cors_headers is not HttpRoutesMixin._cors_headers or "_cors_headers" in getattr(self, "__dict__", {}):
+            return self._cors_headers(headers)
+        return self._cors_headers(headers, connection=connection)
+
     def _http_response(
         self,
         status: int,
         reason: str,
         body: bytes,
         content_type: str,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | list[tuple[str, str]] | None = None,
     ) -> Response:
-        has_custom_cl = any(k.lower() == "content-length" for k in (extra_headers or ()))
+        extra_items: list[tuple[str, str]] = (
+            list(extra_headers.items())
+            if isinstance(extra_headers, dict)
+            else list(extra_headers or ())
+        )
+        has_custom_cl = any(k.lower() == "content-length" for k, _ in extra_items)
         base_hdrs = [("Content-Type", content_type)]
         if not has_custom_cl:
             base_hdrs.append(("Content-Length", str(len(body))))
@@ -617,10 +714,32 @@ class HttpRoutesMixin:
             ]
         )
         hdrs = Headers(base_hdrs)
-        if extra_headers:
-            for k, v in extra_headers.items():
-                hdrs[k] = v
+        for k, v in extra_items:
+            hdrs[k] = v
         return Response(status, reason, hdrs, body)
+
+    def _http_response_for_method(
+        self,
+        is_head: bool,
+        status: int,
+        reason: str,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | list[tuple[str, str]] | None = None,
+    ) -> Response:
+        if not is_head:
+            return self._http_response(status, reason, body, content_type, extra_headers)
+        if isinstance(extra_headers, list):
+            has_cl = any(k.lower() == "content-length" for k, _ in extra_headers)
+            hdrs_out: dict[str, str] | list[tuple[str, str]] = (
+                extra_headers if has_cl else [*extra_headers, ("Content-Length", str(len(body)))]
+            )
+        else:
+            hdr_dict = dict(extra_headers or {})
+            if not any(k.lower() == "content-length" for k in hdr_dict):
+                hdr_dict["Content-Length"] = str(len(body))
+            hdrs_out = hdr_dict
+        return self._http_response(status, reason, b"", content_type, hdrs_out)
 
     async def _process_request(
         self, connection: ServerConnection, request: Request
@@ -636,12 +755,13 @@ class HttpRoutesMixin:
             return self._http_response(404, "Not Found", b"Not Found", "text/plain")
 
         req_method = str(getattr(request, "method", "GET") or "GET").upper()
+        is_head = req_method == "HEAD"
         ip = self._client_ip(connection, request.headers)
 
         if req_method == "POST":
             if path not in {"/api/pair", "/api/auth/login", "/api/auth/logout"}:
                 return self._http_response(405, "Method Not Allowed", b"Method Not Allowed", "text/plain")
-            if not self._is_same_origin_post(request.headers):
+            if not self._is_same_origin_post(request.headers, connection=connection):
                 return self._http_response(
                     403,
                     "Forbidden",
@@ -653,7 +773,7 @@ class HttpRoutesMixin:
             if path == "/api/pair":
                 pair_code = (request.headers.get("X-Pair-Code") or "").strip()
                 ua_label = parse_device_label(request.headers.get("User-Agent") or "")
-                is_https = self._is_https_request(request.headers)
+                is_https = self._is_https_request(request.headers, connection=connection)
                 exp_sec = 2592000 if is_https else 86400
                 pair_status, issued_sess, sid_pair, _ep, issued_exp = self.auth.exchange_pairing_code_detailed(
                     pair_code, ip, session_ttl_sec=float(exp_sec), device_label=ua_label
@@ -712,7 +832,9 @@ class HttpRoutesMixin:
                     "application/json; charset=utf-8",
                     {
                         "Cache-Control": "no-store",
-                        "Set-Cookie": self._session_cookie_header(issued_sess, request.headers, max_age=actual_exp_sec),
+                        "Set-Cookie": self._session_cookie_header(
+                            issued_sess, request.headers, max_age=actual_exp_sec, connection=connection
+                        ),
                     },
                 )
 
@@ -724,8 +846,21 @@ class HttpRoutesMixin:
                         cred, ip, allow_master=False, record_failure=False
                     )
                     if ok_s and sid_s:
+                        rev_res = await self._revoke_single_session_detailed(
+                            sid_s, actor_ip=ip, reason_tag="logout"
+                        )
+                        if not rev_res.get("ok"):
+                            err_reason = str(rev_res.get("reason") or "revoke_failed")
+                            err_status = 409 if err_reason in {"not_found", "already_revoked", "conflict"} else 500
+                            err_phrase = "Conflict" if err_status == 409 else "Internal Server Error"
+                            return self._http_response(
+                                err_status,
+                                err_phrase,
+                                json.dumps({"ok": False, "revoked": False, "error": err_reason}).encode("utf-8"),
+                                "application/json; charset=utf-8",
+                                {"Cache-Control": "no-store"},
+                            )
                         revoked_sid = sid_s
-                        await self._revoke_single_session_detailed(sid_s, actor_ip=ip, reason_tag="logout")
                         ua_label = parse_device_label(request.headers.get("User-Agent") or "")
                         await asyncio.to_thread(
                             self.audit_logger.record,
@@ -739,10 +874,11 @@ class HttpRoutesMixin:
                     "OK",
                     json.dumps({"ok": True, "revoked": bool(revoked_sid)}).encode("utf-8"),
                     "application/json; charset=utf-8",
-                    {
-                        "Cache-Control": "no-store",
-                        "Set-Cookie": self._session_cookie_header("", request.headers, max_age=0),
-                    },
+                    [
+                        ("Cache-Control", "no-store"),
+                        ("Set-Cookie", "stayy_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+                        ("Set-Cookie", "__Host-stayy_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"),
+                    ],
                 )
 
             # POST /api/auth/login (explicit token submitted via header -> exchange for signed session cookie)
@@ -753,7 +889,7 @@ class HttpRoutesMixin:
                 else (request.headers.get("X-Access-Token") or "").strip()
             )
             ua_label = parse_device_label(request.headers.get("User-Agent") or "")
-            is_https = self._is_https_request(request.headers)
+            is_https = self._is_https_request(request.headers, connection=connection)
             exp_sec = 2592000 if is_https else 86400
             login_status, sess_tok, sid_login, issued_exp = self.auth.authenticate_and_issue_session_detailed(
                 tok_hdr,
@@ -816,7 +952,9 @@ class HttpRoutesMixin:
                 "application/json; charset=utf-8",
                 {
                     "Cache-Control": "no-store",
-                    "Set-Cookie": self._session_cookie_header(sess_tok, request.headers, max_age=actual_exp_sec),
+                    "Set-Cookie": self._session_cookie_header(
+                        sess_tok, request.headers, max_age=actual_exp_sec, connection=connection
+                    ),
                 },
             )
 
@@ -827,17 +965,25 @@ class HttpRoutesMixin:
             static_dir = self._resolve_static_dir()
             html_file = static_dir / "index.html"
             if not html_file.is_file():
-                return self._http_response(404, "Not Found", b"Missing index.html", "text/plain")
+                return self._http_response_for_method(
+                    is_head, 404, "Not Found", b"Missing index.html", "text/plain"
+                )
+            if is_head:
+                st_sz = (await asyncio.to_thread(html_file.stat)).st_size
+                return self._http_response(
+                    200,
+                    "OK",
+                    b"",
+                    "text/html; charset=utf-8",
+                    {"Cache-Control": "no-cache", "Content-Length": str(st_sz)},
+                )
             body = await asyncio.to_thread(html_file.read_bytes)
             return self._http_response(
                 200,
                 "OK",
-                b"" if req_method == "HEAD" else body,
+                body,
                 "text/html; charset=utf-8",
-                {
-                    "Cache-Control": "no-cache",
-                    **({"Content-Length": str(len(body))} if req_method == "HEAD" else {}),
-                },
+                {"Cache-Control": "no-cache"},
             )
 
         if path.startswith("/assets/"):
@@ -853,25 +999,24 @@ class HttpRoutesMixin:
                 or "\x00" in decoded_rel
                 or not _SAFE_STATIC_ASSET_NAME_RE.fullmatch(raw_rel)
             ):
-                return self._http_response(404, "Not Found", b"Not Found", "text/plain")
+                return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")
             static_dir = self._resolve_static_dir()
             assets_dir_path = static_dir / "assets"
             if (
                 not assets_dir_path.is_dir()
                 or _is_reparse_or_link(assets_dir_path)
             ):
-                return self._http_response(404, "Not Found", b"Not Found", "text/plain")
+                return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")
             candidate = assets_dir_path / raw_rel
             if candidate.is_symlink() or not candidate.is_file():
-                return self._http_response(404, "Not Found", b"Not Found", "text/plain")
+                return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")
             try:
                 resolved_root = assets_dir_path.resolve(strict=True)
                 resolved_file = candidate.resolve(strict=True)
             except OSError:
-                return self._http_response(404, "Not Found", b"Not Found", "text/plain")
+                return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")
             if resolved_file.parent != resolved_root:
-                return self._http_response(404, "Not Found", b"Not Found", "text/plain")
-            body = await asyncio.to_thread(resolved_file.read_bytes)
+                return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")
             ext = resolved_file.suffix.lower()
             if ext in {".js", ".mjs"}:
                 mime = "application/javascript; charset=utf-8"
@@ -885,15 +1030,22 @@ class HttpRoutesMixin:
                 if _FINGERPRINTED_ASSET_RE.search(raw_rel)
                 else "no-cache"
             )
+            if is_head:
+                st_sz = (await asyncio.to_thread(resolved_file.stat)).st_size
+                return self._http_response(
+                    200,
+                    "OK",
+                    b"",
+                    mime,
+                    {"Cache-Control": cache_ctrl, "Content-Length": str(st_sz)},
+                )
+            body = await asyncio.to_thread(resolved_file.read_bytes)
             return self._http_response(
                 200,
                 "OK",
-                b"" if req_method == "HEAD" else body,
+                body,
                 mime,
-                {
-                    "Cache-Control": cache_ctrl,
-                    **({"Content-Length": str(len(body))} if req_method == "HEAD" else {}),
-                },
+                {"Cache-Control": cache_ctrl},
             )
 
         if path == "/manifest.json":
@@ -914,7 +1066,8 @@ class HttpRoutesMixin:
                 ],
             }
             body = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
-            return self._http_response(
+            return self._http_response_for_method(
+                is_head,
                 200,
                 "OK",
                 body,
@@ -924,7 +1077,8 @@ class HttpRoutesMixin:
 
         if path == "/sw.js":
             sw_js = await asyncio.to_thread(self._build_direct_sw_js)
-            return self._http_response(
+            return self._http_response_for_method(
+                is_head,
                 200,
                 "OK",
                 sw_js.encode("utf-8"),
@@ -944,8 +1098,9 @@ class HttpRoutesMixin:
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
-            hdrs_ping = {"Cache-Control": "no-store", **self._cors_headers(request.headers)}
-            return self._http_response(
+            hdrs_ping = {"Cache-Control": "no-store", **self._cors_headers_for_request(request.headers, connection)}
+            return self._http_response_for_method(
+                is_head,
                 200,
                 "OK",
                 body,
@@ -959,27 +1114,47 @@ class HttpRoutesMixin:
             if not icon_file.is_file() and path == "/apple-touch-icon.png":
                 icon_file = assets_dir / "icon-192.png"
             if icon_file.is_file():
+                cors_icon = self._cors_headers_for_request(request.headers, connection)
+                if is_head:
+                    st_sz = (await asyncio.to_thread(icon_file.stat)).st_size
+                    return self._http_response(
+                        200,
+                        "OK",
+                        b"",
+                        "image/png",
+                        {"Cache-Control": "max-age=86400", "Content-Length": str(st_sz), **cors_icon},
+                    )
                 body = await asyncio.to_thread(icon_file.read_bytes)
                 return self._http_response(
                     200,
                     "OK",
                     body,
                     "image/png",
-                    {"Cache-Control": "max-age=86400", **self._cors_headers(request.headers)},
+                    {"Cache-Control": "max-age=86400", **cors_icon},
                 )
 
         if path == "/favicon.ico":
             assets_dir = Path(wp_attr("ASSETS_DIR", ASSETS_DIR))
             ico_file = assets_dir / "app.ico"
             if ico_file.is_file():
+                if is_head:
+                    st_sz = (await asyncio.to_thread(ico_file.stat)).st_size
+                    return self._http_response(
+                        200,
+                        "OK",
+                        b"",
+                        "image/x-icon",
+                        {"Cache-Control": "max-age=86400", "Content-Length": str(st_sz)},
+                    )
                 body = await asyncio.to_thread(ico_file.read_bytes)
                 return self._http_response(200, "OK", body, "image/x-icon", {"Cache-Control": "max-age=86400"})
 
         if path.startswith("/dl/"):
-            cors = self._cors_headers(request.headers)
+            cors = self._cors_headers_for_request(request.headers, connection)
             ip = self._client_ip(connection, request.headers)
             if self.auth.is_media_ip_locked(ip):
-                return self._http_response(
+                return self._http_response_for_method(
+                    is_head,
                     429,
                     "Too Many Requests",
                     b"",
@@ -997,7 +1172,8 @@ class HttpRoutesMixin:
             if not (ok_cred or ticket_status == "valid"):
                 if ticket_status != "expired":
                     self.auth.record_media_auth_failure(ip)
-                return self._http_response(
+                return self._http_response_for_method(
+                    is_head,
                     401,
                     "Unauthorized",
                     b"",
@@ -1012,7 +1188,8 @@ class HttpRoutesMixin:
             elif media_id in self._live_frame_registry and self._live_frame_epochs.get(media_id, 0) == cur_ep:
                 target = self._live_frame_registry.get(media_id)
             if target is None or not is_safe_outbound_file(target, image_only=False):
-                return self._http_response(
+                return self._http_response_for_method(
+                    is_head,
                     404,
                     "Not Found",
                     b"",
@@ -1021,9 +1198,15 @@ class HttpRoutesMixin:
                 )
 
             try:
-                body = await asyncio.to_thread(target.read_bytes)
+                if is_head:
+                    file_size = (await asyncio.to_thread(target.stat)).st_size
+                    body = b""
+                else:
+                    body = await asyncio.to_thread(target.read_bytes)
+                    file_size = len(body)
             except (FileNotFoundError, OSError):
-                return self._http_response(
+                return self._http_response_for_method(
+                    is_head,
                     404,
                     "Not Found",
                     b"",
@@ -1044,6 +1227,7 @@ class HttpRoutesMixin:
             extra_headers = {
                 "Content-Disposition": f"{disp_type}; filename*=UTF-8''{encoded_name}",
                 "Cache-Control": "private, no-store",
+                **({"Content-Length": str(file_size)} if is_head else {}),
                 **cors,
             }
             if not is_safe_inline:
@@ -1053,9 +1237,9 @@ class HttpRoutesMixin:
             return self._http_response(
                 200,
                 "OK",
-                body,
+                b"" if is_head else body,
                 resp_mime,
                 extra_headers,
             )
 
-        return self._http_response(404, "Not Found", b"Not Found", "text/plain")
+        return self._http_response_for_method(is_head, 404, "Not Found", b"Not Found", "text/plain")

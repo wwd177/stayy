@@ -139,7 +139,12 @@ class RemoteDesktopMixin:
 
     def _build_capabilities(self) -> dict[str, Any]:
         bstat = self._build_backend_status()
-        hw_desktop = (sys.platform == "win32") or self._custom_desktop_input
+        plat = getattr(self, "_platform", None)
+        plat_desk_ok = True if plat is None else bool(getattr(plat, "supports_desktop_control", True))
+        plat_clip_ok = True if plat is None else bool(getattr(plat, "supports_clipboard", True))
+        hw_desktop = plat_desk_ok and ((sys.platform == "win32") or bool(self._custom_desktop_input))
+        desk_enabled = bool(self.remote_desktop_enabled and hw_desktop)
+        clip_enabled = bool(self.remote_clipboard_enabled and plat_clip_ok)
         return {
             "ide": {
                 "chat": bstat["ide_available"] or self._pc_window_sender is not None,
@@ -160,12 +165,12 @@ class RemoteDesktopMixin:
                 "cancel": True,
             },
             "remote_desktop": {
-                "enabled": bool(self.remote_desktop_enabled and hw_desktop),
-                "loupe": bool(self.remote_desktop_enabled),
-                "trackpad": bool(self.remote_desktop_enabled),
+                "enabled": desk_enabled,
+                "loupe": desk_enabled,
+                "trackpad": desk_enabled,
             },
             "remote_clipboard": {
-                "enabled": bool(self.remote_clipboard_enabled),
+                "enabled": clip_enabled,
             },
             "remote_task_runner": {
                 "enabled": bool(getattr(self, "remote_task_runner_enabled", False)),
@@ -318,9 +323,16 @@ class RemoteDesktopMixin:
                             raise pending_cancel
 
                     try:
+                        plat = getattr(self, "_platform", None)
+                        plat_desk_ok = True if plat is None else bool(getattr(plat, "supports_desktop_control", True))
+                        plat_clip_ok = True if plat is None else bool(getattr(plat, "supports_clipboard", True))
                         with self._remote_desktop_guard_lock:
                             if req_desk is not None:
-                                if req_desk is True and self._remote_desktop_barrier_dirty:
+                                if req_desk is True and not plat_desk_ok:
+                                    self.remote_desktop_enabled = False
+                                    target_gen = self._remote_desktop_gen
+                                    cleanup_errors.append("unsupported_headless:remote_desktop")
+                                elif req_desk is True and self._remote_desktop_barrier_dirty:
                                     target_gen = self._remote_desktop_gen
                                 else:
                                     self.remote_desktop_enabled = req_desk
@@ -330,7 +342,11 @@ class RemoteDesktopMixin:
                                         self._remote_desktop_barrier_dirty = True
                                         disable_committed = True
                             if req_clip is not None:
-                                self.remote_clipboard_enabled = req_clip
+                                if req_clip is True and not plat_clip_ok:
+                                    self.remote_clipboard_enabled = False
+                                    cleanup_errors.append("unsupported_headless:remote_clipboard")
+                                else:
+                                    self.remote_clipboard_enabled = req_clip
                             if req_task is not None:
                                 self.remote_task_runner_enabled = req_task
                                 self._task_runner_gen = int(getattr(self, "_task_runner_gen", 1)) + 1
@@ -491,7 +507,10 @@ class RemoteDesktopMixin:
                                 self.audit_logger.record,
                                 "capability_changed",
                                 actor_ip="127.0.0.1",
-                                details={"capability": "remote_clipboard", "enabled": req_clip},
+                                details={
+                                    "capability": "remote_clipboard",
+                                    "enabled": bool(caps_snapshot["remote_clipboard"]["enabled"]),
+                                },
                             )
                             if rec_ok is False:
                                 audit_errors.append("audit_record_false:remote_clipboard")
@@ -989,7 +1008,10 @@ class RemoteDesktopMixin:
         req_tr = str(transport or "").strip().lower()
         while True:
             with self._remote_desktop_guard_lock:
-                if not self._build_capabilities()["remote_desktop"]["enabled"]:
+                if (
+                    not self.execution_guard._is_desktop_enabled_fast()
+                    or not self._build_capabilities()["remote_desktop"]["enabled"]
+                ):
                     return
                 sub_gen = self._remote_desktop_gen
             wait_sender_stop: asyncio.Task[None] | None = None
@@ -1017,7 +1039,11 @@ class RemoteDesktopMixin:
                     need_drain = True
                 else:
                     with self._remote_desktop_guard_lock:
-                        if not self._build_capabilities()["remote_desktop"]["enabled"] or self._remote_desktop_gen != sub_gen:
+                        if (
+                            not self.execution_guard._is_desktop_enabled_fast()
+                            or not self._build_capabilities()["remote_desktop"]["enabled"]
+                            or self._remote_desktop_gen != sub_gen
+                        ):
                             return
                     new_q: asyncio.Queue[dict[str, Any]] | None = None
                     new_stask: asyncio.Task[None] | None = None
@@ -1151,9 +1177,19 @@ class RemoteDesktopMixin:
                     stop_runner.add_done_callback(lambda r: None if r.cancelled() else r.exception())
                     self._screen_stopping_senders[ws] = (stop_runner, sender_task)
 
+        first_err: Exception | None = None
         if stop_runner is not None:
             rem_s = max(0.0, deadline - time.monotonic()) if deadline is not None else None
-            await self._await_shielded_task(stop_runner, swallow_task_errors=False, timeout=rem_s)
+            try:
+                await self._await_shielded_task(stop_runner, swallow_task_errors=False, timeout=rem_s)
+            except Exception as exc:
+                first_err = exc
         if prod_runner is not None:
             rem_p = max(0.0, deadline - time.monotonic()) if deadline is not None else None
-            await self._await_shielded_task(prod_runner, swallow_task_errors=False, timeout=rem_p)
+            try:
+                await self._await_shielded_task(prod_runner, swallow_task_errors=False, timeout=rem_p)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err

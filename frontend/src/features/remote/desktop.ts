@@ -1,4 +1,5 @@
 import { openLightbox, rememberMediaTicket } from '../../media/tickets';
+import { flushAllStaleDeskBlobUrls } from '../../net/ws-client';
 import { $, actions, state } from '../../state/store';
 import { escapeHtml, hapticTick, showToast } from '../../utils/escape';
 
@@ -128,6 +129,7 @@ export function revokeDeskBlobUrl(): void {
     }
     state.deskBlobUrl = '';
   }
+  flushAllStaleDeskBlobUrls();
 }
 
 export function selectDeskMonitor(mid: string): void {
@@ -538,11 +540,16 @@ export function closeDesktopModal(): void {
     snapBtn.disabled = false;
     snapBtn.textContent = '截屏发给 AI';
   }
-  revokeDeskBlobUrl();
   const deskImg = $('deskImg') as HTMLImageElement | null;
-  if (deskImg && (deskImg.getAttribute('src') || '').startsWith('blob:')) {
-    deskImg.removeAttribute('src');
+  if (deskImg) {
+    deskImg.onload = null;
+    deskImg.onerror = null;
+    if ((deskImg.getAttribute('src') || '').startsWith('blob:')) {
+      deskImg.removeAttribute('src');
+    }
   }
+  revokeDeskBlobUrl();
+  flushAllStaleDeskBlobUrls();
   const latBadge = $('deskLatencyBadge');
   if (latBadge) {
     latBadge.style.display = 'none';
@@ -740,10 +747,13 @@ export function initRemoteDesktopBindings(): void {
   let loupeHoldTimer: ReturnType<typeof setTimeout> | undefined;
 
   const touchDist = (t0: Touch, t1: Touch) => Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+  const isZoomHudTarget = (ev: Event): boolean =>
+    Boolean((ev.target as HTMLElement | null)?.closest('.desk-zoom-hud'));
 
   wrap.addEventListener(
     'touchstart',
     (ev) => {
+      if (isZoomHudTarget(ev)) return;
       suppressSyntheticMouseUntil = Date.now() + 900;
       clearTimeout(loupeHoldTimer);
 
@@ -814,6 +824,7 @@ export function initRemoteDesktopBindings(): void {
   wrap.addEventListener(
     'touchmove',
     (ev) => {
+      if (isZoomHudTarget(ev)) return;
       if (gestureKind === 'pinch_cooldown') {
         ev.preventDefault();
         return;
@@ -928,6 +939,7 @@ export function initRemoteDesktopBindings(): void {
   wrap.addEventListener(
     'touchend',
     (ev) => {
+      if (isZoomHudTarget(ev)) return;
       clearTimeout(loupeHoldTimer);
       if (gestureKind === 'pinch' || gestureKind === 'pinch_cooldown') {
         if (ev.touches.length === 0) {
@@ -986,7 +998,8 @@ export function initRemoteDesktopBindings(): void {
     { passive: false }
   );
 
-  wrap.addEventListener('touchcancel', () => {
+  wrap.addEventListener('touchcancel', (ev) => {
+    if (isZoomHudTarget(ev)) return;
     clearTimeout(loupeHoldTimer);
     gestureKind = '';
     state.deskPointerDragging = false;
@@ -995,6 +1008,7 @@ export function initRemoteDesktopBindings(): void {
 
   let mouseDown = false;
   wrap.addEventListener('mousedown', (ev) => {
+    if (isZoomHudTarget(ev)) return;
     if (Date.now() < suppressSyntheticMouseUntil || ev.button !== 0) return;
     mouseDown = true;
     state.deskPointerDragging = true;
@@ -1017,6 +1031,14 @@ export function initRemoteDesktopBindings(): void {
     }
   });
   window.addEventListener('mouseup', (ev) => {
+    if (isZoomHudTarget(ev)) {
+      if (mouseDown) {
+        mouseDown = false;
+        state.deskPointerDragging = false;
+        hideDeskLoupe();
+      }
+      return;
+    }
     if (!mouseDown) return;
     mouseDown = false;
     state.deskPointerDragging = false;

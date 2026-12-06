@@ -31,7 +31,7 @@ from .monitors import (
     map_ratio_to_screen_xy,
     validate_input_target,
 )
-from .tunnel_utils import sanitized_subprocess_env
+from .tunnel_utils import sanitized_stayy_subprocess_env, sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 _DESKTOP_UIA_LOCK = threading.Lock()
@@ -76,7 +76,12 @@ THOUGHT_TAG_RE = re.compile(
 SEND_IMAGE_RE = re.compile(r"\[SEND_IMAGE:\s*[\"']?([^\]\"'\r\n]+?)[\"']?\s*\]", re.IGNORECASE)
 SEND_FILE_RE = re.compile(r"\[SEND_FILE:\s*[\"']?([^\]\"'\r\n]+?)[\"']?\s*\]", re.IGNORECASE)
 
-PROJECT_INBOX_DIR = Path(__file__).resolve().parents[2] / "inbox"
+_PROJECT_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[2]
+)
+PROJECT_INBOX_DIR = _PROJECT_ROOT / "inbox"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
@@ -291,15 +296,21 @@ def _capture_desktop_gdiplus_fast_locked(
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    gdiplus = ctypes.windll.gdiplus
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    gdiplus = ctypes.WinDLL("gdiplus", use_last_error=True)
 
-    # Explicit 64-bit Win32 handle types so HBITMAP / HDC / GpBitmap pointers > 0x7FFFFFFF are NEVER truncated!
+    # Explicit 64-bit Win32 handle types so HBITMAP / HDC / HCURSOR / GpBitmap pointers > 0x7FFFFFFF are NEVER truncated!
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
     user32.GetDC.argtypes = [wintypes.HWND]
     user32.GetDC.restype = wintypes.HDC
     user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     user32.ReleaseDC.restype = ctypes.c_int
+    user32.GetCursorInfo.argtypes = [ctypes.c_void_p]
+    user32.GetCursorInfo.restype = wintypes.BOOL
+    user32.GetIconInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    user32.GetIconInfo.restype = wintypes.BOOL
     user32.DrawIconEx.argtypes = [
         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HANDLE,
         ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.HBRUSH, wintypes.UINT,
@@ -653,18 +664,190 @@ def _resolve_inside_workspace(workspace: Path, rel_path: str) -> Path | None:
         return None
 
 
+_READONLY_GIT_EXTRA_STRIP_ENV_KEYS: tuple[str, ...] = (
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "VISUAL",
+    "EDITOR",
+    "GIT_PAGER",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+)
+
+
+def _safe_readonly_git_env() -> dict[str, str]:
+    env = sanitized_stayy_subprocess_env(extra_strip=_READONLY_GIT_EXTRA_STRIP_ENV_KEYS)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _build_readonly_git_argv(*subargs: str) -> list[str]:
+    return [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        *subargs,
+    ]
+
+
+def _unescape_git_c_quoted(token: str) -> str | None:
+    if len(token) < 2 or not (token.startswith('"') and token.endswith('"')):
+        return None
+    inner = token[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    simple_escapes = {
+        "a": 7,
+        "b": 8,
+        "t": 9,
+        "n": 10,
+        "v": 11,
+        "f": 12,
+        "r": 13,
+        '"': ord('"'),
+        "\\": ord("\\"),
+    }
+    while i < n:
+        ch = inner[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None
+        nxt = inner[i + 1]
+        if nxt in simple_escapes:
+            out.append(simple_escapes[nxt])
+            i += 2
+        elif "0" <= nxt <= "7":
+            oct_str = inner[i + 1 : i + 4]
+            if len(oct_str) != 3 or not all("0" <= c <= "7" for c in oct_str):
+                return None
+            val = int(oct_str, 8)
+            if val > 255:
+                return None
+            out.append(val)
+            i += 4
+        else:
+            return None
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _parse_diff_git_header_paths(line: str) -> tuple[str, str] | None:
+    """Strictly parse `diff --git a/<p1> b/<p2>`; return None (fail-closed) if ambiguous or malformed."""
+    if not line.startswith("diff --git "):
+        return None
+    rest = line[len("diff --git ") :]
+    if not rest:
+        return None
+
+    def _consume_quoted(text: str, start: int) -> tuple[str, int] | None:
+        if start >= len(text) or text[start] != '"':
+            return None
+        i = start + 1
+        while i < len(text):
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                decoded = _unescape_git_c_quoted(text[start : i + 1])
+                if decoded is None:
+                    return None
+                return decoded, i + 1
+            i += 1
+        return None
+
+    def _strip_prefix(raw_p: str, prefix: str) -> str | None:
+        if not raw_p.startswith(prefix):
+            return None
+        clean = raw_p[len(prefix) :]
+        if not clean or "\x00" in clean or clean.startswith("/"):
+            return None
+        return clean
+
+    if rest.startswith('"'):
+        first = _consume_quoted(rest, 0)
+        if first is None:
+            return None
+        raw1, idx = first
+        if idx >= len(rest) or rest[idx] != " ":
+            return None
+        second_part = rest[idx + 1 :]
+        if second_part.startswith('"'):
+            second = _consume_quoted(second_part, 0)
+            if second is None or second[1] != len(second_part):
+                return None
+            raw2 = second[0]
+        else:
+            if '"' in second_part:
+                return None
+            raw2 = second_part
+        p1 = _strip_prefix(raw1, "a/")
+        p2 = _strip_prefix(raw2, "b/")
+        return (p1, p2) if (p1 and p2) else None
+
+    if rest.endswith('"') and ' "b/' in rest:
+        split_at = rest.rfind(' "b/')
+        raw1 = rest[:split_at]
+        second_part = rest[split_at + 1 :]
+        if '"' in raw1:
+            return None
+        second = _consume_quoted(second_part, 0)
+        if second is None or second[1] != len(second_part):
+            return None
+        p1 = _strip_prefix(raw1, "a/")
+        p2 = _strip_prefix(second[0], "b/")
+        return (p1, p2) if (p1 and p2) else None
+
+    if '"' in rest or not rest.startswith("a/"):
+        return None
+    candidates: list[tuple[str, str]] = []
+    search_pos = 2
+    while True:
+        idx = rest.find(" b/", search_pos)
+        if idx < 0:
+            break
+        p1 = _strip_prefix(rest[:idx], "a/")
+        p2 = _strip_prefix(rest[idx + 1 :], "b/")
+        if p1 and p2:
+            candidates.append((p1, p2))
+        search_pos = idx + 1
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        exact = [pair for pair in candidates if pair[0] == pair[1]]
+        if len(exact) == 1:
+            return exact[0]
+    return None
+
+
 def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
     """Return branch name and changed/untracked files for `workspace` (like Termote / Claude Code UI)."""
     ws = workspace.resolve()
     if not ws.is_dir():
         return {"is_git": False, "branch": "", "changes": []}
 
-    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    extra: dict[str, Any] = {"env": _safe_readonly_git_env()}
     if sys.platform == "win32":
         extra["creationflags"] = CREATE_NO_WINDOW
     try:
         branch_res = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            _build_readonly_git_argv("rev-parse", "--abbrev-ref", "HEAD"),
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -675,7 +858,7 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
         )
         if branch_res.returncode != 0:
             inside_res = subprocess.run(
-                ["git", "rev-parse", "--is-inside-work-tree"],
+                _build_readonly_git_argv("rev-parse", "--is-inside-work-tree"),
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
@@ -687,7 +870,7 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
             if inside_res.returncode != 0 or (inside_res.stdout or "").strip().lower() != "true":
                 return {"is_git": False, "branch": "", "changes": []}
             sym_res = subprocess.run(
-                ["git", "symbolic-ref", "--short", "HEAD"],
+                _build_readonly_git_argv("symbolic-ref", "--short", "HEAD"),
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
@@ -701,7 +884,7 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
             branch = branch_res.stdout.strip()
 
         st_res = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+            _build_readonly_git_argv("-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"),
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -751,7 +934,7 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
         behind = 0
         try:
             ab_res = subprocess.run(
-                ["git", "-c", "core.fsmonitor=false", "rev-list", "--left-right", "--count", "@{u}...HEAD"],
+                _build_readonly_git_argv("rev-list", "--left-right", "--count", "@{u}...HEAD"),
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
@@ -771,17 +954,14 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
         recent_commits: list[dict[str, str]] = []
         try:
             log_res = subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "core.fsmonitor=false",
+                _build_readonly_git_argv(
                     "-c",
                     "core.quotepath=false",
                     "log",
                     "-n",
                     "12",
                     "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr",
-                ],
+                ),
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
@@ -831,23 +1011,22 @@ def get_workspace_commit_detail(workspace: Path, commit_sha: str, max_chars: int
     if not ws.is_dir():
         return {"ok": False, "sha": sha, "error": "工作区目录不存在。"}
 
-    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    extra: dict[str, Any] = {"env": _safe_readonly_git_env()}
     if sys.platform == "win32":
         extra["creationflags"] = CREATE_NO_WINDOW
     try:
         meta_res = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
+            _build_readonly_git_argv(
                 "-c",
                 "core.quotepath=false",
                 "show",
                 "-s",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ai%x1f%cr",
                 sha,
                 "--",
-            ],
+            ),
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -868,33 +1047,36 @@ def get_workspace_commit_detail(workspace: Path, commit_sha: str, max_chars: int
 
         safe_max = min(max(2048, int(max_chars)), 64000)
         raw_patch = _run_git_diff_bounded(
-            [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
+            _build_readonly_git_argv(
                 "-c",
                 "core.quotepath=false",
                 "show",
                 "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--stat",
                 "--patch",
                 "--format=",
                 sha,
                 "--",
-            ],
+            ),
             ws,
             extra,
             max_bytes=safe_max * 2,
             timeout_sec=5.0,
         )
-        # Filter out any diff sections belonging to sensitive files (e.g. historically committed .env/keys)
+        # Filter out any diff sections belonging to sensitive files (or unparseable headers fail-closed)
         filtered_lines: list[str] = []
         skip_section = False
         for ln in raw_patch.splitlines():
             if ln.startswith("diff --git "):
                 skip_section = False
-                m_pair = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', ln)
-                if m_pair and (is_sensitive_path(m_pair.group(1)) or is_sensitive_path(m_pair.group(2))):
+                parsed_pair = _parse_diff_git_header_paths(ln)
+                if (
+                    parsed_pair is None
+                    or is_sensitive_path(parsed_pair[0])
+                    or is_sensitive_path(parsed_pair[1])
+                ):
                     skip_section = True
                     filtered_lines.append("diff --git [受保护敏感文件变更已隐藏]")
                     continue
@@ -975,12 +1157,12 @@ def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 240
 
     ws = workspace.resolve()
     rel_clean = str(target.relative_to(ws)).replace("\\", "/")
-    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    extra: dict[str, Any] = {"env": _safe_readonly_git_env()}
     if sys.platform == "win32":
         extra["creationflags"] = CREATE_NO_WINDOW
     try:
         st_chk = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1"],
+            _build_readonly_git_argv("-c", "core.quotepath=false", "status", "--porcelain=v1"),
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -1004,7 +1186,16 @@ def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 240
 
         max_diff_bytes = max(max_chars * 4, 65536)
         diff_txt = _run_git_diff_bounded(
-            ["git", "-c", "core.quotepath=false", "diff", "HEAD", "--", rel_clean],
+            _build_readonly_git_argv(
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+                rel_clean,
+            ),
             ws,
             extra,
             max_diff_bytes,
@@ -1012,7 +1203,15 @@ def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 240
         if not diff_txt:
             # Might be untracked or repo has no HEAD commit yet
             diff_txt = _run_git_diff_bounded(
-                ["git", "-c", "core.quotepath=false", "diff", "--", rel_clean],
+                _build_readonly_git_argv(
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    rel_clean,
+                ),
                 ws,
                 extra,
                 max_diff_bytes,
@@ -1030,6 +1229,15 @@ def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 240
             suffix_note = "\n... (文件较长，已截断预览前部内容)" if (raw_truncated or lines_truncated) else ""
             diff_txt = f"--- /dev/null\n+++ b/{rel_clean}\n@@ 新文件预览 @@\n{added}{suffix_note}"
         for dline in diff_txt.splitlines():
+            if dline.startswith("diff --git "):
+                parsed_pair = _parse_diff_git_header_paths(dline)
+                if (
+                    parsed_pair is None
+                    or is_sensitive_path(parsed_pair[0])
+                    or is_sensitive_path(parsed_pair[1])
+                ):
+                    return {"ok": False, "path": rel_clean, "diff": "无法读取该路径或敏感配置文件已受保护。"}
+                continue
             ref_path = ""
             if dline.startswith("--- a/"):
                 ref_path = dline[6:].strip()

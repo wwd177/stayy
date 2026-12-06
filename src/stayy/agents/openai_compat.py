@@ -60,12 +60,16 @@ def validate_llm_endpoint_url(
     host = (parsed.hostname or "").strip()
     if not host:
         return False, "API 接口缺少主机名", [], False
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        return False, "API 接口端口号无效", [], False
 
     is_lb = _is_loopback_host(host)
     if is_lb:
         if scheme not in {"http", "https"}:
             return False, "本机模型端口仅支持 http/https", [], True
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = explicit_port or (443 if scheme == "https" else 80)
         if port not in set(allow_local_ports):
             return False, f"本机端口 {port} 不在本地 LLM 白名单 {list(allow_local_ports)} 内", [], True
         try:
@@ -89,7 +93,7 @@ def validate_llm_endpoint_url(
     if host.lower() in {"metadata.google.internal"}:
         return False, "禁止指向元数据主机名", [], False
 
-    port = parsed.port or 443
+    port = explicit_port or 443
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -105,7 +109,8 @@ def validate_llm_endpoint_url(
         except ValueError:
             return False, "API 解析地址无效", [], False
         if (
-            ip_obj.is_private
+            not ip_obj.is_global
+            or ip_obj.is_private
             or ip_obj.is_loopback
             or ip_obj.is_link_local
             or ip_obj.is_multicast
@@ -164,9 +169,9 @@ class _PinnedHttpsConn(http.client.HTTPSConnection):
 
 
 def _safe_session_id(raw: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (raw or "").strip()).strip("_")
-    if len(cleaned) < 6:
-        prefix = cleaned or "api"
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (raw or "").strip()).lstrip("_-").rstrip("_")
+    if len(cleaned) < 6 or not cleaned[0].isalnum():
+        prefix = cleaned if (cleaned and cleaned[0].isalnum()) else "api"
         cleaned = f"{prefix}-{uuid.uuid4().hex[:8]}"
     return cleaned[:80]
 
@@ -406,7 +411,10 @@ async def run_openai_compat_turn(
     parsed = urlparse(base_url.rstrip("/"))
     scheme = parsed.scheme.lower()
     host = parsed.hostname or ""
-    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return AgentRunResult(ok=False, error="API 接口端口号无效")
     base_path = parsed.path.rstrip("/")
     req_path = f"{base_path}/chat/completions"
 
@@ -524,14 +532,15 @@ async def run_openai_compat_turn(
                 if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
                     if candidates[0].get("finishReason"):
                         saw_finish_reason = True
-                choices = chunk.get("choices") or []
-                if not choices:
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or len(choices) == 0 or not isinstance(choices[0], dict):
                     return "emitted"
-                if isinstance(choices[0], dict) and choices[0].get("finish_reason") not in (None, ""):
+                first_choice = choices[0]
+                if first_choice.get("finish_reason") not in (None, ""):
                     saw_finish_reason = True
-                delta = choices[0].get("delta")
+                delta = first_choice.get("delta")
                 if not isinstance(delta, dict):
-                    msg_obj = choices[0].get("message")
+                    msg_obj = first_choice.get("message")
                     delta = msg_obj if isinstance(msg_obj, dict) else {}
                 if delta.get("reasoning_content"):
                     loop.call_soon_threadsafe(out_q.put_nowait, ("thought", str(delta["reasoning_content"])))
@@ -711,6 +720,40 @@ async def run_openai_compat_turn(
     collected_thought: list[str] = []
     final_err = ""
     was_aborted = False
+    saw_done = False
+
+    async def _handle_event(kind: str, val: str) -> bool:
+        nonlocal final_err, was_aborted, saw_done
+        if kind == "delta":
+            collected_text.append(val)
+            if cb.on_delta:
+                await cb.on_delta(val)
+            return False
+        if kind == "thought":
+            collected_thought.append(val)
+            if cb.on_thought:
+                await cb.on_thought(val)
+            return False
+        if kind == "error":
+            final_err = val
+            return True
+        if kind == "aborted":
+            was_aborted = True
+            return True
+        if kind == "done":
+            saw_done = True
+            return True
+        return False
+
+    async def _drain_out_q_nowait() -> None:
+        await asyncio.sleep(0)
+        while True:
+            try:
+                q_kind, q_val = out_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if await _handle_event(q_kind, q_val):
+                break
 
     try:
         while True:
@@ -726,23 +769,10 @@ async def run_openai_compat_turn(
                     _close_active_conn()
                     break
                 if worker_task.done():
+                    await _drain_out_q_nowait()
                     break
                 continue
-            if kind == "delta":
-                collected_text.append(val)
-                if cb.on_delta:
-                    await cb.on_delta(val)
-            elif kind == "thought":
-                collected_thought.append(val)
-                if cb.on_thought:
-                    await cb.on_thought(val)
-            elif kind == "error":
-                final_err = val
-                break
-            elif kind == "aborted":
-                was_aborted = True
-                break
-            elif kind == "done":
+            if await _handle_event(kind, val):
                 break
     except asyncio.CancelledError:
         _close_active_conn()
@@ -762,6 +792,8 @@ async def run_openai_compat_turn(
             pass
     else:
         await asyncio.gather(worker_task, return_exceptions=True)
+        if not final_err and not saw_done:
+            await _drain_out_q_nowait()
 
     if was_aborted:
         return AgentRunResult(ok=False, session_id=sid, aborted=True, error="已中断当前请求")
@@ -772,6 +804,14 @@ async def run_openai_compat_turn(
             text="".join(collected_text).strip(),
             thought="".join(collected_thought).strip(),
             error=final_err,
+        )
+    if not saw_done:
+        return AgentRunResult(
+            ok=False,
+            session_id=sid,
+            text="".join(collected_text).strip(),
+            thought="".join(collected_thought).strip(),
+            error="API 流式响应提前中断（未收到完成信号）",
         )
 
     full_text = "".join(collected_text).strip() or "(无文本返回)"

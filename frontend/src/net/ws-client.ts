@@ -115,7 +115,11 @@ export function resetWorkspacePhase2State(): void {
   state.deskTopologySig = '';
   state.deskSnapAttaching = false;
   const deskImg = $('deskImg') as HTMLImageElement | null;
-  if (deskImg) deskImg.removeAttribute('src');
+  if (deskImg) {
+    deskImg.onload = null;
+    deskImg.onerror = null;
+    deskImg.removeAttribute('src');
+  }
   actions.renderDeskMonitorBar();
   actions.renderDeskWindowsBar();
   if (state.aiCleanerPlan?.planId || state.aiCleanerPlanLoading) {
@@ -178,6 +182,7 @@ export function resetWorkspacePhase2State(): void {
   const wsBody = $('wsBody');
   if (wsBody) wsBody.innerHTML = '';
   actions.revokeDeskBlobUrl();
+  flushAllStaleDeskBlobUrls();
   actions.refreshVoiceUi();
   const badge = $('taskRunBadge');
   if (badge) badge.textContent = '0';
@@ -586,7 +591,7 @@ function purgeTransientSessionState(): void {
     clearTimeout(state.olderHistoryTimer);
     state.olderHistoryTimer = null;
   }
-  actions.clearPendingNewConversation();
+  actions.clearPendingNewConversation('', false);
   if (state.superTeamsLoadTimer) {
     clearTimeout(state.superTeamsLoadTimer);
     state.superTeamsLoadTimer = null;
@@ -615,11 +620,19 @@ function purgeTransientSessionState(): void {
   resetWorkspacePhase2State();
 
   actions.closeDesktopModal();
+  flushAllStaleDeskBlobUrls();
+  const deskImgPurge = $('deskImg') as HTMLImageElement | null;
+  if (deskImgPurge) {
+    deskImgPurge.onload = null;
+    deskImgPurge.onerror = null;
+  }
   actions.closeVoiceConsentModal();
   actions.closeCommandPalette();
   ['wsModal', 'wsPickerModal', 'canvasModal', 'modelModal', 'authModal', 'settingsModal', 'lightbox'].forEach(
     (mid) => $(mid)?.classList.remove('show')
   );
+  const canvasFramePurge = $('canvasFrame') as HTMLIFrameElement | null;
+  if (canvasFramePurge) canvasFramePurge.srcdoc = '';
 
   const chatScroll = $('chatScroll');
   if (chatScroll) chatScroll.innerHTML = '<div id="emptyHero" class="empty-hero"></div>';
@@ -712,6 +725,132 @@ export function switchActiveHost(targetHostId: string): void {
   connect();
 }
 
+function teardownSocketAndRequeue(
+  sock: WebSocket | null,
+  _reason: string,
+  opts: {
+    allowRequeue?: boolean;
+    bumpEpoch?: boolean;
+    closeSocket?: boolean;
+    scheduleStreamHold?: boolean;
+    reconcileWorkspace?: boolean;
+  } = {}
+): void {
+  const {
+    allowRequeue = true,
+    bumpEpoch = true,
+    closeSocket = true,
+    scheduleStreamHold = true,
+    reconcileWorkspace = true,
+  } = opts;
+  if (bumpEpoch) state.connEpoch++;
+  clearConnectWatchdog();
+  if (state.pingTimer) {
+    clearInterval(state.pingTimer);
+    state.pingTimer = null;
+  }
+  clearPongWatchdog();
+  state.wakeWatchdogActive = false;
+  state.missedPongCount = 0;
+  if (!sock || state.ws === sock) {
+    state.ws = null;
+  }
+  if (sock && closeSocket) {
+    sock.onopen = null;
+    sock.onmessage = null;
+    sock.onerror = null;
+    sock.onclose = null;
+    try {
+      sock.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+  state.wsSearchLoading = false;
+  state.loadingOlderHistory = false;
+  if (state.olderHistoryTimer) {
+    clearTimeout(state.olderHistoryTimer);
+    state.olderHistoryTimer = null;
+  }
+  state.deskSnapAttaching = false;
+  const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
+  if (snapBtn) {
+    snapBtn.disabled = false;
+    snapBtn.textContent = '截屏发给 AI';
+  }
+  Array.from(state.mediaTicketPendingReqs.values()).forEach((p) => {
+    try {
+      p.resolve('');
+    } catch {
+      // Ignore
+    }
+  });
+  state.mediaTicketPendingReqs.clear();
+  actions.clearConversationLoading();
+  actions.clearOptimisticPlaceholder();
+  if (allowRequeue && state.unackedSends.size > 0) {
+    const nowClose = Date.now();
+    const toRequeue: Array<Record<string, unknown>> = [];
+    state.unackedSends.forEach((entry, cid) => {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (nowClose - entry.ts <= 120000 && !state.outboundQueue.some((q) => q.client_id === cid)) {
+        toRequeue.push(Object.assign({ _queuedAt: entry.ts }, entry.payload));
+        const rcpt = document.getElementById('rcpt-' + cid);
+        if (rcpt) {
+          rcpt.textContent = '⏳ 连接中断，重连后自动补发';
+          rcpt.style.color = '';
+        }
+      }
+    });
+    state.unackedSends.clear();
+    if (toRequeue.length > 0) {
+      const mergedQueue = [...toRequeue, ...state.outboundQueue];
+      if (mergedQueue.length > 5) {
+        const droppedItems = mergedQueue.slice(0, mergedQueue.length - 5);
+        droppedItems.forEach((dropItem) => {
+          const dcid = String(dropItem.client_id || '');
+          if (dcid) {
+            state.pendingLocalUserIds.delete(dcid);
+            const rcpt = document.getElementById('rcpt-' + dcid);
+            if (rcpt) {
+              rcpt.textContent = '⚠️ 离线待发队列已满，该消息未重发';
+              rcpt.style.color = 'var(--danger-text)';
+            }
+          }
+        });
+      }
+      state.outboundQueue = mergedQueue.slice(-5);
+    }
+  } else {
+    clearAllUnackedSends();
+  }
+  if (state.activeUploads.size > 0) {
+    Array.from(state.activeUploads.keys()).forEach((k) => actions.clearActiveUpload(k));
+    actions.renderPendingAttachments();
+    actions.refreshSendBtnVisual();
+  }
+  state.branchingInFlight = false;
+  state.branchDraftByReq.clear();
+  actions.clearPendingNewConversation('', allowRequeue);
+  actions.refreshHeaderSubtitle();
+  actions.refreshSendBtnVisual();
+  const connDot = $('connDot');
+  if (connDot) connDot.className = 'conn-dot offline';
+  if (scheduleStreamHold) {
+    if (state.isStreaming) {
+      if (state.streamHoldTimer) clearTimeout(state.streamHoldTimer);
+      state.streamHoldTimer = setTimeout(() => {
+        if (!state.ws || state.ws.readyState !== 1) actions.setStreamingState(false);
+      }, 4200);
+    } else {
+      actions.setStreamingState(false);
+    }
+  }
+  if (reconcileWorkspace) {
+    reconcileLiveWorkspaceOnDisconnect();
+  }
+}
+
 export function openSocketWithBase(baseOrigin: string, epochToken: number): void {
   if (epochToken !== state.connEpoch) return;
   clearConnectWatchdog();
@@ -732,27 +871,7 @@ export function openSocketWithBase(baseOrigin: string, epochToken: number): void
   bindSocketEvents(sock, epochToken);
   state.connectWatchdog = setTimeout(() => {
     if (epochToken === state.connEpoch && state.ws === sock && sock.readyState === 0) {
-      state.connEpoch++;
-      if (state.pingTimer) clearInterval(state.pingTimer);
-      clearPongWatchdog();
-      state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-      try {
-        sock.close();
-      } catch {
-        // Ignore
-      }
+      teardownSocketAndRequeue(sock, 'connect_timeout');
       const delay = Math.min(6000, 500 * Math.pow(1.45, Math.min(state.reconnectAttempt++, 8)));
       setReconnectBanner(true, '握手超时，正在切换重连...');
       const subInfo = $('subInfo');
@@ -894,6 +1013,18 @@ export function connect(): void {
 }
 
 const pendingStaleBlobUrls = new Set<string>();
+
+export function flushAllStaleDeskBlobUrls(): void {
+  pendingStaleBlobUrls.forEach((u) => {
+    if (!u) return;
+    try {
+      URL.revokeObjectURL(u);
+    } catch {
+      // Ignore revoke error
+    }
+  });
+  pendingStaleBlobUrls.clear();
+}
 
 function flushStaleBlobUrls(keepUrl = state.deskBlobUrl): void {
   pendingStaleBlobUrls.forEach((u) => {
@@ -1097,58 +1228,14 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
             state.pongWatchdog = setTimeout(() => {
               if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
               if (state.inboundSeq === retrySeq && document.visibilityState !== 'hidden' && wsInstance.bufferedAmount <= 65536) {
-                state.connEpoch++;
-                if (state.pingTimer) clearInterval(state.pingTimer);
-                clearPongWatchdog();
-                state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-                try {
-                  wsInstance.close();
-                } catch {
-                  // Ignore
-                }
-                if (connDot) connDot.className = 'conn-dot offline';
-                reconcileLiveWorkspaceOnDisconnect();
+                teardownSocketAndRequeue(wsInstance, 'pong_retry_timeout');
                 setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
                 connect();
               }
             }, 6500);
             return;
           }
-          state.connEpoch++;
-          if (state.pingTimer) clearInterval(state.pingTimer);
-          clearPongWatchdog();
-          state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-          try {
-            wsInstance.close();
-          } catch {
-            // Ignore
-          }
-          if (connDot) connDot.className = 'conn-dot offline';
-          reconcileLiveWorkspaceOnDisconnect();
+          teardownSocketAndRequeue(wsInstance, 'pong_timeout');
           setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
           connect();
         }, 7500);
@@ -1372,7 +1459,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
           data.history as HistoryItem[],
           sameSlotReconnect || Boolean(savedAnchor && !savedAnchor.nearBottom),
           true,
-          incomingWinStart
+          incomingWinStart,
+          Boolean(data.has_more)
         );
         if (!sameSlotReconnect && savedAnchor && !savedAnchor.nearBottom && chatScroll) {
           chatScroll.scrollTop = savedAnchor.top;
@@ -1416,21 +1504,23 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         pend.resolve(data.ok ? rTok : '');
       }
     } else if (data.type === 'chat_ack') {
-      if (data.client_id) {
-        clearUnackedSend(String(data.client_id));
+      const ackCid = data.client_id ? String(data.client_id) : '';
+      if (ackCid) {
+        clearUnackedSend(ackCid);
       }
-      if (data.stage === 'duplicate_ignored' && data.client_id) {
-        state.pendingLocalUserIds.delete(data.client_id);
-        if (data.client_id === state.optimisticWaitClientId) {
+      const isFail =
+        data.stage === 'delivery_failed' || data.stage === 'steer_failed' || data.stage === 'rejected_full';
+      const isRejectedOrDup = isFail || data.stage === 'duplicate_ignored';
+      if (isRejectedOrDup && ackCid) {
+        state.pendingLocalUserIds.delete(ackCid);
+        if (ackCid === state.optimisticWaitClientId) {
           actions.clearOptimisticPlaceholder();
           if (!state.activeStreamMsgId) actions.setStreamingState(false);
         }
       }
-      const rcptEl = document.getElementById('rcpt-' + data.client_id);
+      const rcptEl = ackCid ? document.getElementById('rcpt-' + ackCid) : null;
       if (rcptEl && data.label) {
         rcptEl.textContent = data.label;
-        const isFail =
-          data.stage === 'delivery_failed' || data.stage === 'steer_failed' || data.stage === 'rejected_full';
         rcptEl.classList.toggle('done', data.stage === 'delivered_pc');
         rcptEl.style.color = isFail ? 'var(--danger-text)' : '';
       }
@@ -1447,13 +1537,20 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       if (state.wsTab === 'sys') actions.renderWsInspector();
       if (data.ok && data.text) showToast(`已读取电脑剪贴板（${data.length || data.text.length} 字）`);
     } else if (data.type === 'meta_update') {
+      if (!isForActiveSlot(data)) return;
+      const metaCid = typeof data.conversation_id === 'string' ? data.conversation_id : '';
+      if (metaCid && state.activeConvId && metaCid !== state.activeConvId) return;
       if (data.slot) state.activeSlot = data.slot;
       if (data.model) state.currentModelLabel = data.model;
       if (typeof data.active_conversation_id === 'string') state.activeConvId = data.active_conversation_id;
       if (typeof data.active_store === 'string') state.activeConvStore = data.active_store;
       if (typeof data.active_title === 'string') state.activeConvTitle = data.active_title;
       if (data.workspace && subInfo) subInfo.dataset.wsName = data.workspace.split(/[\\/]/).pop() || '';
-      if (typeof data.busy === 'boolean') actions.setStreamingState(data.busy);
+      if (typeof data.busy === 'boolean') {
+        if (data.busy || !state.optimisticWaitRowId) {
+          actions.setStreamingState(data.busy);
+        }
+      }
       actions.refreshHeaderSubtitle();
     } else if (data.type === 'conversations_list') {
       if (
@@ -1482,7 +1579,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         state.lastServerBootId = data.server_boot_id;
       }
       if (!data.silent) {
-        actions.clearPendingNewConversation();
+        actions.clearPendingNewConversation('', false);
         actions.setMainView('home');
       }
       const switchingSlot = !data.silent && data.slot && data.slot !== state.activeSlot;
@@ -1544,7 +1641,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       if (switchingSlot) actions.restoreSlotDraft(state.activeSlot, true);
       if (preserveUnsettled) {
         if (hist.length) {
-          actions.renderHistoryBatch(hist, true, false, incomingWinStart);
+          actions.renderHistoryBatch(hist, true, false, incomingWinStart, Boolean(data.has_more));
         }
       } else if (!hist.length && !data.inflight) {
         if (chatScroll) chatScroll.innerHTML = '<div id="emptyHero" class="empty-hero"></div>';
@@ -1555,7 +1652,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
           hist,
           Boolean(data.silent) || Boolean(savedScroll && !savedScroll.nearBottom),
           true,
-          incomingWinStart
+          incomingWinStart,
+          Boolean(data.has_more)
         );
         if (!data.silent && savedScroll && !savedScroll.nearBottom && chatScroll) {
           chatScroll.scrollTop = savedScroll.top;
@@ -1591,8 +1689,18 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         );
       }
     } else if (data.type === 'clear_history') {
+      const clearNavSeq = Number(data.nav_seq);
+      if (Number.isFinite(clearNavSeq) && clearNavSeq < state.lastAppliedNavSeq) {
+        return;
+      }
       if (state.pendingNewConvReqId && data.req_id && data.req_id !== state.pendingNewConvReqId) {
         return;
+      }
+      if (Number.isFinite(clearNavSeq) && clearNavSeq > state.lastAppliedNavSeq) {
+        state.lastAppliedNavSeq = clearNavSeq;
+      }
+      if (typeof data.server_boot_id === 'string' && data.server_boot_id) {
+        state.lastServerBootId = data.server_boot_id;
       }
       const wasPendingReq = state.pendingNewConvReqId;
       const pendingDraftKey = state.pendingSwitchDraftSlot;
@@ -1605,7 +1713,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         pendingDraftKey && Array.isArray(state.slotAttachments[pendingDraftKey])
           ? [...state.slotAttachments[pendingDraftKey]]
           : [];
-      actions.clearPendingNewConversation();
+      actions.clearPendingNewConversation('', false);
 
       actions.clearConversationLoading();
       const keepAsst = Boolean(data.keep_view && state.currentMainView === 'assistant');
@@ -1730,9 +1838,9 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       actions.appendUserBubble(data.item);
       trackLiveHistoryRow(data.item);
     } else if (data.type === 'stream_start') {
-      if (state.optimisticWaitClientId) clearUnackedSend(state.optimisticWaitClientId);
       if (data.slots_overview) actions.applySlotsOverview(data.slots_overview);
       if (!isForActiveSlot(data)) return;
+      if (state.optimisticWaitClientId) clearUnackedSend(state.optimisticWaitClientId);
       actions.clearOptimisticPlaceholder();
       actions.setStreamingState(true);
       state.activeStreamMsgId = data.msg_id || '';
@@ -1874,7 +1982,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         state.branchDraftByReq.delete(data.req_id);
       }
       if (data.req_id && data.req_id === state.pendingNewConvReqId && data.level === 'err') {
-        actions.clearPendingNewConversation(data.req_id);
+        actions.clearPendingNewConversation(data.req_id, true);
         actions.refreshHeaderSubtitle();
         actions.refreshSendBtnVisual();
       }
@@ -1916,83 +2024,16 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
 
   wsInstance.onclose = (ev) => {
     if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
-    clearConnectWatchdog();
-    if (state.pingTimer) clearInterval(state.pingTimer);
-    clearPongWatchdog();
-    state.wakeWatchdogActive = false;
-    state.missedPongCount = 0;
-    state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-    Array.from(state.mediaTicketPendingReqs.values()).forEach((p) => {
-      try {
-        p.resolve('');
-      } catch {
-        // Ignore
-      }
+    const isAuthClose = ev.code === 4001 || ev.code === 4003;
+    teardownSocketAndRequeue(wsInstance, isAuthClose ? 'auth_close' : 'onclose', {
+      allowRequeue: !isAuthClose,
+      bumpEpoch: false,
+      closeSocket: false,
+      scheduleStreamHold: !isAuthClose,
+      reconcileWorkspace: !isAuthClose,
     });
-    state.mediaTicketPendingReqs.clear();
-    actions.clearConversationLoading();
-    actions.clearOptimisticPlaceholder();
-    if (ev.code !== 4001 && ev.code !== 4003 && state.unackedSends.size > 0) {
-      const nowClose = Date.now();
-      const toRequeue: Array<Record<string, unknown>> = [];
-      state.unackedSends.forEach((entry, cid) => {
-        if (entry.timer) clearTimeout(entry.timer);
-        if (nowClose - entry.ts <= 120000 && !state.outboundQueue.some((q) => q.client_id === cid)) {
-          toRequeue.push(Object.assign({ _queuedAt: entry.ts }, entry.payload));
-          const rcpt = document.getElementById('rcpt-' + cid);
-          if (rcpt) {
-            rcpt.textContent = '⏳ 连接中断，重连后自动补发';
-            rcpt.style.color = '';
-          }
-        }
-      });
-      state.unackedSends.clear();
-      if (toRequeue.length > 0) {
-        const mergedQueue = [...toRequeue, ...state.outboundQueue];
-        if (mergedQueue.length > 5) {
-          const droppedItems = mergedQueue.slice(0, mergedQueue.length - 5);
-          droppedItems.forEach((dropItem) => {
-            const dcid = String(dropItem.client_id || '');
-            if (dcid) {
-              state.pendingLocalUserIds.delete(dcid);
-              const rcpt = document.getElementById('rcpt-' + dcid);
-              if (rcpt) {
-                rcpt.textContent = '⚠️ 离线待发队列已满，该消息未重发';
-                rcpt.style.color = 'var(--danger-text)';
-              }
-            }
-          });
-        }
-        state.outboundQueue = mergedQueue.slice(-5);
-      }
-    } else {
-      clearAllUnackedSends();
-    }
-    if (state.activeUploads.size > 0) {
-      Array.from(state.activeUploads.keys()).forEach((k) => actions.clearActiveUpload(k));
-      actions.renderPendingAttachments();
-      actions.refreshSendBtnVisual();
-    }
-    state.branchingInFlight = false;
-    state.branchDraftByReq.clear();
-    actions.clearPendingNewConversation();
-    actions.refreshHeaderSubtitle();
-    actions.refreshSendBtnVisual();
-    if (connDot) connDot.className = 'conn-dot offline';
 
-    if (ev.code === 4001 || ev.code === 4003) {
+    if (isAuthClose) {
       setReconnectBanner(false);
       actions.setStreamingState(false);
       actions.closeDesktopModal();
@@ -2000,6 +2041,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       ['modelModal', 'wsModal', 'wsPickerModal', 'canvasModal', 'settingsModal'].forEach((mid) => {
         $(mid)?.classList.remove('show');
       });
+      const canvasFrameAuth = $('canvasFrame') as HTMLIFrameElement | null;
+      if (canvasFrameAuth) canvasFrameAuth.srcdoc = '';
       const revokeMsg = ev.code === 4001 ? '配对已撤销或密钥失效，请重新扫码' : '非法来源域名拦截 (4003)';
       if (subInfo) subInfo.textContent = revokeMsg;
       state.mediaTicketCache.clear();
@@ -2025,15 +2068,6 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       return;
     }
 
-    if (state.isStreaming) {
-      if (state.streamHoldTimer) clearTimeout(state.streamHoldTimer);
-      state.streamHoldTimer = setTimeout(() => {
-        if (!state.ws || state.ws.readyState !== 1) actions.setStreamingState(false);
-      }, 4200);
-    } else {
-      actions.setStreamingState(false);
-    }
-    reconcileLiveWorkspaceOnDisconnect();
     if (state.userDisconnected) return;
     setReconnectBanner(true, '连接中断，正在自动恢复...');
     const baseDelay = Math.min(8000, 500 * Math.pow(1.45, Math.min(state.reconnectAttempt++, 8)));
@@ -2066,26 +2100,7 @@ export function handleAppWakeup(ev?: Event): void {
   }
   if (state.ws && state.ws.readyState === 0) {
     if (now - state.connStartedAt > 12000) {
-      state.connEpoch++;
-      const hung = state.ws;
-      state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-      try {
-        hung.close();
-      } catch {
-        // Ignore
-      }
+      teardownSocketAndRequeue(state.ws, 'wakeup_connect_hung');
       connect();
     }
     return;
@@ -2129,30 +2144,7 @@ export function handleAppWakeup(ev?: Event): void {
         document.visibilityState !== 'hidden' &&
         targetWs.bufferedAmount <= 65536
       ) {
-        state.connEpoch++;
-        if (state.pingTimer) clearInterval(state.pingTimer);
-        clearPongWatchdog();
-        state.ws = null;
-    state.wsSearchLoading = false;
-    state.loadingOlderHistory = false;
-    if (state.olderHistoryTimer) {
-      clearTimeout(state.olderHistoryTimer);
-      state.olderHistoryTimer = null;
-    }
-    state.deskSnapAttaching = false;
-    const snapBtn = $('deskAttachAiBtn') as HTMLButtonElement | null;
-    if (snapBtn) {
-      snapBtn.disabled = false;
-      snapBtn.textContent = '截屏发给 AI';
-    }
-        try {
-          targetWs.close();
-        } catch {
-          // Ignore
-        }
-        const connDot = $('connDot');
-        if (connDot) connDot.className = 'conn-dot offline';
-        reconcileLiveWorkspaceOnDisconnect();
+        teardownSocketAndRequeue(targetWs, 'wakeup_pong_timeout');
         setReconnectBanner(true, '唤醒重连电脑中...');
         connect();
       }
@@ -2280,6 +2272,7 @@ export function initAuthBindings(): void {
             // Ignore
           }
         }
+        if (tokenInp) tokenInp.value = '';
         $('authModal')?.classList.remove('show');
       }
       actions.syncManifestToken();

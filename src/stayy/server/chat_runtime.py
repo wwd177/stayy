@@ -14,11 +14,16 @@ from typing import Any
 
 from websockets.asyncio.server import ServerConnection
 
-from ..agents import AgentRunResult, AgentTurnCallbacks, make_composite_slot_key
+from ..agents import AgentRunResult, AgentTurnCallbacks, kill_pid_tree_sync, make_composite_slot_key
 from ..agents.cli_adapters import run_cli_agent_turn
 from ..agents.openai_compat import run_openai_compat_turn
 from ..agy_session import STREAM_BUFFER_LIMIT, AgySession, TurnResult, _kill_process_tree_win32
-from ..conversations import _default_cli_dir, _default_ide_dir, get_transcript_signature
+from ..conversations import (
+    _default_cli_dir,
+    _default_ide_dir,
+    get_transcript_signature,
+    is_safe_conv_id_segment,
+)
 from ..desktop_tools import (
     CREATE_NO_WINDOW,
     MODEL_ALIASES,
@@ -45,6 +50,13 @@ logger = logging.getLogger(__name__)
 class ChatRuntimeMixin:
     """Multi-backend chat turn orchestration and slash command handlers."""
 
+    def _exec_epoch_map(self, attr_name: str) -> dict[str, int]:
+        m = getattr(self, attr_name, None)
+        if not isinstance(m, dict):
+            m = {}
+            setattr(self, attr_name, m)
+        return m
+
     async def _stream_pc_ide_transcript_until_idle(
         self,
         *,
@@ -59,7 +71,22 @@ class ChatRuntimeMixin:
         on_delta: Callable[[str], Any],
         on_reset: Callable[[], Any],
         on_tool: Callable[[str], Any],
+        is_authorized: Callable[[], bool] | None = None,
     ) -> tuple[TurnResult, list[Path]] | None:
+        def _still_authorized() -> bool:
+            if is_authorized is not None:
+                return bool(is_authorized())
+            inf_ep = int(inflight_state.get("auth_epoch") or 0)
+            inf_sid = str(inflight_state.get("owner_sid") or "")
+            inf_exp = int(inflight_state.get("owner_exp_ts") or 0)
+            if inf_ep > 0 and not self.auth.is_epoch_active(inf_ep):
+                return False
+            if inf_sid and self.auth.is_session_revoked(inf_sid):
+                return False
+            if inf_exp > 0 and time.time() > inf_exp:
+                return False
+            return True
+
         inflight_state["pc_ide_cid"] = ide_cid
         poll_sec = max(0.08, float(self.pc_ide_poll_interval))
         accept_deadline = time.monotonic() + max(0.5, float(self.pc_ide_accept_timeout))
@@ -77,6 +104,16 @@ class ChatRuntimeMixin:
         live_cursor: dict[str, Any] = {}
 
         while time.monotonic() < overall_deadline:
+            if not _still_authorized():
+                return (
+                    TurnResult(
+                        status="CANCELLED",
+                        response="",
+                        conversation_id=ide_cid,
+                        active_model="Antigravity 电脑端",
+                    ),
+                    [],
+                )
             cur_reply_id = str(inflight_state.get("msg_id") or reply_id)
             if cur_reply_id in self._cancelled_reply_ids:
                 final_snap = await asyncio.to_thread(
@@ -97,6 +134,16 @@ class ChatRuntimeMixin:
                 )
 
             await asyncio.sleep(poll_sec)
+            if not _still_authorized():
+                return (
+                    TurnResult(
+                        status="CANCELLED",
+                        response="",
+                        conversation_id=ide_cid,
+                        active_model="Antigravity 电脑端",
+                    ),
+                    [],
+                )
             snap = await asyncio.to_thread(
                 read_ide_live_turn_snapshot,
                 ide_root,
@@ -104,6 +151,16 @@ class ChatRuntimeMixin:
                 baseline_lines,
                 cursor_state=live_cursor,
             )
+            if not _still_authorized():
+                return (
+                    TurnResult(
+                        status="CANCELLED",
+                        response="",
+                        conversation_id=ide_cid,
+                        active_model="Antigravity 电脑端",
+                    ),
+                    [],
+                )
             final_snap = snap
 
             cur_sig = (
@@ -331,9 +388,10 @@ class ChatRuntimeMixin:
         on_delivery_failed: Callable[[str], Any] | None = None,
         already_delivered: bool = False,
         preset_baseline_lines: int | None = None,
+        is_authorized: Callable[[], bool] | None = None,
     ) -> tuple[TurnResult, list[Path]] | None:
         """Deliver `prompt_text` directly into the open PC Antigravity IDE window (including mid-turn steering!) and stream its live transcript."""
-        if self._pc_window_sender is None or not ide_cid:
+        if self._pc_window_sender is None or not ide_cid or not is_safe_conv_id_segment(ide_cid):
             return None
 
         ide_root = self.ide_store_dir if self.ide_store_dir is not None else _default_ide_dir()
@@ -383,6 +441,7 @@ class ChatRuntimeMixin:
             on_delta=on_delta,
             on_reset=on_reset,
             on_tool=on_tool,
+            is_authorized=is_authorized,
         )
 
     async def _try_run_pc_ide_new_chat_turn(
@@ -401,6 +460,7 @@ class ChatRuntimeMixin:
         on_status: Callable[[str], Any],
         on_delivered: Callable[[str], Any] | None = None,
         on_delivery_failed: Callable[[str], Any] | None = None,
+        is_authorized: Callable[[], bool] | None = None,
     ) -> tuple[TurnResult, list[Path]] | None:
         """Create a brand-new conversation inside the open PC Antigravity window and stream its reply."""
         if self._pc_window_new_sender is None:
@@ -476,6 +536,7 @@ class ChatRuntimeMixin:
             on_delta=on_delta,
             on_reset=on_reset,
             on_tool=on_tool,
+            is_authorized=is_authorized,
         )
 
     async def _try_run_codex_cli_turn(
@@ -491,8 +552,54 @@ class ChatRuntimeMixin:
         on_status: Callable[[str], Any],
         on_started: Callable[[str], Any] | None = None,
         model_override: str = "",
+        conn_epoch: int = 0,
+        conn_sid: str = "",
+        session_exp_ts: int = 0,
     ) -> TurnResult | None:
         """Start a new (`codex_cid == ""`) or resume an existing OpenAI Codex PC thread via `codex.exe exec`."""
+        clean_codex_cid = (codex_cid or "").strip()
+        clean_model_ovr = (model_override or "").strip()
+        codex_label = f"Codex ({clean_model_ovr})" if clean_model_ovr else "Codex 电脑端"
+
+        if clean_codex_cid and not is_safe_conv_id_segment(clean_codex_cid):
+            return TurnResult(
+                status="ERROR",
+                response="",
+                conversation_id="",
+                active_model=codex_label,
+                error="非法的 Codex 会话 ID，已拒绝执行",
+            )
+        if clean_model_ovr and (
+            len(clean_model_ovr) > 128
+            or clean_model_ovr.startswith("-")
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in clean_model_ovr)
+        ):
+            return TurnResult(
+                status="ERROR",
+                response="",
+                conversation_id=clean_codex_cid,
+                active_model="Codex 电脑端",
+                error="非法的 Codex 模型名称，已拒绝执行",
+            )
+
+        def _is_codex_authorized() -> bool:
+            if conn_epoch > 0 and not self.auth.is_epoch_active(conn_epoch):
+                return False
+            if conn_sid and self.auth.is_session_revoked(conn_sid):
+                return False
+            if session_exp_ts > 0 and time.time() > session_exp_ts:
+                return False
+            return True
+
+        with self._revoke_exec_lock:
+            if not _is_codex_authorized():
+                return TurnResult(
+                    status="CANCELLED",
+                    response="",
+                    conversation_id=clean_codex_cid,
+                    active_model=codex_label,
+                )
+
         codex_exe = self._codex_cli_override
         if codex_exe is None and self.codex_store_dir is None:
             codex_exe = await asyncio.to_thread(find_codex_cli_executable)
@@ -502,13 +609,15 @@ class ChatRuntimeMixin:
         inbox_dir = wp_attr("PROJECT_INBOX_DIR", PROJECT_INBOX_DIR)
         inbox_dir.mkdir(parents=True, exist_ok=True)
         last_msg_file = inbox_dir / f"codex_last_{uuid.uuid4().hex[:8]}.txt"
-        extra_kwargs: dict[str, Any] = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        extra_kwargs: dict[str, Any] = (
+            {"creationflags": CREATE_NO_WINDOW}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
 
-        clean_model_ovr = (model_override or "").strip()
-        codex_label = f"Codex ({clean_model_ovr})" if clean_model_ovr else "Codex 电脑端"
         model_flags = ["-m", clean_model_ovr] if clean_model_ovr else []
 
-        is_new_thread = not bool(codex_cid)
+        is_new_thread = not bool(clean_codex_cid)
         await on_status("正在电脑端创建 Codex 新会话..." if is_new_thread else "正在唤醒电脑端 Codex 会话...")
         cmd_args = (
             [str(codex_exe), "exec", *model_flags, "--skip-git-repo-check", "--json", "-o", str(last_msg_file), "-"]
@@ -523,11 +632,19 @@ class ChatRuntimeMixin:
                 "--json",
                 "-o",
                 str(last_msg_file),
-                codex_cid,
+                clean_codex_cid,
                 "-",
             ]
         )
         stream_limit = wp_attr("STREAM_BUFFER_LIMIT", STREAM_BUFFER_LIMIT)
+        with self._revoke_exec_lock:
+            if not _is_codex_authorized():
+                return TurnResult(
+                    status="CANCELLED",
+                    response="",
+                    conversation_id=clean_codex_cid,
+                    active_model=codex_label,
+                )
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd_args,
@@ -540,13 +657,20 @@ class ChatRuntimeMixin:
                 **extra_kwargs,
             )
         except Exception as exc:
-            logger.info("Failed starting codex.exe (%s): %s", codex_cid[:8] or "new", exc)
+            logger.info("Failed starting codex.exe (%s): %s", clean_codex_cid[:8] or "new", exc)
             return None
 
-        self._slot_codex_procs[chat_slot] = proc
+        revoked_after_spawn = False
+        eff_cdx_epoch = conn_epoch if conn_epoch > 0 else self.auth.current_epoch()
+        with self._revoke_exec_lock:
+            self._slot_codex_procs[chat_slot] = proc
+            self._exec_epoch_map("_slot_codex_proc_epochs")[chat_slot] = eff_cdx_epoch
+            if not _is_codex_authorized():
+                revoked_after_spawn = True
+
         emitted_blocks: list[str] = []
         stderr_tail: list[str] = []
-        resolved_cid = codex_cid
+        resolved_cid = clean_codex_cid
         turn_accepted = False
         saw_failure_event = False
         stream_error_msg = ""
@@ -571,12 +695,12 @@ class ChatRuntimeMixin:
         stderr_task = asyncio.create_task(_drain_cdx_stderr())
 
         try:
-            if reply_id in self._cancelled_reply_ids:
+            if revoked_after_spawn or reply_id in self._cancelled_reply_ids:
                 return TurnResult(
                     status="CANCELLED",
                     response="",
                     conversation_id=resolved_cid,
-                    active_model="Codex 电脑端",
+                    active_model=codex_label,
                 )
             if proc.stdin is not None:
                 proc.stdin.write(prompt_text.encode("utf-8"))
@@ -725,12 +849,14 @@ class ChatRuntimeMixin:
                 )
             return None
         finally:
-            if self._slot_codex_procs.get(chat_slot) is proc:
-                self._slot_codex_procs.pop(chat_slot, None)
+            with self._revoke_exec_lock:
+                if self._slot_codex_procs.get(chat_slot) is proc:
+                    self._slot_codex_procs.pop(chat_slot, None)
+                    self._exec_epoch_map("_slot_codex_proc_epochs").pop(chat_slot, None)
             if proc.returncode is None:
                 try:
-                    if sys.platform == "win32" and proc.pid:
-                        await asyncio.to_thread(_kill_process_tree_win32, proc.pid)
+                    if proc.pid:
+                        await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
                     else:
                         proc.kill()
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -798,6 +924,7 @@ class ChatRuntimeMixin:
                 if conv_id:
                     self._inflight_comp_keys.add(comp_key)
                 self._active_agent_cancels[chat_slot] = cancel_ev
+                self._exec_epoch_map("_active_agent_cancel_epochs")[chat_slot] = conn_epoch
 
         if revoked_before_start:
             return TurnResult(
@@ -868,13 +995,21 @@ class ChatRuntimeMixin:
         async def _cb_proc_start(p: asyncio.subprocess.Process) -> None:
             with self._revoke_exec_lock:
                 self._active_agent_procs[chat_slot] = p
-                if not self.auth.is_epoch_active(conn_epoch):
+                self._exec_epoch_map("_active_agent_proc_epochs")[chat_slot] = conn_epoch
+                if (
+                    not self.auth.is_epoch_active(conn_epoch)
+                    or (conn_sid and self.auth.is_session_revoked(conn_sid))
+                    or (session_exp_ts > 0 and time.time() > session_exp_ts)
+                ):
                     cancel_ev.set()
-            await _emit_started()
+            if not cancel_ev.is_set():
+                await _emit_started()
 
         async def _cb_proc_done(_p: asyncio.subprocess.Process) -> None:
             with self._revoke_exec_lock:
-                self._active_agent_procs.pop(chat_slot, None)
+                if self._active_agent_procs.get(chat_slot) is _p:
+                    self._active_agent_procs.pop(chat_slot, None)
+                    self._exec_epoch_map("_active_agent_proc_epochs").pop(chat_slot, None)
 
         cbs = AgentTurnCallbacks(
             on_session=_cb_session,
@@ -954,7 +1089,9 @@ class ChatRuntimeMixin:
             with self._revoke_exec_lock:
                 if self._active_agent_cancels.get(chat_slot) is cancel_ev:
                     self._active_agent_cancels.pop(chat_slot, None)
+                    self._exec_epoch_map("_active_agent_cancel_epochs").pop(chat_slot, None)
                     self._active_agent_procs.pop(chat_slot, None)
+                    self._exec_epoch_map("_active_agent_proc_epochs").pop(chat_slot, None)
                 self._inflight_comp_keys.discard(comp_key)
 
     async def _handle_chat(
@@ -1012,19 +1149,44 @@ class ChatRuntimeMixin:
             )
             return
 
+        if not chat_slot or len(chat_slot) > 200 or chat_slot.startswith("-") or ".." in chat_slot or "/" in chat_slot or "\\" in chat_slot or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in chat_slot):
+            await self._safe_send(
+                ws,
+                {"type": "toast", "level": "err", "code": "invalid_slot", "text": "非法的会话槽位标识，已拒绝执行"},
+            )
+            return
+
+        if ":" in chat_slot:
+            pfx_chk, rest_cid_chk = chat_slot.rsplit(":", 1)
+            known_stores = self.agent_registry.all_known_chat_stores()
+            if not is_safe_conv_id_segment(rest_cid_chk) or (
+                pfx_chk != "new" and pfx_chk not in known_stores and chat_slot not in self._slot_meta
+            ):
+                await self._safe_send(
+                    ws,
+                    {"type": "toast", "level": "err", "code": "invalid_slot", "text": "非法的会话槽位或对话 ID，已拒绝执行"},
+                )
+                return
+
         session = self._session_for_slot(chat_slot)
         slot_meta = self._slot_meta.get(chat_slot, {})
         slot_store = str(slot_meta.get("store") or (session.linked_store if session.linked_ide_id else ""))
         slot_cid = str(slot_meta.get("conversation_id") or session.linked_ide_id or "")
         if (not slot_store or not slot_cid) and ":" in chat_slot:
-            pfx, rest_cid = chat_slot.split(":", 1)
-            if pfx in self.agent_registry.all_known_chat_stores() and rest_cid:
+            pfx, rest_cid = chat_slot.rsplit(":", 1)
+            if pfx in self.agent_registry.all_known_chat_stores() and is_safe_conv_id_segment(rest_cid):
                 slot_store = slot_store or pfx
                 slot_cid = slot_cid or rest_cid
                 self._slot_meta.setdefault(
                     chat_slot,
                     {"conversation_id": slot_cid, "title": session.active_title or "", "store": slot_store},
                 )
+        if slot_cid and not is_safe_conv_id_segment(slot_cid):
+            await self._safe_send(
+                ws,
+                {"type": "toast", "level": "err", "code": "invalid_slot", "text": "非法的对话 ID，已拒绝执行"},
+            )
+            return
         slot_title = str(slot_meta.get("title") or session.active_title or "")
 
         user_entry = {
@@ -1222,6 +1384,7 @@ class ChatRuntimeMixin:
                         "prompt_text": prompt_text,
                         "user_entry": user_entry,
                         "client_id": client_id,
+                        "owner_epoch": turn_epoch,
                         "owner_sid": owner_sid,
                         "owner_exp_ts": owner_exp_ts,
                     }
@@ -1295,6 +1458,7 @@ class ChatRuntimeMixin:
                 "slot": chat_slot,
                 "auth_epoch": turn_epoch,
                 "owner_sid": owner_sid,
+                "owner_exp_ts": owner_exp_ts,
                 "model": initial_model_label,
                 "text": "",
                 "status": "正在思考...",
@@ -1441,6 +1605,7 @@ class ChatRuntimeMixin:
                         on_delivery_failed=lambda lbl: _emit_chat_ack("delivery_failed", lbl),
                         already_delivered=(delivered_client_id == client_id),
                         preset_baseline_lines=preset_baseline,
+                        is_authorized=lambda ep=turn_epoch, sid=owner_sid, exp=owner_exp_ts: _is_turn_authorized(ep, sid, exp),
                     )
                     if pc_ide_out is not None:
                         result, extra_pc_images = pc_ide_out
@@ -1462,6 +1627,7 @@ class ChatRuntimeMixin:
                         on_status=_on_status,
                         on_delivered=lambda lbl: _emit_chat_ack("delivered_pc", lbl),
                         on_delivery_failed=lambda lbl: _emit_chat_ack("delivery_failed", lbl),
+                        is_authorized=lambda ep=turn_epoch, sid=owner_sid, exp=owner_exp_ts: _is_turn_authorized(ep, sid, exp),
                     )
                     if pc_new_out is not None:
                         result, extra_pc_images = pc_new_out
@@ -1480,6 +1646,9 @@ class ChatRuntimeMixin:
                         on_status=_on_status,
                         on_started=lambda lbl: _emit_chat_ack("started_cli", lbl),
                         model_override=str(slot_meta.get("model_override") or ""),
+                        conn_epoch=turn_epoch,
+                        conn_sid=owner_sid,
+                        session_exp_ts=owner_exp_ts,
                     )
                     if cdx_out is not None:
                         result = cdx_out
@@ -1621,6 +1790,65 @@ class ChatRuntimeMixin:
                         logger.warning("Failed saving continuation map: %s", map_exc)
 
             handed_off_next = False
+
+            def _pop_next_authorized_followup() -> dict[str, Any] | None:
+                fq_cur = self._slot_followup_queue.get(chat_slot)
+                if not fq_cur:
+                    return None
+                while fq_cur:
+                    cand = fq_cur.pop(0)
+                    c_ep = int(cand["owner_epoch"]) if "owner_epoch" in cand else turn_epoch
+                    c_sid = str(cand.get("owner_sid") or "") if "owner_sid" in cand else ""
+                    c_exp = int(cand.get("owner_exp_ts") or 0) if "owner_exp_ts" in cand else 0
+                    if _is_turn_authorized(c_ep, c_sid, c_exp):
+                        if not fq_cur:
+                            self._slot_followup_queue.pop(chat_slot, None)
+                        return cand
+                self._slot_followup_queue.pop(chat_slot, None)
+                return None
+
+            def _apply_followup_handoff(nxt_item: dict[str, Any]) -> bool:
+                nonlocal turn_epoch, owner_sid, owner_exp_ts
+                nonlocal raw_text, attachments, resolved_attachments, prompt_text, user_entry, client_id
+                nonlocal already_persisted_user, delivered_client_id, preset_baseline, was_brand_new, handed_off_next
+                cur_owner = self._slot_inflight.get(chat_slot)
+                if cur_owner is not None and cur_owner is not inflight_state:
+                    # Another active turn already claimed this slot; preserve `nxt_item` at front of queue.
+                    self._slot_followup_queue.setdefault(chat_slot, []).insert(0, nxt_item)
+                    return False
+                nxt_ep = int(nxt_item["owner_epoch"]) if "owner_epoch" in nxt_item else turn_epoch
+                nxt_sid = str(nxt_item.get("owner_sid") or "") if "owner_sid" in nxt_item else ""
+                nxt_exp = int(nxt_item.get("owner_exp_ts") or 0) if "owner_exp_ts" in nxt_item else 0
+                if not _is_turn_authorized(nxt_ep, nxt_sid, nxt_exp):
+                    return False
+                turn_epoch = nxt_ep
+                owner_sid = nxt_sid
+                owner_exp_ts = nxt_exp
+                raw_text = str(nxt_item["raw_text"])
+                attachments = nxt_item["attachments"]
+                resolved_attachments = list(nxt_item.get("resolved_attachments") or [])
+                prompt_text = str(nxt_item["prompt_text"])
+                user_entry = nxt_item["user_entry"]
+                client_id = str(nxt_item["client_id"])
+                already_persisted_user = True
+                delivered_client_id = None
+                preset_baseline = None
+                was_brand_new = False
+                handed_off_next = True
+                return True
+
+            def _try_handoff_remaining_authorized() -> bool:
+                while True:
+                    cand = _pop_next_authorized_followup()
+                    if cand is None:
+                        return False
+                    if _apply_followup_handoff(cand):
+                        return True
+                    # If slot was already claimed by another active turn, cand was re-queued -> stop here.
+                    cur_owner = self._slot_inflight.get(chat_slot)
+                    if cur_owner is not None and cur_owner is not inflight_state:
+                        return False
+
             try:
                 final_reply_id = str(inflight_state.get("msg_id") or reply_id)
                 was_user_cancelled = final_reply_id in self._cancelled_reply_ids or reply_id in self._cancelled_reply_ids
@@ -1629,6 +1857,8 @@ class ChatRuntimeMixin:
 
                 if not _is_turn_authorized(turn_epoch, owner_sid, owner_exp_ts):
                     logger.info("Discarding stale post-revocation turn output for slot=%s (epoch=%d)", chat_slot, turn_epoch)
+                    if _try_handoff_remaining_authorized():
+                        continue
                     break
 
                 if result.status == "SUCCESS":
@@ -1683,6 +1913,8 @@ class ChatRuntimeMixin:
                 ]
 
                 if not _is_turn_authorized(turn_epoch, owner_sid, owner_exp_ts):
+                    if _try_handoff_remaining_authorized():
+                        continue
                     break
 
                 assistant_entry = {
@@ -1721,25 +1953,27 @@ class ChatRuntimeMixin:
                         _extend_deduplicated_turns(loc_canon, list(self._slot_local_turns.get(chat_slot) or []))
                         self._slot_local_turns[canon_slot] = loc_canon[-100:]
 
-                # Atomically check FIFO follow-up queue BEFORE releasing `self._slot_inflight[chat_slot]`!
+                # Atomically drop stale queued items & resolve next authorized follow-up BEFORE releasing inflight or sending `stream_end`!
                 if was_user_cancelled or result.status == "CANCELLED":
                     self._slot_followup_queue.pop(chat_slot, None)
-                    fq_after = None
+                    next_item: dict[str, Any] | None = None
                 else:
-                    fq_after = self._slot_followup_queue.get(chat_slot)
-                has_next_queued = (
-                    bool(fq_after)
-                    and _is_turn_authorized(turn_epoch, owner_sid, owner_exp_ts)
-                )
+                    next_item = _pop_next_authorized_followup()
+
+                if not _is_turn_authorized(turn_epoch, owner_sid, owner_exp_ts):
+                    if next_item is not None and _apply_followup_handoff(next_item):
+                        continue
+                    if _try_handoff_remaining_authorized():
+                        continue
+                    break
+
+                has_next_queued = next_item is not None
                 should_refresh_conv_list = False
                 if not has_next_queued and self._slot_inflight.get(chat_slot) is inflight_state:
                     self._slot_inflight.pop(chat_slot, None)
                     if was_brand_new and self._clients:
                         was_brand_new = False
                         should_refresh_conv_list = True
-
-                if not _is_turn_authorized(turn_epoch, owner_sid, owner_exp_ts):
-                    break
 
                 if self._active_slot == chat_slot:
                     await self._broadcast(
@@ -1777,26 +2011,30 @@ class ChatRuntimeMixin:
                     except Exception:
                         pass
 
-                if has_next_queued and fq_after:
-                    nxt = fq_after.pop(0)
-                    nxt_sid = str(nxt.get("owner_sid") or owner_sid)
-                    nxt_exp = int(nxt.get("owner_exp_ts") or owner_exp_ts)
-                    if not _is_turn_authorized(turn_epoch, nxt_sid, nxt_exp):
-                        break
-                    raw_text = str(nxt["raw_text"])
-                    attachments = nxt["attachments"]
-                    resolved_attachments = list(nxt.get("resolved_attachments") or [])
-                    prompt_text = str(nxt["prompt_text"])
-                    user_entry = nxt["user_entry"]
-                    client_id = str(nxt["client_id"])
-                    owner_sid = nxt_sid
-                    owner_exp_ts = nxt_exp
-                    already_persisted_user = True
-                    delivered_client_id = None
-                    preset_baseline = None
-                    was_brand_new = False
-                    handed_off_next = True
-                    continue
+                if next_item is not None:
+                    if _apply_followup_handoff(next_item):
+                        continue
+                    if _try_handoff_remaining_authorized():
+                        continue
+                    # `next_item` expired/revoked during broadcast await -> clear busy state cleanly
+                    if self._slot_inflight.get(chat_slot) is inflight_state:
+                        self._slot_inflight.pop(chat_slot, None)
+                    await self._broadcast_slots_overview()
+                    if self._active_slot == chat_slot:
+                        meta_cur_idle = self._slot_meta.get(chat_slot, {})
+                        await self._broadcast(
+                            {
+                                "type": "meta_update",
+                                "slot": chat_slot,
+                                "model": result.active_model or session.model or "default",
+                                "workspace": str(session.workspace),
+                                "active_conversation_id": str(meta_cur_idle.get("conversation_id") or ""),
+                                "active_title": str(meta_cur_idle.get("title") or ""),
+                                "active_store": str(meta_cur_idle.get("store") or ""),
+                                "busy": False,
+                            }
+                        )
+                    break
                 break
             except Exception as post_exc:
                 logger.exception("Unhandled post-turn error (slot=%s): %s", chat_slot, post_exc)
@@ -1879,7 +2117,7 @@ class ChatRuntimeMixin:
                     self._pending_frame_tasks.pop(cur_task, None)
             with self._remote_desktop_guard_lock:
                 still_allowed = (
-                    bool(getattr(self, "remote_desktop_enabled", False))
+                    self.execution_guard._is_desktop_enabled_fast()
                     and int(getattr(self, "_remote_desktop_gen", 0)) == int(desk_gen_before)
                     and (turn_epoch == 0 or self.auth.is_epoch_active(turn_epoch))
                     and (not owner_sid or not self.auth.is_session_revoked(owner_sid))
@@ -1906,9 +2144,12 @@ class ChatRuntimeMixin:
             if not prev_store and self._pc_window_new_sender is not None:
                 prev_store = "ide"
             self._nav_seq += 1
+            nav_token = self._nav_seq
             new_slot = f"new:{uuid.uuid4().hex[:8]}"
             new_sess = self._session_for_slot(new_slot)
             await new_sess.start_new_conversation(workspace=str(session.workspace))
+            if nav_token != self._nav_seq:
+                return True
             if prev_store not in {"", "ide", "cli"}:
                 await new_sess.attach_ide_conversation(
                     "",
@@ -1917,12 +2158,14 @@ class ChatRuntimeMixin:
                     title="Stayy",
                     store=prev_store,
                 )
+                if nav_token != self._nav_seq:
+                    return True
             self._active_slot = new_slot
             self._slot_history[new_slot] = []
             self._slot_meta[new_slot] = {"conversation_id": "", "title": "Stayy", "store": prev_store}
             self._ide_watch_sig = ("", "", 0, 0)
             await self._broadcast(
-                {"type": "clear_history", "nav_seq": self._nav_seq, "slot": new_slot, "target_store": prev_store}
+                {"type": "clear_history", "nav_seq": nav_token, "slot": new_slot, "target_store": prev_store}
             )
             await self._broadcast_slots_overview()
             await self._broadcast(

@@ -23,7 +23,19 @@ from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
-SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
+SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{5,79}$")
+SAFE_SESSION_ID_ARG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def is_safe_conv_id_segment(raw: str) -> bool:
+    """Validate a conversation/session ID before CLI argv or filesystem path concatenation.
+
+    Forbids leading '-', path separators, '..', NUL/control characters, and whitespace.
+    """
+    s = (raw or "").strip()
+    if not s or s != raw:
+        return False
+    return bool(SAFE_SESSION_ID_ARG_RE.fullmatch(s))
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 CTX_SUMMARY_RE = re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>\s*", re.DOTALL)
 SYS_BLOCK_RE = re.compile(r"\[系统设定[^\]]*\].*?\[/系统设定\]\s*", re.DOTALL)
@@ -114,7 +126,7 @@ def _query_dsh_store(dsh_root: Path, limit: int = 200) -> list[ConversationItem]
         title_obj = rows.get("title") or {}
         title_str = str(title_obj.get("val") if isinstance(title_obj, dict) else title_obj or "").strip()
         title = _clean_display_title(title_str, 54) or f"DSH 会话 {cid[-8:]}"
-        ts_ms = max(int(ident.get("createdAt") or 0), _safe_stat_mtime_ms(jf))
+        ts_ms = max(_parse_any_ts_to_ms(ident.get("createdAt")), _safe_stat_mtime_ms(jf))
         outline = rows.get("turnOutline")
         step_cnt = len(outline) if isinstance(outline, (list, dict)) else 0
         items.append(
@@ -187,7 +199,7 @@ def _load_dsh_detail(
             continue
         prompt_t = str(entry.get("prompt") or entry.get("userPrompt") or entry.get("title") or "").strip()
         ans_t = str(entry.get("summary") or entry.get("answer") or entry.get("response") or "").strip()
-        ts = int(entry.get("ts") or entry.get("createdAt") or ident.get("createdAt") or 0)
+        ts = _parse_any_ts_to_ms(entry.get("ts") or entry.get("createdAt") or ident.get("createdAt"))
         if prompt_t:
             msgs.append(ChatMessage(role="user", text=prompt_t, ts_ms=ts))
         if ans_t:
@@ -198,7 +210,7 @@ def _load_dsh_detail(
             ChatMessage(
                 role="assistant",
                 text=f"DeepSeek Harness 会话 `{cid}` 已索引（历史正文以压缩归档存储）。发送下一条消息将通过 `--session-id {cid}` 直接续接原上下文。",
-                ts_ms=int(ident.get("createdAt") or _safe_stat_mtime_ms(jf)),
+                ts_ms=_parse_any_ts_to_ms(ident.get("createdAt")) or _safe_stat_mtime_ms(jf),
             )
         )
 
@@ -328,7 +340,7 @@ def _load_workbuddy_detail(
                 txt = _extract_wb_text(obj.get("content"))
                 if not txt:
                     continue
-                ts = int(obj.get("timestamp") or 0)
+                ts = _parse_any_ts_to_ms(obj.get("timestamp"))
                 msgs.append(ChatMessage(role=role, text=txt, ts_ms=ts))
     except Exception:
         return None
@@ -496,6 +508,26 @@ def _epoch_to_ms(val: Any) -> int:
     if n <= 0:
         return 0
     return n * 1000 if n < 10_000_000_000 else n
+
+
+def _parse_any_ts_to_ms(val: Any) -> int:
+    """Parse int/float epoch (sec or ms), numeric string, or ISO-8601 timestamp into UTC ms."""
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        if val <= 0:
+            return 0
+        return int(val * 1000) if val < 10_000_000_000 else int(val)
+    s = str(val).strip()
+    if not s:
+        return 0
+    try:
+        num = float(s)
+        if num <= 0:
+            return 0
+        return int(num * 1000) if num < 10_000_000_000 else int(num)
+    except ValueError:
+        return _parse_iso_to_ms(s)
 
 
 def _format_relative_time(ts_ms: int) -> str:
@@ -1549,7 +1581,12 @@ def load_conversation_detail(
         return None
 
     # Pass 1 on already-loaded `raw_entries` (without reading transcript_full.jsonl) to map messages -> source lines
-    def _parse_entry_slice(entries: list[tuple[int, dict[str, Any]]], *, placeholder_for_truncated: bool = False) -> tuple[list[ChatMessage], list[set[int]]]:
+    def _parse_entry_slice(
+        entries: list[tuple[int, dict[str, Any]]],
+        *,
+        placeholder_lines: set[int] | None = None,
+        use_full_lookup: bool = False,
+    ) -> tuple[list[ChatMessage], list[set[int]]]:
         nonlocal title
         out_msgs: list[ChatMessage] = []
         msg_lines: list[set[int]] = []
@@ -1557,6 +1594,7 @@ def load_conversation_detail(
         pending_tool_imgs: list[Path] = []
         pending_tool_lines: set[int] = set()
         pending_steps: list[str] = []
+        active_placeholders = placeholder_lines if placeholder_lines is not None else set()
 
         def _append_unique(dst: list[Path], src: list[Path]) -> None:
             for p in src:
@@ -1568,7 +1606,7 @@ def load_conversation_detail(
                     pass
 
         for line_no, obj in entries:
-            if not placeholder_for_truncated and line_no in full_lookup:
+            if use_full_lookup and line_no in full_lookup:
                 obj = full_lookup[line_no]
 
             etype = obj.get("type")
@@ -1614,7 +1652,7 @@ def load_conversation_detail(
                     skip_next_prewarm_reply = True
                     continue
                 skip_next_prewarm_reply = False
-                if not cleaned_u and not images and not (placeholder_for_truncated and line_no in truncated_line_nums):
+                if not cleaned_u and not images and line_no not in active_placeholders:
                     continue
                 if not title and cleaned_u:
                     first_ln = next((ln.strip() for ln in cleaned_u.splitlines() if ln.strip()), "")
@@ -1651,7 +1689,7 @@ def load_conversation_detail(
                 combined_imgs: list[Path] = []
                 _append_unique(combined_imgs, pending_tool_imgs[-4:])
                 _append_unique(combined_imgs, images)
-                if not content and not combined_imgs and not (placeholder_for_truncated and line_no in truncated_line_nums):
+                if not content and not combined_imgs and line_no not in active_placeholders:
                     continue
                 used_lines = set(pending_tool_lines)
                 used_lines.add(line_no)
@@ -1702,7 +1740,9 @@ def load_conversation_detail(
         return out_msgs, msg_lines
 
     full_lookup: dict[int, dict[str, Any]] = {}
-    est_msgs, est_line_groups = _parse_entry_slice(raw_entries, placeholder_for_truncated=True)
+    est_msgs, est_line_groups = _parse_entry_slice(
+        raw_entries, placeholder_lines=truncated_line_nums, use_full_lookup=False
+    )
     _, _, est_start, _ = _slice_history_page(est_msgs, max_messages, before_index)
     est_end = len(est_msgs) if before_index is None else min(len(est_msgs), max(0, int(before_index)))
     window_line_nums: set[int] = set()
@@ -1725,9 +1765,15 @@ def load_conversation_detail(
         except OSError:
             pass
 
-    parsed_msgs, _ = (
-        _parse_entry_slice(raw_entries, placeholder_for_truncated=False) if full_lookup else (est_msgs, est_line_groups)
-    )
+    if full_lookup:
+        # Keep placeholders for truncated lines OUTSIDE the active window so message indices never drift!
+        parsed_msgs, _ = _parse_entry_slice(
+            raw_entries,
+            placeholder_lines=(truncated_line_nums - window_line_nums),
+            use_full_lookup=True,
+        )
+    else:
+        parsed_msgs = est_msgs
     final_msgs, total_count, window_start, has_more = _slice_history_page(parsed_msgs, max_messages, before_index)
 
     if not title:

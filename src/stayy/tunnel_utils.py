@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,6 +17,20 @@ from urllib.parse import urlsplit
 SECRET_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "TUNNEL_TOKEN",
     "CLOUDFLARE_TUNNEL_TOKEN",
+)
+STAYY_SECRET_ENV_KEYS_TO_STRIP: tuple[str, ...] = (
+    "TUNNEL_TOKEN",
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "WEB_ACCESS_TOKEN",
+    "STAYY_ADMIN_TOKEN",
+    "STAYY_ADMIN_SECRET",
+    "DEEPSEEK_API_KEY",
+    "DOUBAO_ARK_API_KEY",
+    "BARK_PUSH_URL",
+    "NTFY_PUSH_URL",
+    "TELEGRAM_BOT_TOKEN",
+    "FEISHU_WEBHOOK_URL",
+    "WECOM_WEBHOOK_URL",
 )
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -31,13 +45,19 @@ def _is_disallowed_public_host(host: str) -> bool:
         ip_obj = ipaddress.ip_address(clean.strip("[]"))
     except ValueError:
         return False
+    check_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
     return (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
+        check_ip.is_private
+        or check_ip.is_loopback
+        or check_ip.is_link_local
+        or check_ip.is_multicast
+        or check_ip.is_reserved
+        or check_ip.is_unspecified
+        or not check_ip.is_global
     )
 
 
@@ -259,6 +279,25 @@ def _extract_serve_targets(serve_obj: Any) -> list[str]:
     return [t for t in targets if not (t in seen or seen.add(t))]
 
 
+def _serve_target_matches_port(target: str, local_port: int) -> bool:
+    raw = str(target or "").strip()
+    if not raw:
+        return False
+    cand = raw if "://" in raw else f"http://{raw}"
+    try:
+        parsed = urlsplit(cand)
+        if parsed.port is not None:
+            return parsed.port == int(local_port)
+        scheme = parsed.scheme.lower()
+        if scheme == "https":
+            return int(local_port) == 443
+        if scheme == "http":
+            return int(local_port) == 80
+    except ValueError:
+        return False
+    return False
+
+
 def detect_tailscale_status(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -324,8 +363,7 @@ def detect_tailscale_status(
             if sv_res.returncode == 0 and (sv_res.stdout or "").strip():
                 serve_json = json.loads(sv_res.stdout)
                 serve_targets = _extract_serve_targets(serve_json)
-                port_tag = f":{int(local_port)}"
-                serve_configured = any(port_tag in tgt for tgt in serve_targets)
+                serve_configured = any(_serve_target_matches_port(tgt, local_port) for tgt in serve_targets)
         except Exception:
             serve_targets = []
 
@@ -393,6 +431,21 @@ def sanitized_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[
     """Return a subprocess environment copy with tunnel secret variables stripped (case-insensitive)."""
     src = os.environ if base_env is None else base_env
     strip_upper = {k.upper() for k in SECRET_ENV_KEYS_TO_STRIP}
+    return {str(k): str(v) for k, v in src.items() if str(k).upper() not in strip_upper}
+
+
+def sanitized_stayy_subprocess_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    extra_strip: Iterable[str] = (),
+) -> dict[str, str]:
+    """Return a subprocess environment copy with all Stayy secret keys and `extra_strip` removed (case-insensitive)."""
+    src = os.environ if base_env is None else base_env
+    strip_upper = {str(k).upper() for k in STAYY_SECRET_ENV_KEYS_TO_STRIP}
+    for key in extra_strip:
+        clean_k = str(key or "").strip()
+        if clean_k:
+            strip_upper.add(clean_k.upper())
     return {str(k): str(v) for k, v in src.items() if str(k).upper() not in strip_upper}
 
 

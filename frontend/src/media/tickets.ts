@@ -1,5 +1,6 @@
 import { $, state } from '../state/store';
 import type { HistoryItem } from '../types/protocol';
+import { showToast } from '../utils/escape';
 
 export function rememberMediaTicket(mediaId: unknown, mediaTicket: unknown): void {
   const mid = String(mediaId || '').trim();
@@ -175,6 +176,7 @@ export function handleMediaLinkClick(linkEl: HTMLAnchorElement, ev: Event): bool
           delete linkEl.dataset.refreshBypass;
         }, 0);
       }
+      showToast(freshTok ? '票据已刷新，若未自动下载请再次轻点' : '票据刷新失败，请稍后重试下载', 2800);
     });
     return true;
   }

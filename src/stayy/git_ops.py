@@ -20,9 +20,10 @@ from .desktop_tools import (
     inspect_workspace_git,
     is_sensitive_path,
 )
-from .tunnel_utils import sanitized_subprocess_env
+from .tunnel_utils import STAYY_SECRET_ENV_KEYS_TO_STRIP, sanitized_stayy_subprocess_env
 
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_FILTER_KEY_RE = re.compile(r"^filter\.(.+)\.(clean|smudge|process)$", re.IGNORECASE)
 _MAX_COMMIT_MSG_LEN = 500
 _MAX_REL_PATH_LEN = 512
 
@@ -39,13 +40,8 @@ _EXTRA_STRIPPED_GIT_ENV_KEYS: frozenset[str] = frozenset(
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "GIT_TEMPLATE_DIR",
-        "WEB_ACCESS_TOKEN",
-        "STAYY_ADMIN_SECRET",
-        "DEEPSEEK_API_KEY",
-        "DOUBAO_ARK_API_KEY",
-        "BARK_PUSH_URL",
-        "CLOUDFLARE_TUNNEL_TOKEN",
-        "TUNNEL_TOKEN",
+        "GIT_EXTERNAL_DIFF",
+        *STAYY_SECRET_ENV_KEYS_TO_STRIP,
     }
 )
 
@@ -73,8 +69,7 @@ def ensure_disabled_hooks_dir(runtime_dir: Path) -> Path:
 
 
 def _safe_git_env() -> dict[str, str]:
-    base = sanitized_subprocess_env()
-    env = {k: v for k, v in base.items() if str(k).upper() not in _EXTRA_STRIPPED_GIT_ENV_KEYS}
+    env = sanitized_stayy_subprocess_env(extra_strip=_EXTRA_STRIPPED_GIT_ENV_KEYS)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("LC_ALL", "C.UTF-8")
     return env
@@ -86,6 +81,8 @@ def _build_safe_git_argv(disabled_hooks_dir: Path, *subargs: str) -> list[str]:
         "git",
         "-c",
         f"core.hooksPath={hooks_posix}",
+        "-c",
+        "core.attributesFile=",
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -104,6 +101,79 @@ def _build_safe_git_argv(disabled_hooks_dir: Path, *subargs: str) -> list[str]:
         "core.pager=cat",
         *subargs,
     ]
+
+
+def _inspect_git_filters(ws: Path, hooks_dir: Path) -> tuple[bool, list[str], str]:
+    """Block repo-local/worktree custom `filter.*` executors fail-closed and neutralize global/system filters."""
+    res = _run_git(
+        ws,
+        hooks_dir,
+        "config",
+        "--show-scope",
+        "--get-regexp",
+        r"^filter\..*\.(clean|smudge|process)$",
+    )
+    override_names: set[str] = set()
+    if res.returncode in {0, 1}:
+        if res.returncode == 0:
+            for raw_ln in (res.stdout or "").splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                scope, sep, rest = ln.partition("\t")
+                if not sep:
+                    scope, _, rest = ln.partition(" ")
+                scope_low = scope.strip().lower()
+                key, _, val = rest.strip().partition(" ")
+                m = _FILTER_KEY_RE.match(key.strip())
+                if not m or not val.strip():
+                    continue
+                if scope_low in {"local", "worktree"}:
+                    return False, [], f"检测到仓库本地自定义 Git 过滤器 ({key.strip()})，为防止执行外部命令已拒绝写操作"
+                override_names.add(m.group(1))
+    else:
+        local_res = _run_git(
+            ws,
+            hooks_dir,
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        )
+        if local_res.returncode == 0:
+            for ln in (local_res.stdout or "").splitlines():
+                key, _, val = ln.strip().partition(" ")
+                if _FILTER_KEY_RE.match(key.strip()) and val.strip():
+                    return False, [], f"检测到仓库本地自定义 Git 过滤器 ({key.strip()})，为防止执行外部命令已拒绝写操作"
+        all_res = _run_git(
+            ws,
+            hooks_dir,
+            "config",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        )
+        if all_res.returncode == 0:
+            for ln in (all_res.stdout or "").splitlines():
+                key, _, val = ln.strip().partition(" ")
+                m = _FILTER_KEY_RE.match(key.strip())
+                if m and val.strip():
+                    override_names.add(m.group(1))
+
+    disable_args: list[str] = []
+    for fname in sorted(override_names):
+        disable_args.extend(
+            [
+                "-c",
+                f"filter.{fname}.clean=",
+                "-c",
+                f"filter.{fname}.smudge=",
+                "-c",
+                f"filter.{fname}.process=",
+                "-c",
+                f"filter.{fname}.required=false",
+            ]
+        )
+    return True, disable_args, ""
 
 
 def _run_git(
@@ -149,6 +219,11 @@ def validate_git_rel_path(workspace: Path, raw_rel: Any) -> tuple[bool, str, str
         return False, "", "路径长度无效"
     if "\x00" in raw_rel or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_rel):
         return False, "", "路径包含非法控制字符"
+    if ":" in raw_rel:
+        return False, "", "路径不允许包含 ':'（已拦截盘符或 NTFS 备用数据流）"
+    raw_segments = [p for p in re.split(r"[/\\]+", raw_rel) if p]
+    if any(p not in {".", ".."} and (p.endswith(".") or p.endswith(" ")) for p in raw_segments):
+        return False, "", "路径段不允许以 '.' 或空格结尾"
     clean = raw_rel.strip()
     if not clean or clean in {".", "./", ".\\"}:
         return False, "", "必须指定具体文件路径"
@@ -160,6 +235,8 @@ def validate_git_rel_path(workspace: Path, raw_rel: Any) -> tuple[bool, str, str
     parts = [p for p in re.split(r"[/\\]+", clean) if p and p != "."]
     if not parts or any(p == ".." for p in parts):
         return False, "", "不允许使用 '..' 跨目录路径"
+    if any(p not in {".", ".."} and (p.endswith(".") or p.endswith(" ")) for p in parts):
+        return False, "", "路径段不允许以 '.' 或空格结尾"
     if parts[0].lower() == ".git" or any(p.lower() == ".git" for p in parts):
         return False, "", "禁止修改或提交 .git 元数据目录"
     norm_rel = "/".join(parts)
@@ -177,8 +254,11 @@ def validate_git_rel_path(workspace: Path, raw_rel: Any) -> tuple[bool, str, str
     if cur.is_dir():
         return False, "", f"单文件 Git 写操作不允许指定目录：{norm_rel}"
 
-    if _resolve_inside_workspace(workspace, norm_rel) is None:
+    resolved = _resolve_inside_workspace(workspace, norm_rel)
+    if resolved is None:
         return False, "", f"路径越界工作区范围：{norm_rel}"
+    if is_sensitive_path(resolved):
+        return False, "", f"敏感凭据/配置路径已受保护：{norm_rel}"
 
     return True, norm_rel, ""
 
@@ -365,6 +445,10 @@ def git_stage_paths(
     except Exception as exc:
         return _fail("stage", "hooks_guard_failed", str(exc))
 
+    ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
+    if not ok_flt:
+        return _fail("stage", "unsafe_git_filter", flt_err)
+
     target_paths: list[str] = []
     skipped_protected = False
     if stage_all:
@@ -390,7 +474,7 @@ def git_stage_paths(
     res = _run_git_batched_paths(
         ws,
         hooks_dir,
-        ("--literal-pathspecs", "-c", "core.quotepath=false", "add", "--"),
+        (*filter_disable_args, "--literal-pathspecs", "-c", "core.quotepath=false", "add", "--"),
         target_paths,
     )
     if res.returncode != 0:
@@ -424,6 +508,10 @@ def git_unstage_paths(
     except Exception as exc:
         return _fail("unstage", "hooks_guard_failed", str(exc))
 
+    ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
+    if not ok_flt:
+        return _fail("unstage", "unsafe_git_filter", flt_err)
+
     target_paths: list[str] = []
     if unstage_all:
         repo_root = _resolve_repo_root(ws, hooks_dir)
@@ -441,12 +529,14 @@ def git_unstage_paths(
         return _fail("unstage", "unauthorized", "会话或能力已失效，取消暂存已拦截")
 
     if _has_head_commit(ws, hooks_dir):
-        res = _run_git_batched_paths(ws, hooks_dir, ("--literal-pathspecs", "reset", "HEAD", "--"), target_paths)
+        res = _run_git_batched_paths(
+            ws, hooks_dir, (*filter_disable_args, "--literal-pathspecs", "reset", "HEAD", "--"), target_paths
+        )
     else:
         res = _run_git_batched_paths(
             ws,
             hooks_dir,
-            ("--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--"),
+            (*filter_disable_args, "--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--"),
             target_paths,
         )
     if res.returncode != 0:
@@ -485,6 +575,10 @@ def git_discard_paths(
         hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
     except Exception as exc:
         return _fail("discard", "hooks_guard_failed", str(exc))
+
+    ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
+    if not ok_flt:
+        return _fail("discard", "unsafe_git_filter", flt_err)
 
     tracked_to_checkout: list[str] = []
     untracked_to_delete: list[tuple[str, Path]] = []
@@ -528,7 +622,9 @@ def git_discard_paths(
         return _fail("discard", "unauthorized", "会话或能力已失效，还原操作已拦截")
 
     if tracked_to_checkout:
-        chk_res = _run_git(ws, hooks_dir, "--literal-pathspecs", "checkout", "--", *tracked_to_checkout)
+        chk_res = _run_git(
+            ws, hooks_dir, *filter_disable_args, "--literal-pathspecs", "checkout", "--", *tracked_to_checkout
+        )
         if chk_res.returncode != 0:
             err_txt = (chk_res.stderr or chk_res.stdout or "git checkout 失败").strip()
             return _fail("discard", "git_error", f"还原已跟踪改动失败：{err_txt}", paths=tracked_to_checkout)
@@ -594,6 +690,10 @@ def git_commit_staged(
     except Exception as exc:
         return _fail("commit", "hooks_guard_failed", str(exc))
 
+    ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
+    if not ok_flt:
+        return _fail("commit", "unsafe_git_filter", flt_err)
+
     repo_root = _resolve_repo_root(ws, hooks_dir)
     if repo_root is None:
         return _fail("commit", "git_error", "无法解析 Git 仓库根目录")
@@ -645,7 +745,9 @@ def git_commit_staged(
     if auth_check is not None and not auth_check():
         return _fail("commit", "unauthorized", "会话或能力已失效，提交已拦截")
 
-    commit_res = _run_git(ws, hooks_dir, "commit", "--no-verify", "-m", clean_msg, timeout=20)
+    commit_res = _run_git(
+        ws, hooks_dir, *filter_disable_args, "commit", "--no-verify", "-m", clean_msg, timeout=20
+    )
     if commit_res.returncode != 0:
         err_txt = (commit_res.stderr or commit_res.stdout or "git commit 失败").strip()
         return _fail("commit", "git_error", f"提交失败：{err_txt}")

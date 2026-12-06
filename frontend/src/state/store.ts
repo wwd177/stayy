@@ -121,6 +121,7 @@ export const state = {
   pendingNewConvFromModeSwitch: false,
   pendingNewConvTimer: null as ReturnType<typeof setTimeout> | null,
   pendingSwitchDraftSlot: '',
+  pendingNewConvPrev: null as { prevConvId: string; prevConvStore: string; prevSlot: string } | null,
   pendingSwitchDispatch: null as {
     reqId: string;
     overrideText: string | null;
@@ -331,7 +332,7 @@ export const actions = {
   },
   syncThemeControls: (): void => {},
   startNewConversation: (_workspacePath = '', _targetEngine: string | null = null, _openPcWindow = true): void => {},
-  clearPendingNewConversation: (_expectedReqId = ''): void => {},
+  clearPendingNewConversation: (_expectedReqId = '', _rollback = false): void => {},
   storeDisplayName: (storeKey: string): string => storeKey,
   showPairConfirmModal: (_pairCode: string): void => {},
   showTokenLoginModal: (_descText = ''): void => {},
@@ -347,7 +348,8 @@ export const actions = {
     _hist: HistoryItem[],
     _preserveScroll = false,
     _allowDestructiveRebuild = true,
-    _incomingWindowStart?: number
+    _incomingWindowStart?: number,
+    _incomingHasMore?: boolean
   ): void => {},
   prependOlderHistoryBatch: (
     _hist: HistoryItem[],

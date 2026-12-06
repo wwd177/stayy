@@ -53,6 +53,7 @@ from .beacon import (
 from .conversations import list_local_conversations
 from .maintenance import discover_default_cache_targets, run_safe_cache_cleanup
 from .tunnel_utils import (
+    STAYY_SECRET_ENV_KEYS_TO_STRIP,
     build_cloudflared_launch,
     format_http_host,
     resolve_local_probe_host,
@@ -2282,17 +2283,29 @@ class LauncherApp:
         return True
 
     def _resolve_beacon_static_dir(self) -> Path | None:
-        """若启用 STAYY_FRONTEND_V2 且 static_v2 构建产物就绪，则返回供信标同步的 V2 目录；否则回退默认 V1 目录。"""
+        """若启用 STAYY_FRONTEND_V2 且 static_v2 构建产物就绪，则返回供信标同步的 V2 目录；冻结态回退 _MEIPASS 静态目录。"""
+        is_frozen = bool(getattr(sys, "frozen", False))
+        meipass_raw = getattr(sys, "_MEIPASS", None)
+        bundle_root = Path(meipass_raw) if meipass_raw else BUNDLE_DIR
         if bool(getattr(self.settings, "stayy_frontend_v2", False)):
             candidates = [Path(self.settings.project_dir) / "src" / "stayy" / "static_v2"]
-            if IS_FROZEN:
+            if is_frozen:
                 candidates.extend(
                     [
-                        BUNDLE_DIR / "stayy" / "static_v2",
-                        BUNDLE_DIR / "src" / "stayy" / "static_v2",
+                        bundle_root / "stayy" / "static_v2",
+                        bundle_root / "src" / "stayy" / "static_v2",
                     ]
                 )
             for cand in candidates:
+                if (cand / "index.html").is_file():
+                    return cand
+        if is_frozen:
+            v1_candidates = [
+                Path(self.settings.project_dir) / "src" / "stayy" / "static",
+                bundle_root / "stayy" / "static",
+                bundle_root / "src" / "stayy" / "static",
+            ]
+            for cand in v1_candidates:
                 if (cand / "index.html").is_file():
                     return cand
         return None
@@ -2951,8 +2964,6 @@ class LauncherApp:
                 self._ecosystem_health = dict(chk["ecosystem"])
             elif not chk or not chk.get("ok"):
                 self._ecosystem_health = {}
-        else:
-            self._ecosystem_health = {}
             if chk and chk.get("ok") and chk.get("state_corrupted") is True:
                 self._active_pair_code = ""
                 if not bool(getattr(self, "_auth_state_corrupted", False)):
@@ -2982,6 +2993,8 @@ class LauncherApp:
                         self._post_ui(self._render_inline_qr)
                 elif was_corrupted:
                     self._post_ui(self._render_inline_qr)
+        else:
+            self._ecosystem_health = {}
         srv_alive = self._server_proc is not None and self._server_proc.poll() is None
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
 
@@ -3179,8 +3192,23 @@ class LauncherApp:
             self._set_card(self.engine_orb_lbl, self.engine_status_lbl, "red", "服务已停止")
 
         if pwa_open:
-            ext_addr = self.settings.public_base_url or (self._tunnel_url if (tun_alive and tun_ready) else "")
-            if ext_addr:
+            has_named_token = bool(str(getattr(self.settings, "cloudflare_tunnel_token", "") or "").strip())
+            if has_named_token:
+                ext_addr = self._tunnel_url if (tun_alive and tun_ready and self._tunnel_url) else ""
+            else:
+                ext_addr = self.settings.public_base_url or (self._tunnel_url if (tun_alive and tun_ready) else "")
+
+            if self._tunnel_config_error:
+                self._set_card(
+                    self.net_orb_lbl,
+                    self.net_status_lbl,
+                    "red",
+                    "固定隧道配置错误 · 已阻止启动（局域网仍可用）",
+                )
+                self.net_detail_lbl.configure(
+                    text=f"局域网：http://{lan_ip}:{port}   ·   错误：{self._tunnel_config_error[:62]}"
+                )
+            elif ext_addr:
                 self._set_card(
                     self.net_orb_lbl,
                     self.net_status_lbl,
@@ -3199,16 +3227,6 @@ class LauncherApp:
                 )
                 self.net_detail_lbl.configure(
                     text=f"局域网：http://{lan_ip}:{port}   ·   正重连 Cloudflare Edge..."
-                )
-            elif self._tunnel_config_error:
-                self._set_card(
-                    self.net_orb_lbl,
-                    self.net_status_lbl,
-                    "red",
-                    "固定隧道配置错误 · 已阻止启动（局域网仍可用）",
-                )
-                self.net_detail_lbl.configure(
-                    text=f"局域网：http://{lan_ip}:{port}   ·   错误：{self._tunnel_config_error[:62]}"
                 )
             elif tun_alive:
                 self._set_card(
@@ -3680,21 +3698,27 @@ class LauncherApp:
             str(getattr(self.settings, "web_access_token", "") or ""),
         ]
         try:
-            env_vals = dotenv_values(ENV_FILE) if ENV_FILE.is_file() else {}
-            for k in (
-                "WEB_ACCESS_TOKEN",
-                "CLOUDFLARE_TUNNEL_TOKEN",
-                "DEEPSEEK_API_KEY",
-                "DOUBAO_ARK_API_KEY",
-                "BARK_PUSH_URL",
-                "NTFY_PUSH_URL",
-                "TELEGRAM_BOT_TOKEN",
-                "FEISHU_WEBHOOK_URL",
-                "WECOM_WEBHOOK_URL",
-            ):
-                val = str(env_vals.get(k) or "").strip()
-                if val:
-                    secrets_out.append(val)
+            env_file = Path(self.settings.project_dir) / ".env"
+            cached_path = getattr(self, "_log_secrets_env_path", None)
+            cached_mtime = getattr(self, "_log_secrets_env_mtime_ns", None)
+            cached_vals: list[str] | None = getattr(self, "_log_secrets_env_vals", None)
+            cur_mtime: int | None = None
+            try:
+                cur_mtime = env_file.stat().st_mtime_ns if env_file.is_file() else None
+            except OSError:
+                cur_mtime = None
+            if cached_vals is None or cached_path != env_file or cached_mtime != cur_mtime:
+                env_vals = dotenv_values(env_file) if cur_mtime is not None else {}
+                loaded: list[str] = []
+                for k in STAYY_SECRET_ENV_KEYS_TO_STRIP:
+                    val = str(env_vals.get(k) or "").strip()
+                    if val:
+                        loaded.append(val)
+                self._log_secrets_env_path = env_file
+                self._log_secrets_env_mtime_ns = cur_mtime
+                self._log_secrets_env_vals = loaded
+                cached_vals = loaded
+            secrets_out.extend(cached_vals)
         except Exception:
             pass
         return secrets_out

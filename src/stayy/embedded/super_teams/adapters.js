@@ -200,9 +200,32 @@ async function safeFetch(rawUrl, options = {}, allowedLocalPorts = null) {
 
     const mod = target.isHttpLocal ? http : https;
     let settled = false;
+    let activeRes = null;
+    let abortCleaned = false;
+    const onAbort = () => {
+      const abErr = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+      if (activeRes && !activeRes.destroyed) {
+        try {
+          activeRes.destroy(abErr);
+        } catch (_) {}
+      }
+      req.destroy(abErr);
+    };
+    const cleanupAbort = () => {
+      if (abortCleaned) return;
+      abortCleaned = true;
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
     const req = mod.request(reqOpts, res => {
+      activeRes = res;
+      res.once('close', cleanupAbort);
+      res.once('end', cleanupAbort);
       if (res.statusCode >= 300 && res.statusCode < 400) {
         res.destroy();
+        cleanupAbort();
         if (!settled) {
           settled = true;
           reject(new Error(`安全策略禁止 API 请求跟随 HTTP 重定向 (${res.statusCode})`));
@@ -220,29 +243,49 @@ async function safeFetch(rawUrl, options = {}, allowedLocalPorts = null) {
           const chunks = [];
           const reader = webStream.getReader();
           let total = 0;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            total += value.byteLength;
-            if (total > 2 * 1024 * 1024) break;
-            chunks.push(Buffer.from(value));
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > 2 * 1024 * 1024) {
+                try {
+                  await reader.cancel();
+                } catch (_) {}
+                try {
+                  if (!res.destroyed) res.destroy();
+                } catch (_) {}
+                break;
+              }
+              chunks.push(Buffer.from(value));
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch (_) {}
           }
           return Buffer.concat(chunks).toString('utf8');
         }
       });
     });
 
-    const onAbort = () => {
-      req.destroy(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
-    };
     if (options.signal) {
       options.signal.addEventListener('abort', onAbort, { once: true });
-      req.on('close', () => options.signal.removeEventListener('abort', onAbort));
+      req.once('close', () => {
+        if (!activeRes) cleanupAbort();
+      });
     }
     req.on('timeout', () => {
-      req.destroy(new Error('API 请求超时'));
+      const timeoutErr = new Error('API 请求超时');
+      if (activeRes && !activeRes.destroyed) {
+        try {
+          activeRes.destroy(timeoutErr);
+        } catch (_) {}
+      }
+      req.destroy(timeoutErr);
     });
     req.on('error', err => {
+      if (!activeRes) cleanupAbort();
       if (!settled) {
         settled = true;
         reject(err);
@@ -388,7 +431,7 @@ function createLineReader(stream, onLine) {
 function requireValidWorkspaceDir(workspaceDir, { allowStatelessTemp = false } = {}) {
   const trimmed = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
   if (trimmed) {
-    if (/^\\\\/.test(trimmed)) {
+    if (/^[\\/]{2}/.test(trimmed)) {
       throw new Error(`安全策略拦截：不支持绑定远程 UNC 网络共享路径作为工作区 (${trimmed})。请重新选择本地目录。`);
     }
     let st = null;
@@ -419,8 +462,32 @@ function supportsEnforcedReadOnly(adapter, agent = null) {
   return true;
 }
 
+const OFFICIAL_OPENAI_HOSTS = new Set(['api.openai.com']);
+const OFFICIAL_DEEPSEEK_HOSTS = new Set(['api.deepseek.com']);
+const OFFICIAL_GEMINI_HOSTS = new Set(['generativelanguage.googleapis.com']);
+
+function extractNormalizedHostname(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const h = (u.hostname || '').toLowerCase();
+    return h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  } catch (_) {
+    return null;
+  }
+}
+
+function isLoopbackBaseUrl(rawUrl) {
+  const host = extractNormalizedHostname(rawUrl);
+  if (!host) return false;
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
 /**
  * Resolve API Key at runtime without copying environment secrets into persisted chat state (#26).
+ * Only falls back to host process.env keys when baseUrl is empty (official default) or its strict
+ * URL hostname belongs to the official trusted vendor host allowlist — NEVER leaks env keys to third-party hosts!
  */
 function resolveRuntimeApiKey(agent) {
   if (!agent) return '';
@@ -428,17 +495,31 @@ function resolveRuntimeApiKey(agent) {
   if (explicit) return explicit;
   const adapter = String(agent.adapter || '');
   const id = String(agent.id || '').toLowerCase();
-  const baseUrl = String(agent.baseUrl || '').toLowerCase();
+  const rawBase = String(agent.baseUrl || '').trim();
+
+  if (rawBase) {
+    const host = extractNormalizedHostname(rawBase);
+    if (!host) return '';
+    if (OFFICIAL_DEEPSEEK_HOSTS.has(host)) {
+      return String(process.env.DEEPSEEK_API_KEY || '').trim();
+    }
+    if (OFFICIAL_OPENAI_HOSTS.has(host)) {
+      return String(process.env.OPENAI_API_KEY || '').trim();
+    }
+    if (OFFICIAL_GEMINI_HOSTS.has(host)) {
+      return String(process.env.GEMINI_API_KEY || '').trim();
+    }
+    // Any non-official third-party domain must NEVER receive host env API keys!
+    return '';
+  }
 
   if (adapter === 'gemini_api' || adapter === 'gemini_cli' || adapter === 'antigravity_sdk' || adapter === 'antigravity_gemini') {
-    if (baseUrl.includes('deepseek.com')) return String(process.env.DEEPSEEK_API_KEY || '').trim();
-    if (baseUrl && !baseUrl.includes('googleapis.com')) return String(process.env.OPENAI_API_KEY || '').trim();
     return String(process.env.GEMINI_API_KEY || '').trim();
   }
-  if (adapter === 'dsh_cli' || id.includes('deepseek') || baseUrl.includes('deepseek.com')) {
+  if (adapter === 'dsh_cli' || id.includes('deepseek')) {
     return String(process.env.DEEPSEEK_API_KEY || '').trim();
   }
-  if (adapter === 'codex_cli' || id === 'chatgpt' || baseUrl.includes('api.openai.com')) {
+  if (adapter === 'codex_cli' || id === 'chatgpt') {
     return String(process.env.OPENAI_API_KEY || '').trim();
   }
   return '';
@@ -761,7 +842,8 @@ async function runAntigravitySdk({
         model: effectiveModel,
         thinkingEffort: effectiveEffort,
         readOnly: Boolean(readOnly),
-        allowTools: !disableTools
+        allowTools: !disableTools,
+        allowedLocalLlmPorts: Array.from(getAllowedLocalLlmPorts())
       });
       child.stdin.write(payload, 'utf8');
       child.stdin.end();
@@ -836,10 +918,6 @@ async function runCodexCli({
     if (agent.model) args.push('-m', agent.model);
     for (const img of imagePaths) args.push('-i', img);
     args.push('-');
-  }
-
-  if (effectiveBaseUrl) {
-    await validateAndResolveApiUrl(effectiveBaseUrl);
   }
 
   if (abortSignal?.aborted) {
@@ -984,9 +1062,11 @@ async function runDshCli({
 
   let effectiveKey = resolveRuntimeApiKey(agent);
   if (!effectiveKey && Array.isArray(allAgents)) {
-    const dsDonor = allAgents.find(
-      a => resolveRuntimeApiKey(a) && (a.id.includes('deepseek') || (a.baseUrl || '').includes('deepseek.com'))
-    );
+    const dsDonor = allAgents.find(a => {
+      if (!resolveRuntimeApiKey(a)) return false;
+      const h = extractNormalizedHostname(a.baseUrl);
+      return a.id.includes('deepseek') || (h && OFFICIAL_DEEPSEEK_HOSTS.has(h));
+    });
     if (dsDonor) effectiveKey = resolveRuntimeApiKey(dsDonor);
   }
 
@@ -1026,10 +1106,6 @@ async function runDshCli({
   const canSpawnDirect = fs.existsSync(directDshExe) && fs.existsSync(directCliJs);
   if (!canSpawnDirect && /[&|<>^%!"\r\n]/.test(String(dshCmd || ''))) {
     throw new Error('DeepSeek Harness 启动路径包含非法 Shell 元字符，已安全拦截');
-  }
-
-  if (effectiveBaseUrl) {
-    await validateAndResolveApiUrl(effectiveBaseUrl);
   }
 
   if (abortSignal?.aborted) {
@@ -1277,10 +1353,6 @@ async function runWorkBuddyCliOnce({
 
   const wbProductJson = path.resolve(path.dirname(cliScript), '..', 'product.json');
 
-  if (effectiveBaseUrl) {
-    await validateAndResolveApiUrl(effectiveBaseUrl);
-  }
-
   if (abortSignal?.aborted) {
     return { aborted: true };
   }
@@ -1516,10 +1588,6 @@ async function runGeminiCli({
   const finalPrompt = prependHintToPrompt(prompt, buildEffortAndSandboxHint(effectiveEffort, Boolean(readOnly)));
   const runtimeKey = resolveRuntimeApiKey(agent);
 
-  if (effectiveBaseUrl) {
-    await validateAndResolveApiUrl(effectiveBaseUrl);
-  }
-
   if (abortSignal?.aborted) {
     return { aborted: true };
   }
@@ -1620,14 +1688,14 @@ async function runOpenAiApi({
   if (baseUrl === 'https://api.deepseek.com') {
     baseUrl = 'https://api.deepseek.com/v1';
   }
-  const isLocalEndpoint = baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1');
+  const isLocalEndpoint = isLoopbackBaseUrl(baseUrl);
 
   if (!apiKey && !isLocalEndpoint) {
     throw new Error(`${agent.name} 尚未填写 API Key。请点击右上角「Agent 配置」填入 API Key（当前接口：${baseUrl}）。`);
   }
 
   const cwd = !disableTools && workspaceDir ? requireValidWorkspaceDir(workspaceDir) : '';
-  const hasWorkspace = Boolean(cwd && !/^\\\\/.test(cwd));
+  const hasWorkspace = Boolean(cwd && !/^[\\/]{2}/.test(cwd));
   const isReadOnly = Boolean(readOnly);
   const { openAiTools } = hasWorkspace ? getWorkspaceToolSchemas(isReadOnly) : { openAiTools: [] };
   let toolsEnabled = hasWorkspace && openAiTools.length > 0;
@@ -1968,7 +2036,7 @@ async function runGeminiApi({
   const extraHint = buildEffortAndSandboxHint(effectiveEffort, isReadOnly);
 
   const cwd = !disableTools && workspaceDir ? requireValidWorkspaceDir(workspaceDir) : '';
-  const hasWorkspace = Boolean(cwd && !/^\\\\/.test(cwd));
+  const hasWorkspace = Boolean(cwd && !/^[\\/]{2}/.test(cwd));
   const { geminiTools } = hasWorkspace ? getWorkspaceToolSchemas(isReadOnly) : { geminiTools: [] };
   let toolsEnabled = hasWorkspace && geminiTools.length > 0;
 
@@ -2265,10 +2333,6 @@ async function runCustomCli({
   const extraArgs = (agent.customArgs || '').trim();
   const fullCmd = extraArgs ? `${cmdTemplate} ${extraArgs}` : cmdTemplate;
 
-  if (effectiveBaseUrl) {
-    await validateAndResolveApiUrl(effectiveBaseUrl);
-  }
-
   if (abortSignal?.aborted) {
     return { aborted: true };
   }
@@ -2321,26 +2385,68 @@ async function invokeAgentAdapter(params) {
   if (process.env.STAYY_EMBEDDED_DISABLE_CUSTOM_CLI === '1' && agent?.adapter === 'custom_cli') {
     throw new Error('内嵌安全模式禁止执行自定义任意 CLI 适配器 (custom_cli)');
   }
-  switch (agent.adapter) {
-    case 'antigravity_sdk':
-    case 'antigravity_gemini':
-      return runAntigravitySdk(params);
-    case 'codex_cli':
-      return runCodexCli(params);
-    case 'dsh_cli':
-      return runDshCli(params);
-    case 'workbuddy_cli':
-      return runWorkBuddyCli(params);
-    case 'gemini_cli':
-      return runGeminiCli(params);
-    case 'openai_api':
-      return runOpenAiApi(params);
-    case 'gemini_api':
-      return runGeminiApi(params);
-    case 'custom_cli':
-      return runCustomCli(params);
-    default:
-      throw new Error(`未知适配器类型: ${agent.adapter}`);
+
+  const dispatch = effectiveParams => {
+    switch (agent.adapter) {
+      case 'antigravity_sdk':
+      case 'antigravity_gemini':
+        return runAntigravitySdk(effectiveParams);
+      case 'codex_cli':
+        return runCodexCli(effectiveParams);
+      case 'dsh_cli':
+        return runDshCli(effectiveParams);
+      case 'workbuddy_cli':
+        return runWorkBuddyCli(effectiveParams);
+      case 'gemini_cli':
+        return runGeminiCli(effectiveParams);
+      case 'openai_api':
+        return runOpenAiApi(effectiveParams);
+      case 'gemini_api':
+        return runGeminiApi(effectiveParams);
+      case 'custom_cli':
+        return runCustomCli(effectiveParams);
+      default:
+        throw new Error(`未知适配器类型: ${agent.adapter}`);
+    }
+  };
+
+  if (!isStatefulCliAdapter(agent?.adapter)) {
+    return dispatch(params);
+  }
+
+  const rawTimeoutSec = Number(params.cliTimeoutSec);
+  const timeoutSec =
+    Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0 ? Math.max(0.05, Math.min(3600, rawTimeoutSec)) : 240;
+  const outerSignal = params.abortSignal || null;
+  const combinedCtrl = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => combinedCtrl.abort();
+
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      combinedCtrl.abort();
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    combinedCtrl.abort();
+  }, Math.round(timeoutSec * 1000));
+  if (typeof timer.unref === 'function') timer.unref();
+
+  try {
+    const res = await dispatch({ ...params, abortSignal: combinedCtrl.signal });
+    if (timedOut && !outerSignal?.aborted) {
+      throw new Error(`${agent.name || agent.adapter} CLI 执行超时（>${timeoutSec}s），已中止子进程`);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+    if (outerSignal) {
+      outerSignal.removeEventListener('abort', onOuterAbort);
+    }
   }
 }
 
@@ -2350,6 +2456,7 @@ module.exports = {
   requireValidWorkspaceDir,
   supportsEnforcedReadOnly,
   resolveRuntimeApiKey,
+  isLoopbackBaseUrl,
   ensureCodeBuddyModelsJson,
   freezeAttachmentForHistory,
   readAttachmentForApi,

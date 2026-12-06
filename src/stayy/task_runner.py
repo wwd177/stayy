@@ -23,7 +23,11 @@ from typing import Any
 
 from .agents.base import is_path_safe_no_reparse, kill_pid_tree_sync
 from .desktop_tools import CREATE_NO_WINDOW, _resolve_inside_workspace
-from .tunnel_utils import sanitized_subprocess_env, scrub_secrets_from_text
+from .tunnel_utils import (
+    STAYY_SECRET_ENV_KEYS_TO_STRIP,
+    sanitized_stayy_subprocess_env,
+    scrub_secrets_from_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,17 +42,7 @@ _DEFAULT_TIMEOUT_SEC = 300
 _DEFAULT_MAX_CONCURRENT = 3
 _DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024
 
-_EXTRA_STRIPPED_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "WEB_ACCESS_TOKEN",
-        "STAYY_ADMIN_SECRET",
-        "DEEPSEEK_API_KEY",
-        "DOUBAO_ARK_API_KEY",
-        "BARK_PUSH_URL",
-        "CLOUDFLARE_TUNNEL_TOKEN",
-        "TUNNEL_TOKEN",
-    }
-)
+_EXTRA_STRIPPED_ENV_KEYS: frozenset[str] = frozenset(STAYY_SECRET_ENV_KEYS_TO_STRIP)
 
 
 def _strip_ctrl_chars(raw: Any, max_len: int = 120) -> str:
@@ -244,8 +238,7 @@ def resolve_task_cwd(workspace: Path, cwd_rel: str) -> tuple[Path | None, str]:
 
 def sanitized_task_runner_env() -> dict[str, str]:
     """Return a clean subprocess env stripped of Stayy secrets and configured for UTF-8 unbuffered output."""
-    base = sanitized_subprocess_env()
-    cleaned = {k: v for k, v in base.items() if str(k).upper() not in _EXTRA_STRIPPED_ENV_KEYS}
+    cleaned = sanitized_stayy_subprocess_env()
     cleaned["PYTHONIOENCODING"] = "utf-8"
     cleaned["PYTHONUNBUFFERED"] = "1"
     cleaned.setdefault("CI", "true")

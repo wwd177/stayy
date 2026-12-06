@@ -712,7 +712,9 @@ export function sendChat(
     if (state.outboundQueue.length >= 5) {
       const dropped = state.outboundQueue.shift();
       if (dropped && dropped.client_id) {
-        const dropRcpt = document.getElementById('rcpt-' + String(dropped.client_id));
+        const dropCid = String(dropped.client_id);
+        state.pendingLocalUserIds.delete(dropCid);
+        const dropRcpt = document.getElementById('rcpt-' + dropCid);
         if (dropRcpt) {
           dropRcpt.textContent = '离线队列已满，该消息未投递';
           dropRcpt.style.color = 'var(--danger-text)';

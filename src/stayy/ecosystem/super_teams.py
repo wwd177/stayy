@@ -22,8 +22,8 @@ from urllib.parse import quote, urlencode
 
 from ..agents.base import is_path_safe_no_reparse, is_process_elevated
 from ..agents.desktop_apps import is_pe_executable_file
-from ..task_runner import Win32JobObject, sanitized_task_runner_env
-from ..tunnel_utils import sanitized_subprocess_env
+from ..task_runner import Win32JobObject
+from ..tunnel_utils import sanitized_stayy_subprocess_env, sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,64 @@ def _full_file_sha256(path: Path) -> str:
         return h.hexdigest()
     except OSError:
         return ""
+
+
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\\/\s'\"<>|:,;)]+(?:[\\/][^\\/\s'\"<>|:,;)]+)*)"
+)
+_WIN_USERS_RE = re.compile(r"([A-Za-z]:[\\/][Uu]sers[\\/])[^\\/\s'\"<>|:,;)]+")
+_UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(/[Hh]ome/)[^/\s'\"<>|:,;)]+")
+
+
+def _redact_single_path(raw_path: str) -> str:
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return ""
+    home_orig = str(Path.home()).rstrip("\\/")
+    home_norm = os.path.normcase(os.path.abspath(home_orig))
+    norm_raw = os.path.normcase(raw)
+    if norm_raw == home_norm:
+        return "~"
+    if norm_raw.startswith(home_norm + os.sep) or norm_raw.startswith(home_norm + "/"):
+        rel = raw[len(home_orig) :].lstrip("\\/")
+        return f"~\\{rel}" if rel else "~"
+    parts = Path(raw).parts
+    if len(parts) >= 3 and parts[1].lower() in {"users", "home"}:
+        drive = parts[0].rstrip("\\/")
+        root_seg = parts[1]
+        prefix = f"{drive}\\{root_seg}\\<user>" if drive else f"{root_seg}\\<user>"
+        tail = parts[3:]
+        if not tail:
+            return prefix
+        if len(tail) <= 2:
+            return prefix + "\\" + "\\".join(tail)
+        return f"{prefix}\\...\\{tail[-2]}\\{tail[-1]}"
+    if len(parts) <= 3:
+        drive = parts[0].rstrip("\\/")
+        rest = "\\".join(parts[1:])
+        return f"{drive}\\{rest}" if rest else drive
+    drive = parts[0].rstrip("\\/")
+    return f"{drive}\\...\\{parts[-2]}\\{parts[-1]}"
+
+
+def _redact_text_paths(text: str) -> str:
+    """Redact host home directory, Windows/Unix usernames, and drive-prefixed paths from error/log messages."""
+    out = str(text or "")
+    if not out:
+        return ""
+    home_orig = str(Path.home()).rstrip("\\/")
+    if home_orig:
+        home_pat = re.escape(home_orig).replace(r"\\", r"[\\/]")
+        out = re.sub(
+            home_pat + r"(?=$|[\\/\s'\"<>|:,;)])",
+            lambda _m: "~",
+            out,
+            flags=re.IGNORECASE,
+        )
+    out = _WIN_ABS_PATH_RE.sub(lambda m: _redact_single_path(m.group(1)), out)
+    out = _WIN_USERS_RE.sub(r"\1<user>", out)
+    out = _UNIX_HOME_RE.sub(r"\1<user>", out)
+    return out
 
 
 def _extract_workspace_label(ws: str) -> str:
@@ -668,6 +726,11 @@ class SuperTeamsBridgeService:
         cand = base / "src" / "stayy" / "embedded" / "super_teams"
         if cand.is_dir():
             return cand
+        meipass = getattr(sys, "_MEIPASS", None)
+        if getattr(sys, "frozen", False) and meipass:
+            frozen_cand = Path(str(meipass)) / "stayy" / "embedded" / "super_teams"
+            if frozen_cand.is_dir():
+                return frozen_cand
         return None
 
     def _effective_embedded_data_dir(self) -> Path:
@@ -880,8 +943,17 @@ class SuperTeamsBridgeService:
             }
         async with self._restart_lock:
             await self.stop_embedded_daemon()
+            seq_after_stop = self._stop_seq
             self._daemon_restarts.clear()
-            started = await self.start_embedded_daemon()
+            if self._stop_seq != seq_after_stop:
+                return {
+                    "ok": False,
+                    "embedded": True,
+                    "online": False,
+                    "error_code": "cancelled_by_stop",
+                    "message": "重启已被新的停止指令中止",
+                }
+            started = await self.start_embedded_daemon(expected_stop_seq=seq_after_stop)
             if not started.get("ok"):
                 return {
                     "ok": False,
@@ -906,7 +978,20 @@ class SuperTeamsBridgeService:
             return Path(snap["data_dir"])
         return None
 
-    async def start_embedded_daemon(self) -> dict[str, Any]:
+    @staticmethod
+    def _verify_embedded_integrity_sync(snap: dict[str, Any]) -> tuple[bool, str]:
+        """Verify Node binary & embedded JS/PY module SHA-256 hashes off the asyncio event loop."""
+        emb_dir = Path(snap["embedded_dir"])
+        node_exe = Path(snap["node_exe"])
+        if not is_path_safe_no_reparse(node_exe) or _full_file_sha256(node_exe) != snap["node_sha256"]:
+            return False, "Node.js 运行时完整性校验失败"
+        for fname, exp_hash in snap["file_hashes"].items():
+            fp = emb_dir / fname
+            if not fp.is_file() or not is_path_safe_no_reparse(fp) or _full_file_sha256(fp) != exp_hash:
+                return False, f"内置引擎模块校验失败 ({fname})，已阻止启动"
+        return True, ""
+
+    async def start_embedded_daemon(self, *, expected_stop_seq: int | None = None) -> dict[str, Any]:
         """Verify hashes & DPAPI key, then spawn embedded headless `node.exe daemon.js` inside Win32 Job Object."""
         if not self._embedded_mode:
             return {"ok": False, "error_code": "not_embedded", "message": "未启用内置 Super Teams 模式"}
@@ -914,7 +999,7 @@ class SuperTeamsBridgeService:
             self._daemon_last_error = "管理员权限进程下禁止直接拉起内置 Node 守护引擎"
             return {"ok": False, "error_code": "elevated_denied", "message": self._daemon_last_error}
 
-        req_stop_seq = self._stop_seq
+        req_stop_seq = self._stop_seq if expected_stop_seq is None else int(expected_stop_seq)
         async with self._daemon_lock:
             if self._stop_seq != req_stop_seq:
                 return {"ok": False, "error_code": "cancelled_by_stop", "message": "守护进程在启动前已收到停止指令"}
@@ -925,29 +1010,30 @@ class SuperTeamsBridgeService:
             ):
                 return {"ok": True, "already_running": True, **self._embedded_runtime}
 
-            snap = self._embedded_snapshot or self._discover_embedded_root()
+            snap = self._embedded_snapshot
+            if snap is None:
+                snap = await asyncio.to_thread(self._discover_embedded_root)
+            if self._stop_seq != req_stop_seq:
+                return {"ok": False, "error_code": "cancelled_by_stop", "message": "守护进程启动已被停止指令取消"}
             if snap is None:
                 self._daemon_last_error = "未检测到内置 Super Teams 引擎文件或 Node.js 运行时"
                 return {"ok": False, "error_code": "embedded_unavailable", "message": self._daemon_last_error}
 
             emb_dir = Path(snap["embedded_dir"])
             node_exe = Path(snap["node_exe"])
-            if not is_path_safe_no_reparse(node_exe) or _full_file_sha256(node_exe) != snap["node_sha256"]:
+            ok_integrity, err_integrity = await asyncio.to_thread(self._verify_embedded_integrity_sync, snap)
+            if self._stop_seq != req_stop_seq:
+                return {"ok": False, "error_code": "cancelled_by_stop", "message": "守护进程启动已被停止指令取消"}
+            if not ok_integrity:
                 self._embedded_snapshot = None
-                self._daemon_last_error = "Node.js 运行时完整性校验失败"
+                self._daemon_last_error = err_integrity
                 return {"ok": False, "error_code": "hash_mismatch", "message": self._daemon_last_error}
-            for fname, exp_hash in snap["file_hashes"].items():
-                fp = emb_dir / fname
-                if not fp.is_file() or not is_path_safe_no_reparse(fp) or _full_file_sha256(fp) != exp_hash:
-                    self._embedded_snapshot = None
-                    self._daemon_last_error = f"内置引擎模块校验失败 ({fname})，已阻止启动"
-                    return {"ok": False, "error_code": "hash_mismatch", "message": self._daemon_last_error}
 
             data_dir = Path(snap["data_dir"])
             try:
                 master_key_bytes = await asyncio.to_thread(ensure_or_load_vault_master_key, data_dir)
             except Exception as exc:
-                self._daemon_last_error = str(exc)
+                self._daemon_last_error = _redact_text_paths(str(exc))[:300]
                 return {"ok": False, "error_code": "vault_key_failed", "message": self._daemon_last_error}
 
             if self._stop_seq != req_stop_seq:
@@ -987,17 +1073,45 @@ class SuperTeamsBridgeService:
             async def _drain_stream(stream: asyncio.StreamReader | None, buf_list: list[str] | None = None) -> None:
                 if stream is None:
                     return
+                pending = bytearray()
+                line_cap = 1024
+                discarding_tail = False
                 try:
                     while True:
-                        line_b = await stream.readline()
-                        if not line_b:
+                        chunk = await stream.read(65536)
+                        if not chunk:
                             break
-                        if buf_list is not None:
-                            txt = line_b.decode("utf-8", errors="replace").strip()
+                        if buf_list is None:
+                            continue
+                        pos = 0
+                        while pos < len(chunk):
+                            nl = chunk.find(b"\n", pos)
+                            if nl < 0:
+                                if not discarding_tail:
+                                    rem = line_cap - len(pending)
+                                    if rem > 0:
+                                        pending.extend(chunk[pos : pos + rem])
+                                    if len(chunk) - pos > rem:
+                                        discarding_tail = True
+                                break
+                            if not discarding_tail:
+                                rem = line_cap - len(pending)
+                                if rem > 0:
+                                    pending.extend(chunk[pos : min(nl, pos + rem)])
+                            txt = bytes(pending).decode("utf-8", errors="replace").strip()
+                            pending.clear()
+                            discarding_tail = False
                             if txt:
-                                buf_list.append(txt[:300])
+                                buf_list.append(_redact_text_paths(txt)[:300])
                                 if len(buf_list) > 20:
                                     del buf_list[0]
+                            pos = nl + 1
+                    if buf_list is not None and pending:
+                        txt = bytes(pending).decode("utf-8", errors="replace").strip()
+                        if txt:
+                            buf_list.append(_redact_text_paths(txt)[:300])
+                            if len(buf_list) > 20:
+                                del buf_list[0]
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -1011,7 +1125,7 @@ class SuperTeamsBridgeService:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(emb_dir),
-                    env=sanitized_task_runner_env(),
+                    env=sanitized_stayy_subprocess_env(),
                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 )
                 self._starting_proc = proc
@@ -1117,7 +1231,7 @@ class SuperTeamsBridgeService:
                     self._daemon_restarts.append(now_m)
                     await asyncio.sleep(delay)
                     if not self._daemon_stopping and self._daemon_gen == cur_gen and self._stop_seq == req_stop_seq:
-                        await self.start_embedded_daemon()
+                        await self.start_embedded_daemon(expected_stop_seq=req_stop_seq)
 
                 if (
                     self._daemon_watch_task is not None
@@ -1134,7 +1248,7 @@ class SuperTeamsBridgeService:
                     pass
                 raise
             except Exception as exc:
-                self._daemon_last_error = str(exc)[:300]
+                self._daemon_last_error = _redact_text_paths(str(exc))[:300]
                 await _cleanup_failed_start()
                 return {"ok": False, "error_code": "daemon_start_failed", "message": self._daemon_last_error}
 
@@ -1166,6 +1280,7 @@ class SuperTeamsBridgeService:
             watch.cancel()
 
         async with self._daemon_lock:
+            self._stop_seq += 1
             self._daemon_stopping = True
             self._daemon_gen += 1
             self._embedded_runtime = None
@@ -1174,6 +1289,12 @@ class SuperTeamsBridgeService:
             self._daemon_watch_task = None
             if watch2 is not None and not watch2.done():
                 watch2.cancel()
+            for w in (watch, watch2):
+                if w is not None and w is not asyncio.current_task() and not w.done():
+                    try:
+                        await asyncio.wait_for(asyncio.gather(w, return_exceptions=True), timeout=1.0)
+                    except Exception:
+                        pass
             proc = self._daemon_proc
             job = self._daemon_job
             t_out = self._daemon_stdout_task
@@ -1317,7 +1438,7 @@ class SuperTeamsBridgeService:
                 return "api_error", 502, None, "Super Teams 响应体积超过 8MB 安全上限"
         except (OSError, http.client.HTTPException) as exc:
             self._cached_online = False
-            return "offline", 0, None, f"Super Teams 桌面端未连接：{exc}"
+            return "offline", 0, None, f"Super Teams 桌面端未连接：{_redact_text_paths(str(exc))[:200]}"
         finally:
             try:
                 conn.close()
@@ -1373,9 +1494,9 @@ class SuperTeamsBridgeService:
         stayy_write_allowed = bool(self._allow_agent_write_fn())
         if self._embedded_mode:
             if self._embedded_snapshot is None:
-                self._discover_embedded_root()
+                await asyncio.to_thread(self._discover_embedded_root)
         elif self._verified_snapshot is None:
-            self._discover_trusted_root()
+            await asyncio.to_thread(self._discover_trusted_root)
         embedded = self.is_embedded_enabled()
         if not self.is_configured():
             return {
@@ -1691,7 +1812,7 @@ class SuperTeamsBridgeService:
                 close_fds=True,
             )
         except Exception as exc:
-            return False, "spawn_failed", f"启动 Super Teams 失败：{exc}"
+            return False, "spawn_failed", f"启动 Super Teams 失败：{_redact_text_paths(str(exc))[:200]}"
 
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
@@ -1909,15 +2030,50 @@ class SuperTeamsBridgeService:
 
                 chunk_line_buf = bytearray()
 
+                async def _await_or_stop(coro: Awaitable[Any], timeout_s: float) -> tuple[bool, Any]:
+                    if stop_event.is_set():
+                        close_fn = getattr(coro, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        return True, None
+                    read_task = asyncio.create_task(coro)  # type: ignore[arg-type]
+                    stop_task = asyncio.create_task(stop_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {read_task, stop_task},
+                            timeout=timeout_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if not done:
+                            raise asyncio.TimeoutError()
+                        if stop_task in done and stop_event.is_set():
+                            if read_task in done:
+                                try:
+                                    read_task.result()
+                                except BaseException:
+                                    pass
+                            return True, None
+                        return False, read_task.result()
+                    except asyncio.CancelledError:
+                        for t in (read_task, stop_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(read_task, stop_task, return_exceptions=True)
+                        raise
+
                 async def _read_next_line() -> str | None:
                     if not is_chunked:
                         try:
-                            raw_b = await asyncio.wait_for(reader.readline(), timeout=35.0)
+                            stopped, raw_b = await _await_or_stop(reader.readline(), 35.0)
                         except asyncio.TimeoutError:
                             return ": keepalive"
                         except ValueError:
                             raise OverflowError("SSE frame exceeds reader limit")
-                        if not raw_b:
+                        if stopped or not raw_b:
                             return None
                         if len(raw_b) > MAX_SSE_LINE_BYTES:
                             raise OverflowError("SSE frame too large")
@@ -1932,10 +2088,10 @@ class SuperTeamsBridgeService:
                         if len(chunk_line_buf) > MAX_SSE_LINE_BYTES:
                             raise OverflowError("SSE chunked line too large")
                         try:
-                            sz_line_b = await asyncio.wait_for(reader.readline(), timeout=35.0)
+                            stopped, sz_line_b = await _await_or_stop(reader.readline(), 35.0)
                         except asyncio.TimeoutError:
                             return ": keepalive"
-                        if not sz_line_b:
+                        if stopped or not sz_line_b:
                             return None
                         sz_hex = sz_line_b.decode("latin1", errors="ignore").split(";", 1)[0].strip()
                         if not sz_hex:
@@ -1946,9 +2102,13 @@ class SuperTeamsBridgeService:
                             return None
                         if chunk_len > MAX_SSE_LINE_BYTES * 2:
                             raise OverflowError("SSE chunk exceeds max frame limit")
-                        chunk_bytes = await asyncio.wait_for(reader.readexactly(chunk_len), timeout=10.0)
+                        stopped_c, chunk_bytes = await _await_or_stop(reader.readexactly(chunk_len), 10.0)
+                        if stopped_c or chunk_bytes is None:
+                            return None
                         # Consume chunk-terminating CRLF
-                        await asyncio.wait_for(reader.readline(), timeout=5.0)
+                        stopped_nl, _ = await _await_or_stop(reader.readline(), 5.0)
+                        if stopped_nl:
+                            return None
                         chunk_line_buf.extend(chunk_bytes)
 
                 event_name = ""
@@ -2047,5 +2207,9 @@ class SuperTeamsBridgeService:
                 if writer is not None:
                     try:
                         writer.close()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
                     except Exception:
                         pass

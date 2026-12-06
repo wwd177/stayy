@@ -41,8 +41,8 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${REPO_ROOT}
-ExecStart=${REPO_ROOT}/.venv/bin/python -X utf8 -m stayy.main --headless --port ${STAYY_PORT}
+WorkingDirectory="${REPO_ROOT}"
+ExecStart="${REPO_ROOT}/.venv/bin/python" -X utf8 -m stayy.main --headless --port ${STAYY_PORT}
 Restart=on-failure
 RestartSec=3
 

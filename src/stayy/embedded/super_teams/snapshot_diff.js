@@ -70,9 +70,63 @@ function isBinaryBuffer(buf) {
   return false;
 }
 
+function realpathNativeSafe(p) {
+  if (typeof fs.realpathSync.native === 'function') {
+    return fs.realpathSync.native(p);
+  }
+  return fs.realpathSync(p);
+}
+
+function normalizeRelKey(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function lookupScanEntry(scanMap, relPath) {
+  if (!scanMap) return { key: relPath, entry: undefined };
+  if (scanMap.has(relPath)) return { key: relPath, entry: scanMap.get(relPath) };
+  if (process.platform === 'win32' && scanMap._lowerToCanonical) {
+    const canon = scanMap._lowerToCanonical.get(String(relPath || '').replace(/\\/g, '/').toLowerCase());
+    if (canon && scanMap.has(canon)) {
+      return { key: canon, entry: scanMap.get(canon) };
+    }
+  }
+  return { key: relPath, entry: undefined };
+}
+
+function hasRelPathInSet(relSet, relPath) {
+  if (!(relSet instanceof Set) || relSet.size === 0) return false;
+  if (relSet.has(relPath)) return true;
+  if (process.platform !== 'win32') return false;
+  const lower = String(relPath || '').replace(/\\/g, '/').toLowerCase();
+  for (const item of relSet) {
+    if (String(item || '').replace(/\\/g, '/').toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function isPathInUnreadable(scanMap, relPath) {
+  if (!scanMap) return false;
+  const cmp = normalizeRelKey(relPath);
+  if (scanMap._unreadablePaths && scanMap._unreadablePaths.size > 0) {
+    for (const up of scanMap._unreadablePaths) {
+      if (normalizeRelKey(up) === cmp) return true;
+    }
+  }
+  if (scanMap._unreadableDirs && scanMap._unreadableDirs.size > 0) {
+    for (const ud of scanMap._unreadableDirs) {
+      if (ud === '.' || ud === '') return true;
+      const dCmp = normalizeRelKey(ud);
+      if (cmp === dCmp || cmp.startsWith(dCmp + '/')) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Scan workspace files cleanly into a Map<relPath, { size, mtimeMs, ctimeMs, sha1, buf, isBinary, tooLarge, scanOrder }>
- * Preserves explicit truncation metadata (_truncated, _completeRelSet, _scanStartedAt) so unscanned tail regions are never misclassified as newly added files (#07).
+ * Preserves explicit truncation metadata (_truncated, _completeRelSet, _scanStartedAt) and transient unreadable sets
+ * so unscanned tail regions or transient EBUSY/EACCES failures are never misclassified as newly added/deleted files (#07).
  */
 function scanWorkspaceState(workspaceDir, options = {}) {
   const map = new Map();
@@ -80,13 +134,16 @@ function scanWorkspaceState(workspaceDir, options = {}) {
   map._scanStartedAt = Date.now();
   map._existingDirs = new Set();
   map._fullyEnumeratedDirs = new Set();
+  map._lowerToCanonical = new Map();
+  map._unreadablePaths = new Set();
+  map._unreadableDirs = new Set();
 
-  if (!workspaceDir || /^(\\\\|\/\/)/.test(workspaceDir) || !fs.existsSync(workspaceDir)) {
+  if (!workspaceDir || /^[\\/]{2}/.test(workspaceDir) || !fs.existsSync(workspaceDir)) {
     return map;
   }
   let realRoot;
   try {
-    realRoot = fs.realpathSync(workspaceDir);
+    realRoot = realpathNativeSafe(workspaceDir);
   } catch (_) {
     return map;
   }
@@ -103,6 +160,7 @@ function scanWorkspaceState(workspaceDir, options = {}) {
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
     } catch (_) {
+      map._unreadableDirs.add(relPrefix || '.');
       return;
     }
     // Deterministic lexicographical traversal order so scanned vs. unscanned regions are strictly partitioned
@@ -158,7 +216,15 @@ function scanWorkspaceState(workspaceDir, options = {}) {
               tooLarge: true
             });
           }
-        } catch (_) {}
+          if (process.platform === 'win32') {
+            map._lowerToCanonical.set(relPath.toLowerCase(), relPath);
+          }
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') {
+            map._unreadablePaths.add(relPath);
+            completedThisDir = false;
+          }
+        }
       }
     }
     if (completedThisDir && !hitLimit) {
@@ -174,10 +240,12 @@ function scanWorkspaceState(workspaceDir, options = {}) {
 }
 
 function isRelPathInScannedRegion(scanMap, relPath) {
-  if (!scanMap || !scanMap._truncated) return true;
-  if (scanMap.has(relPath)) return true;
+  if (!scanMap) return true;
+  if (isPathInUnreadable(scanMap, relPath)) return false;
+  if (!scanMap._truncated) return true;
+  if (lookupScanEntry(scanMap, relPath).entry) return true;
   const parentDir = path.posix.dirname(String(relPath || '').replace(/\\/g, '/'));
-  if (scanMap._fullyEnumeratedDirs && scanMap._fullyEnumeratedDirs.has(parentDir)) {
+  if (scanMap._fullyEnumeratedDirs && hasRelPathInSet(scanMap._fullyEnumeratedDirs, parentDir)) {
     return true;
   }
   // Compare segment-by-segment using exact same code-unit order as walk()
@@ -414,34 +482,64 @@ function finalizeTurnSnapshot({
   };
   const afterMap = scanWorkspaceState(workspaceDir, effectiveScanOpts);
 
-  const allPaths =
+  const rawPaths =
     allowedRelPaths instanceof Set
-      ? new Set(allowedRelPaths)
-      : new Set([...baseline.keys(), ...afterMap.keys()]);
+      ? [...allowedRelPaths]
+      : [...baseline.keys(), ...afterMap.keys()];
+  const dedupedPaths = new Map(); // normKey -> canonicalRel
+  for (const rawRel of rawPaths) {
+    const norm = String(rawRel || '').replace(/\\/g, '/');
+    if (!norm) continue;
+    const key = normalizeRelKey(norm);
+    const preHit = lookupScanEntry(baseline, norm);
+    const postHit = lookupScanEntry(afterMap, norm);
+    const canonical = postHit.entry ? postHit.key : preHit.entry ? preHit.key : norm;
+    if (!dedupedPaths.has(key)) {
+      dedupedPaths.set(key, canonical);
+    }
+  }
+  const allPaths = new Set(dedupedPaths.values());
   const changedEntries = [];
 
   for (const relPath of allPaths) {
-    if (excludedRelPaths instanceof Set && excludedRelPaths.has(relPath)) {
-      if (!(claimedRelPaths instanceof Set && claimedRelPaths.has(relPath))) {
+    if (hasRelPathInSet(excludedRelPaths, relPath)) {
+      if (!hasRelPathInSet(claimedRelPaths, relPath)) {
         continue;
       }
     }
 
-    const pre = baseline.get(relPath);
-    let post = afterMap.get(relPath);
+    const preLookup = lookupScanEntry(baseline, relPath);
+    const postLookup = lookupScanEntry(afterMap, relPath);
+    const pre = preLookup.entry;
+    let post = postLookup.entry;
+    const canonicalRel = postLookup.entry ? postLookup.key : preLookup.entry ? preLookup.key : relPath;
 
     // If afterMap truncated before reaching relPath (or allowedRelPaths explicitly named a file past scan limit), probe exact file on disk!
-    if (!post && (allowedRelPaths instanceof Set || !isRelPathInScannedRegion(afterMap, relPath))) {
-      post = inspectSingleWorkspaceFile(workspaceDir, relPath);
+    if (!post && (allowedRelPaths instanceof Set || !isRelPathInScannedRegion(afterMap, canonicalRel))) {
+      post = inspectSingleWorkspaceFile(workspaceDir, canonicalRel);
     }
 
+    const baselineUnreadable = isPathInUnreadable(baseline, canonicalRel);
+    const afterUnreadable = isPathInUnreadable(afterMap, canonicalRel);
+
     if (!pre && post) {
-      const wasInScannedBaseline = isRelPathInScannedRegion(baseline, relPath);
+      if (baselineUnreadable) {
+        changedEntries.push({
+          relPath: canonicalRel,
+          status: 'unknown',
+          pre: null,
+          post,
+          preStateUnknown: true,
+          unreadableFailure: true
+        });
+        continue;
+      }
+      const wasInScannedBaseline = isRelPathInScannedRegion(baseline, canonicalRel);
       if (!wasInScannedBaseline) {
         // #07: File lies in the unscanned tail of baseline ("unknown" pre-turn state)!
         const explicitlyClaimedByThisTurn =
-          (allowedRelPaths instanceof Set && allowedRelPaths.has(relPath)) ||
-          (claimedRelPaths instanceof Set && claimedRelPaths.has(relPath));
+          hasRelPathInSet(allowedRelPaths, canonicalRel) ||
+          hasRelPathInSet(claimedRelPaths, canonicalRel);
         const modifiedBeforeBaseline =
           typeof baseline._scanStartedAt === 'number' &&
           post.mtimeMs < baseline._scanStartedAt - 5 &&
@@ -454,19 +552,39 @@ function finalizeTurnSnapshot({
         // Never misclassify a file outside the baseline scan window as `added` + reversible:
         // editing a pre-existing file beyond `maxFiles` must never let revert unlink the user's original file!
         changedEntries.push({
-          relPath,
+          relPath: canonicalRel,
           status: 'unknown',
           pre: null,
           post,
           preStateUnknown: true
         });
       } else {
-        changedEntries.push({ relPath, status: 'added', pre: null, post, preStateUnknown: false });
+        changedEntries.push({ relPath: canonicalRel, status: 'added', pre: null, post, preStateUnknown: false });
       }
     } else if (pre && !post) {
-      changedEntries.push({ relPath, status: 'deleted', pre, post: null, preStateUnknown: false });
+      if (afterUnreadable) {
+        changedEntries.push({
+          relPath: canonicalRel,
+          status: 'unknown',
+          pre,
+          post: null,
+          preStateUnknown: true,
+          unreadableFailure: true
+        });
+      } else {
+        changedEntries.push({ relPath: canonicalRel, status: 'deleted', pre, post: null, preStateUnknown: false });
+      }
+    } else if (!pre && !post && (baselineUnreadable || afterUnreadable)) {
+      changedEntries.push({
+        relPath: canonicalRel,
+        status: 'unknown',
+        pre: null,
+        post: null,
+        preStateUnknown: true,
+        unreadableFailure: true
+      });
     } else if (pre && post && pre.sha1 !== post.sha1) {
-      changedEntries.push({ relPath, status: 'modified', pre, post, preStateUnknown: false });
+      changedEntries.push({ relPath: canonicalRel, status: 'modified', pre, post, preStateUnknown: false });
     }
   }
 
@@ -486,8 +604,8 @@ function finalizeTurnSnapshot({
   for (const item of changedEntries) {
     const isBinary = Boolean(item.pre?.isBinary || item.post?.isBinary);
     const hasStrictOwner =
-      (allowedRelPaths instanceof Set && allowedRelPaths.has(item.relPath)) ||
-      (claimedRelPaths instanceof Set && claimedRelPaths.has(item.relPath));
+      hasRelPathInSet(allowedRelPaths, item.relPath) ||
+      hasRelPathInSet(claimedRelPaths, item.relPath);
     const unattributedConcurrent = Boolean(concurrentSharedWs && !hasStrictOwner);
 
     const rawCanRevert = Boolean(
@@ -500,7 +618,9 @@ function finalizeTurnSnapshot({
 
     let irreversibleReason = '';
     if (!rawCanRevert) {
-      if (item.preStateUnknown) {
+      if (item.unreadableFailure) {
+        irreversibleReason = '扫描工作区时存在瞬态读取失败（文件被占用或无权访问），前置状态未知，禁止自动回滚删除';
+      } else if (item.preStateUnknown) {
         irreversibleReason = '位于大目录扫描上限外的未知区域，禁止自动回滚删除';
       } else if (unattributedConcurrent) {
         irreversibleReason = '多成员并发期间未唯一归属至当前成员，已禁止一键连带撤销';
@@ -559,7 +679,7 @@ function finalizeTurnSnapshot({
 
   let workspaceRealDir = path.resolve(workspaceDir);
   try {
-    workspaceRealDir = fs.realpathSync(workspaceDir);
+    workspaceRealDir = realpathNativeSafe(workspaceDir);
   } catch (_) {}
 
   const snapPayload = {
@@ -621,7 +741,8 @@ function pruneEmptyParentsUpToRoot(filePath, realRoot, preExistingDirSet = null)
     const normDir = (process.platform === 'win32' ? dir.toLowerCase() : dir).replace(/[\\/]+$/, '');
     if (!normDir || normDir === normRoot || !normDir.startsWith(normRoot + path.sep)) break;
     const relDir = path.relative(realRoot, dir).replace(/\\/g, '/');
-    if (preExistingDirSet && preExistingDirSet.has(relDir)) {
+    const relDirKey = process.platform === 'win32' ? relDir.toLowerCase() : relDir;
+    if (preExistingDirSet && (preExistingDirSet.has(relDir) || preExistingDirSet.has(relDirKey))) {
       break;
     }
     try {
@@ -719,8 +840,10 @@ function revertTurnSnapshot({
     throw new Error('当前会话工作区已切换或目录重映射，与快照创建时的工作区不一致，已阻止跨目录回滚');
   }
 
-  const hasKnownDirManifest = Array.isArray(data.preExistingDirs);
-  const preExistingDirSet = hasKnownDirManifest ? new Set(data.preExistingDirs) : null;
+  const hasKnownDirManifest = Array.isArray(data.preExistingDirs) && !data.baselineTruncated;
+  const preExistingDirSet = hasKnownDirManifest
+    ? new Set(data.preExistingDirs.map(d => (process.platform === 'win32' ? String(d).toLowerCase() : String(d))))
+    : null;
   const allFiles = Array.isArray(data.files) ? data.files : [];
   const reversibleFiles = allFiles.filter(f => f.reversible);
   const skippedFiles = allFiles

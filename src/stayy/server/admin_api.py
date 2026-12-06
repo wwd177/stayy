@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import logging
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -73,12 +74,91 @@ class AdminApiMixin:
                     self._client_session_ids.pop(sws, None)
         return closed_ok, len(open_targets)
 
+    async def _abort_chat_turns_matching(
+        self,
+        *,
+        target_sid: str = "",
+        purge_expired_or_unauthorized: bool = False,
+    ) -> None:
+        """Shared cleanup for revoked or naturally expired sessions: purges queued follow-ups and aborts inflight turns."""
+        clean_sid = (target_sid or "").strip()
+        now_ts = time.time()
+
+        def _is_item_stale(item_ep: int, item_sid: str, item_exp: int) -> bool:
+            if clean_sid and item_sid == clean_sid:
+                return True
+            if not purge_expired_or_unauthorized:
+                return False
+            if item_ep > 0 and not self.auth.is_epoch_active(item_ep):
+                return True
+            if item_sid and self.auth.is_session_revoked(item_sid):
+                return True
+            if item_exp > 0 and now_ts >= item_exp:
+                return True
+            return False
+
+        abort_slots: list[tuple[str, Any, Any]] = []
+        with self._revoke_exec_lock:
+            for q_slot, q_items in list(getattr(self, "_slot_followup_queue", {}).items()):
+                if not q_items:
+                    continue
+                kept = [
+                    it
+                    for it in q_items
+                    if not _is_item_stale(
+                        int(it.get("owner_epoch") or 0),
+                        str(it.get("owner_sid") or ""),
+                        int(it.get("owner_exp_ts") or 0),
+                    )
+                ]
+                if len(kept) != len(q_items):
+                    if kept:
+                        self._slot_followup_queue[q_slot] = kept
+                    else:
+                        self._slot_followup_queue.pop(q_slot, None)
+
+            for s_key, inf in list(getattr(self, "_slot_inflight", {}).items()):
+                inf_ep = int(inf.get("auth_epoch") or 0)
+                inf_sid = str(inf.get("owner_sid") or "")
+                inf_exp = int(inf.get("owner_exp_ts") or 0)
+                if _is_item_stale(inf_ep, inf_sid, inf_exp):
+                    mid = str(inf.get("msg_id") or "")
+                    if mid:
+                        self._cancelled_reply_ids.add(mid)
+                    ev = getattr(self, "_active_agent_cancels", {}).get(s_key)
+                    if ev is not None:
+                        ev.set()
+                    ag_proc = getattr(self, "_active_agent_procs", {}).get(s_key)
+                    cdx_proc = getattr(self, "_slot_codex_procs", {}).get(s_key)
+                    self._slot_inflight.pop(s_key, None)
+                    abort_slots.append((s_key, ag_proc, cdx_proc))
+
+        for s_key, ag_proc, cdx_proc in abort_slots:
+            if ag_proc is not None and ag_proc.returncode is None and ag_proc.pid:
+                try:
+                    await asyncio.to_thread(kill_pid_tree_sync, ag_proc.pid)
+                except Exception:
+                    pass
+            if cdx_proc is not None and cdx_proc.returncode is None and cdx_proc.pid:
+                try:
+                    await asyncio.to_thread(kill_pid_tree_sync, cdx_proc.pid)
+                except Exception:
+                    pass
+            try:
+                await self._session_for_slot(s_key).cancel_current()
+            except Exception:
+                pass
+
     async def _run_expiry_sweep_once(self) -> None:
         expired_ws: list[ServerConnection] = []
+        expired_sids: set[str] = set()
         async with self._clients_lock:
             for cli in list(self._clients):
                 if not self.execution_guard.is_ws_authorized(cli):
                     expired_ws.append(cli)
+                    sid = str(self._client_session_ids.get(cli) or "").strip()
+                    if sid:
+                        expired_sids.add(sid)
         if expired_ws:
             if hasattr(self, "task_runner"):
                 for ews in expired_ws:
@@ -93,13 +173,21 @@ class AdminApiMixin:
                     except Exception:
                         pass
             if hasattr(self, "ai_cleaner_service"):
-                for ews in expired_ws:
-                    sid = self._client_session_ids.get(ews)
-                    if sid:
-                        try:
-                            await self.ai_cleaner_service.cancel_plans_for_session(sid, reason="session_expired")
-                        except Exception:
-                            pass
+                for sid in expired_sids:
+                    try:
+                        await self.ai_cleaner_service.cancel_plans_for_session(sid, reason="session_expired")
+                    except Exception:
+                        pass
+        for sid in expired_sids:
+            try:
+                await self._abort_chat_turns_matching(target_sid=sid)
+            except Exception:
+                pass
+        try:
+            await self._abort_chat_turns_matching(purge_expired_or_unauthorized=True)
+        except Exception:
+            pass
+        if expired_ws:
             await self._close_tracked_clients(expired_ws, code=4001, reason="Session expired")
         try:
             await asyncio.to_thread(self.audit_logger.flush_expired)
@@ -148,42 +236,7 @@ class AdminApiMixin:
                 logger.warning("Failed to cancel AI Cleaner plans for revoked session %s: %s", clean_sid, exc)
 
         # Strip queued follow-ups owned by this revoked session & stop any inflight chat turns it started
-        for q_slot, q_items in list(getattr(self, "_slot_followup_queue", {}).items()):
-            if not q_items:
-                continue
-            kept = [it for it in q_items if str(it.get("owner_sid") or "") != clean_sid]
-            if len(kept) != len(q_items):
-                if kept:
-                    self._slot_followup_queue[q_slot] = kept
-                else:
-                    self._slot_followup_queue.pop(q_slot, None)
-
-        revoked_slots: list[str] = []
-        with self._revoke_exec_lock:
-            for s_key, inf in list(getattr(self, "_slot_inflight", {}).items()):
-                if str(inf.get("owner_sid") or "") == clean_sid:
-                    revoked_slots.append(s_key)
-                    ev = self._active_agent_cancels.get(s_key)
-                    if ev is not None:
-                        ev.set()
-
-        for s_key in revoked_slots:
-            ag_proc = getattr(self, "_active_agent_procs", {}).get(s_key)
-            if ag_proc is not None and ag_proc.returncode is None and ag_proc.pid:
-                try:
-                    await asyncio.to_thread(kill_pid_tree_sync, ag_proc.pid)
-                except Exception:
-                    pass
-            cdx_proc = getattr(self, "_slot_codex_procs", {}).get(s_key)
-            if cdx_proc is not None and cdx_proc.returncode is None and cdx_proc.pid:
-                try:
-                    await asyncio.to_thread(kill_pid_tree_sync, cdx_proc.pid)
-                except Exception:
-                    pass
-            try:
-                await self._session_for_slot(s_key).cancel_current()
-            except Exception:
-                pass
+        await self._abort_chat_turns_matching(target_sid=clean_sid)
 
         closed_ok, matched_cnt = await self._close_tracked_clients(
             targets, code=4001, reason="Revoked"
@@ -256,13 +309,60 @@ class AdminApiMixin:
             logger.warning("Failed to drain stopping screen producers during revoke_all: %s", exc)
 
         with self._revoke_exec_lock:
-            cancels = list(self._active_agent_cancels.values())
-            procs = list(self._active_agent_procs.values())
-            codex_procs = list(self._slot_codex_procs.values())
-            self._slot_followup_queue.clear()
+            cancel_epochs: dict[str, int] = getattr(self, "_active_agent_cancel_epochs", {})
+            proc_epochs: dict[str, int] = getattr(self, "_active_agent_proc_epochs", {})
+            codex_epochs: dict[str, int] = getattr(self, "_slot_codex_proc_epochs", {})
+
+            def _slot_epoch(slot_k: str, epoch_map: dict[str, int]) -> int:
+                if slot_k in epoch_map:
+                    return int(epoch_map[slot_k] or 0)
+                inf_row = self._slot_inflight.get(slot_k)
+                if isinstance(inf_row, dict):
+                    return int(inf_row.get("auth_epoch") or 0)
+                return 0
+
+            active_new_epoch_slots: set[str] = set()
+            for sk, inf_row in self._slot_inflight.items():
+                if int(inf_row.get("auth_epoch") or 0) >= new_epoch:
+                    active_new_epoch_slots.add(sk)
+            for sk, ep_v in cancel_epochs.items():
+                if int(ep_v or 0) >= new_epoch:
+                    active_new_epoch_slots.add(sk)
+            for sk, ep_v in proc_epochs.items():
+                if int(ep_v or 0) >= new_epoch:
+                    active_new_epoch_slots.add(sk)
+            for sk, ep_v in codex_epochs.items():
+                if int(ep_v or 0) >= new_epoch:
+                    active_new_epoch_slots.add(sk)
+
+            cancels = [
+                ev
+                for sk, ev in self._active_agent_cancels.items()
+                if _slot_epoch(sk, cancel_epochs) < new_epoch
+            ]
+            procs = [
+                p
+                for sk, p in self._active_agent_procs.items()
+                if _slot_epoch(sk, proc_epochs) < new_epoch
+            ]
+            codex_procs = [
+                p
+                for sk, p in self._slot_codex_procs.items()
+                if _slot_epoch(sk, codex_epochs) < new_epoch
+            ]
+            for q_slot, q_items in list(self._slot_followup_queue.items()):
+                kept_q = [it for it in q_items if int(it.get("owner_epoch") or 0) >= new_epoch]
+                if kept_q:
+                    self._slot_followup_queue[q_slot] = kept_q
+                else:
+                    self._slot_followup_queue.pop(q_slot, None)
             for sk in list(self._slot_inflight.keys()):
-                inf_ep = int(self._slot_inflight[sk].get("auth_epoch") or 0)
-                if not self.auth.is_epoch_active(inf_ep):
+                inf_row = self._slot_inflight[sk]
+                inf_ep = int(inf_row.get("auth_epoch") or 0)
+                if inf_ep < new_epoch or not self.auth.is_epoch_active(inf_ep):
+                    mid = str(inf_row.get("msg_id") or "")
+                    if mid:
+                        self._cancelled_reply_ids.add(mid)
                     self._slot_inflight.pop(sk, None)
         for cev in cancels:
             cev.set()
@@ -293,7 +393,28 @@ class AdminApiMixin:
                 logger.warning("Failed to cancel AI Cleaner plans during revoke_all: %s", exc)
         if hasattr(self.sessions, "shutdown_all"):
             try:
-                await asyncio.wait_for(self.sessions.shutdown_all(), timeout=2.0)
+                has_custom_shutdown = "shutdown_all" in getattr(self.sessions, "__dict__", {})
+                sess_map = getattr(self.sessions, "_sessions", None)
+                if not has_custom_shutdown and active_new_epoch_slots and isinstance(sess_map, dict):
+                    protected_keys = {f"pwa:{sk}" for sk in active_new_epoch_slots}
+                    old_entries = [
+                        (uid_k, s_obj)
+                        for uid_k, s_obj in list(sess_map.items())
+                        if uid_k not in protected_keys
+                    ]
+                    if old_entries:
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *(s_obj.stop(force_tree=True) for _, s_obj in old_entries),
+                                return_exceptions=True,
+                            ),
+                            timeout=2.0,
+                        )
+                        for uid_k, s_obj in old_entries:
+                            if sess_map.get(uid_k) is s_obj:
+                                sess_map.pop(uid_k, None)
+                else:
+                    await asyncio.wait_for(self.sessions.shutdown_all(), timeout=2.0)
             except Exception as exc:
                 cleanup_ok = False
                 logger.warning("Session shutdown_all incomplete during revoke_all: %s", exc)

@@ -329,15 +329,71 @@ function projectPipelineForBridge(payload) {
   };
 }
 
+const MAX_PATCH_TOTAL_UTF8_BYTES = 320 * 1024;
+const MAX_SSE_FRAME_UTF8_BYTES = 450 * 1024;
+
+function truncateUtf8Bytes(rawText, maxBytes, suffix = '') {
+  const text = String(rawText || '');
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffixBytes = suffix ? Buffer.byteLength(suffix, 'utf8') : 0;
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (budget <= 0) return suffix.slice(0, maxBytes);
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  // Avoid splitting a UTF-16 surrogate pair
+  if (lo > 0 && lo < text.length) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      lo -= 1;
+    }
+  }
+  return text.slice(0, lo) + suffix;
+}
+
 function projectMessagePatchForBridge(patch) {
   if (!patch || typeof patch !== 'object') return {};
   const out = {};
-  const MAX_PATCH_FIELD_CHARS = 180000;
-  if (typeof patch.content === 'string') {
-    out.content = patch.content.length > MAX_PATCH_FIELD_CHARS ? patch.content.slice(0, MAX_PATCH_FIELD_CHARS) + '\n…（流式帧过长，完成后自动同步全文）' : patch.content;
-  }
-  if (typeof patch.thought === 'string') {
-    out.thought = patch.thought.length > MAX_PATCH_FIELD_CHARS ? patch.thought.slice(0, MAX_PATCH_FIELD_CHARS) : patch.thought;
+  const hasContent = typeof patch.content === 'string';
+  const hasThought = typeof patch.thought === 'string';
+  const contentBytes = hasContent ? Buffer.byteLength(patch.content, 'utf8') : 0;
+  const thoughtBytes = hasThought ? Buffer.byteLength(patch.thought, 'utf8') : 0;
+  const truncSuffix = '\n…（流式帧过长，完成后自动同步全文）';
+
+  if (contentBytes + thoughtBytes <= MAX_PATCH_TOTAL_UTF8_BYTES) {
+    if (hasContent) out.content = patch.content;
+    if (hasThought) out.thought = patch.thought;
+  } else {
+    let contentBudget = 0;
+    let thoughtBudget = 0;
+    if (hasContent && hasThought) {
+      contentBudget = Math.min(contentBytes, Math.max(220 * 1024, MAX_PATCH_TOTAL_UTF8_BYTES - thoughtBytes));
+      thoughtBudget = Math.max(0, MAX_PATCH_TOTAL_UTF8_BYTES - contentBudget);
+    } else if (hasContent) {
+      contentBudget = MAX_PATCH_TOTAL_UTF8_BYTES;
+    } else if (hasThought) {
+      thoughtBudget = MAX_PATCH_TOTAL_UTF8_BYTES;
+    }
+    if (hasContent) {
+      out.content =
+        contentBytes > contentBudget
+          ? truncateUtf8Bytes(patch.content, contentBudget, truncSuffix)
+          : patch.content;
+    }
+    if (hasThought) {
+      out.thought =
+        thoughtBytes > thoughtBudget
+          ? truncateUtf8Bytes(patch.thought, thoughtBudget)
+          : patch.thought;
+    }
   }
   if (Array.isArray(patch.tools)) {
     out.tools = patch.tools.slice(0, 40).map(t => ({
@@ -415,15 +471,25 @@ function isLoopbackRemote(addr) {
   return addr === '127.0.0.1' || addr === '::ffff:127.0.0.1' || addr === '::1';
 }
 
-function sendJson(res, statusCode, body) {
+function sendJson(res, statusCode, body, { closeConnection = false } = {}) {
   if (res.writableEnded || res.destroyed) return;
   const raw = JSON.stringify(body);
-  res.writeHead(statusCode, {
+  const shouldClose = Boolean(closeConnection || statusCode === 408 || statusCode === 413);
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Content-Length': Buffer.byteLength(raw, 'utf8')
-  });
+  };
+  if (shouldClose) {
+    headers.Connection = 'close';
+    res.once('finish', () => {
+      try {
+        if (res.socket && !res.socket.destroyed) res.socket.destroy();
+      } catch (_) {}
+    });
+  }
+  res.writeHead(statusCode, headers);
   res.end(raw);
 }
 
@@ -567,11 +633,35 @@ function createLocalBridge({
       ? fixedToken.trim()
       : crypto.randomBytes(32).toString('hex');
   const runtimeFilePath = path.join(dataDir, 'bridge.runtime.json');
-  const initialRoots =
-    Array.isArray(allowedWorkspaceRoots) && allowedWorkspaceRoots.length > 0
-      ? allowedWorkspaceRoots
-      : [store?.getState?.()?.settings?.defaultWorkspace].filter(Boolean);
+  const hasExplicitWorkspaceRoots = Array.isArray(allowedWorkspaceRoots) && allowedWorkspaceRoots.length > 0;
+  const initialRoots = hasExplicitWorkspaceRoots
+    ? allowedWorkspaceRoots
+    : [store?.getState?.()?.settings?.defaultWorkspace].filter(Boolean);
   const trustedWorkspaces = buildTrustedWorkspacesMap(initialRoots);
+
+  function isChatCurrentlyBusy(cid) {
+    if (!orchestrator) return false;
+    if (typeof orchestrator.isBusy === 'function') return Boolean(orchestrator.isBusy(cid));
+    if (typeof orchestrator.getActiveRunInfo === 'function') return Boolean(orchestrator.getActiveRunInfo(cid)?.busy);
+    return false;
+  }
+
+  function isChatWorkspaceTrusted(chatObj) {
+    if (!hasExplicitWorkspaceRoots && trustedWorkspaces.map.size === 0) {
+      return true;
+    }
+    const rawWs = String(chatObj?.workspaceDir || store?.getState?.()?.settings?.defaultWorkspace || '').trim();
+    const safeWs = isSafeDirectoryNoReparse(rawWs);
+    if (!safeWs) return false;
+    const normWs = process.platform === 'win32' ? safeWs.toLowerCase() : safeWs;
+    for (const entry of trustedWorkspaces.map.values()) {
+      if (!entry || !entry.norm) continue;
+      if (normWs === entry.norm || normWs.startsWith(entry.norm + path.sep)) {
+        return true;
+      }
+    }
+    return false;
+  }
   let rev = 0;
   let boundPort = 0;
   let closed = false;
@@ -596,7 +686,33 @@ function createLocalBridge({
 
   function writeSseEvent(eventName, payloadObj) {
     if (closed || sseClients.size === 0) return;
-    const line = `event: ${eventName}\ndata: ${JSON.stringify(payloadObj)}\n\n`;
+    let safePayload = payloadObj;
+    let line = `event: ${eventName}\ndata: ${JSON.stringify(safePayload)}\n\n`;
+    if (Buffer.byteLength(line, 'utf8') > MAX_SSE_FRAME_UTF8_BYTES && safePayload && typeof safePayload === 'object') {
+      const cloned = { ...safePayload };
+      const trimHolder = target => {
+        if (!target || typeof target !== 'object') return;
+        const copy = { ...target };
+        if (typeof copy.thought === 'string') {
+          copy.thought = truncateUtf8Bytes(copy.thought, 80 * 1024);
+        }
+        if (typeof copy.content === 'string') {
+          copy.content = truncateUtf8Bytes(copy.content, 160 * 1024, '\n…（流式帧过长，完成后自动同步全文）');
+        }
+        return copy;
+      };
+      if (cloned.patch && typeof cloned.patch === 'object') {
+        cloned.patch = trimHolder(cloned.patch);
+      }
+      if (cloned.message && typeof cloned.message === 'object') {
+        cloned.message = trimHolder(cloned.message);
+      }
+      safePayload = cloned;
+      line = `event: ${eventName}\ndata: ${JSON.stringify(safePayload)}\n\n`;
+      if (Buffer.byteLength(line, 'utf8') > MAX_SSE_FRAME_UTF8_BYTES) {
+        line = `event: state_changed\ndata: ${JSON.stringify({ event: 'state_changed', instanceId, rev })}\n\n`;
+      }
+    }
     for (const clientRes of Array.from(sseClients)) {
       if (clientRes.writableEnded || clientRes.destroyed || clientRes.writableLength > MAX_SSE_BUFFER_BYTES) {
         sseClients.delete(clientRes);
@@ -953,8 +1069,10 @@ function createLocalBridge({
           const t0 = Date.now();
           const ac = new AbortController();
           const timer = setTimeout(() => ac.abort(), 20000);
-          const onClientClose = () => ac.abort();
-          req.on('close', onClientClose);
+          const onClientClose = () => {
+            if (!res.writableEnded) ac.abort();
+          };
+          res.on('close', onClientClose);
           let out = '';
           try {
             const testRes = await invokeAgentAdapter({
@@ -974,8 +1092,6 @@ function createLocalBridge({
                 }
               }
             });
-            clearTimeout(timer);
-            req.off('close', onClientClose);
             if (testRes?.aborted || ac.signal.aborted) {
               sendJson(res, 408, {
                 ok: false,
@@ -992,14 +1108,15 @@ function createLocalBridge({
               sample: out.trim().slice(0, 120) || 'OK'
             });
           } catch (testErr) {
-            clearTimeout(timer);
-            req.off('close', onClientClose);
             sendJson(res, 400, {
               ok: false,
               error: 'agent_test_failed',
               latencyMs: Date.now() - t0,
               message: testErr?.message || String(testErr)
             });
+          } finally {
+            clearTimeout(timer);
+            res.off('close', onClientClose);
           }
           return;
         }
@@ -1036,6 +1153,14 @@ function createLocalBridge({
 
       if (method === 'POST' && subPath === 'messages') {
         const body = await readJsonBody(req);
+        if (!isChatWorkspaceTrusted(chat)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'untrusted_workspace',
+            message: '当前会话工作区不在宿主允许白名单内，已拒绝派发消息'
+          });
+          return;
+        }
         if (
           (Array.isArray(body.attachments) && body.attachments.length > 0) ||
           (Array.isArray(body.contextRefs) && body.contextRefs.length > 0)
@@ -1191,7 +1316,7 @@ function createLocalBridge({
 
       if (method === 'PUT' && subPath === 'pinboard') {
         const body = await readJsonBody(req);
-        if (orchestrator && typeof orchestrator.isChatBusy === 'function' && orchestrator.isChatBusy(chatId)) {
+        if (isChatCurrentlyBusy(chatId)) {
           sendJson(res, 409, { ok: false, error: 'chat_busy', message: '当前会话正在运行或提炼黑板，请稍后再保存' });
           return;
         }
@@ -1229,6 +1354,14 @@ function createLocalBridge({
 
       if (method === 'POST' && subPath === 'pinboard/refresh') {
         await readJsonBody(req);
+        if (!isChatWorkspaceTrusted(chat)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'untrusted_workspace',
+            message: '当前会话工作区不在宿主允许白名单内，已拒绝提炼共享黑板'
+          });
+          return;
+        }
         try {
           const pinboard = await orchestrator.refreshPinboardByLead({ chatId });
           notifyDesktopStateSynced();
@@ -1268,6 +1401,14 @@ function createLocalBridge({
 
       if (method === 'POST' && subPath === 'tasks/extract') {
         await readJsonBody(req);
+        if (!isChatWorkspaceTrusted(chat)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'untrusted_workspace',
+            message: '当前会话工作区不在宿主允许白名单内，已拒绝提取协同待办'
+          });
+          return;
+        }
         try {
           const resEx = await orchestrator.extractTasksByLead({ chatId });
           notifyDesktopStateSynced();
@@ -1284,6 +1425,22 @@ function createLocalBridge({
 
       if (method === 'PATCH' && subPath === '') {
         const body = await readJsonBody(req);
+        const hasRuntimeSensitivePatch =
+          body.readOnly !== undefined ||
+          body.workspaceId !== undefined ||
+          body.memberIds !== undefined ||
+          body.groupMode !== undefined ||
+          body.maxRounds !== undefined ||
+          body.leadAgentId !== undefined ||
+          body.reviewerAgentId !== undefined;
+        if (hasRuntimeSensitivePatch && isChatCurrentlyBusy(chatId)) {
+          sendJson(res, 409, {
+            ok: false,
+            error: 'chat_busy',
+            message: '当前会话正在运行中，禁止修改只读锁、工作区或调度策略，请先停止后再调整'
+          });
+          return;
+        }
         const safePatch = {};
         const knownAgentIds = new Set((store.getState()?.agents || []).map(a => a.id));
         const validModes = new Set(['dual_core', 'blind_debate', 'moderator', 'roundtable', 'parallel', 'mention_only']);
@@ -1473,7 +1630,7 @@ function createLocalBridge({
             sendJson(res, 403, { ok: false, error: 'write_disabled', message: '宿主当前未开放写权限（STAYY_ALLOW_AGENT_WRITE=false），已拒绝代码回滚' });
             return;
           }
-          if (orchestrator && typeof orchestrator.isChatBusy === 'function' && orchestrator.isChatBusy(chatId)) {
+          if (isChatCurrentlyBusy(chatId)) {
             sendJson(res, 409, { ok: false, error: 'chat_busy', message: '当前会话正在运行中，请先停止本轮任务再执行代码回滚' });
             return;
           }
@@ -1546,6 +1703,7 @@ function createLocalBridge({
       sendJson(res, code, { ok: false, error: 'bridge_error', message: err?.message || String(err) });
     }
   });
+  server.headersTimeout = 10000;
 
   async function start() {
     if (closed) throw new Error('Bridge already closed');

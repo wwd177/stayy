@@ -64,13 +64,13 @@ Invoke-Checked -Exe $VenvPy -ArgList $WizArgs -StepName "stayy.setup_wizard conf
 
 $EnvPath = Join-Path $RepoRoot ".env"
 if ($EnableV2Ui -and (Test-Path $EnvPath)) {
-    $Lines = Get-Content $EnvPath -Encoding UTF8
+    [string[]]$Lines = @(Get-Content -LiteralPath $EnvPath -Encoding UTF8)
     if ($Lines -match '^STAYY_FRONTEND_V2=') {
-        $Lines = $Lines -replace '^STAYY_FRONTEND_V2=.*$', 'STAYY_FRONTEND_V2=true'
-        Set-Content -Path $EnvPath -Value $Lines -Encoding UTF8
+        [string[]]$Lines = @($Lines -replace '^STAYY_FRONTEND_V2=.*$', 'STAYY_FRONTEND_V2=true')
     } else {
-        Add-Content -Path $EnvPath -Value "STAYY_FRONTEND_V2=true" -Encoding UTF8
+        [string[]]$Lines = @($Lines + 'STAYY_FRONTEND_V2=true')
     }
+    [System.IO.File]::WriteAllLines($EnvPath, $Lines, [System.Text.UTF8Encoding]::new($false))
 }
 
 Invoke-Checked -Exe $VenvPy -ArgList @("-m", "stayy.setup_wizard", "--doctor") -StepName "stayy.setup_wizard --doctor"

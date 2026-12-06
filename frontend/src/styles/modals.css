@@ -33,6 +33,13 @@
   animation: sheetSlideUp 0.24s var(--spring-ios);
   transition: transform 0.24s var(--spring-ios);
 }
+#wsPickerModal .sheet,
+#modelModal .sheet,
+#authModal .sheet,
+#voiceConsentModal .sheet {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
 .sheet.sheet-dragging {
   transition: none !important;
 }

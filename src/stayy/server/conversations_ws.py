@@ -377,7 +377,11 @@ class ConversationsMixin:
         }
 
     async def _handle_list_conversations(self, ws: ServerConnection) -> None:
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
         payload = await self._build_conversations_list_payload()
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
         await self._safe_send(ws, payload)
 
     async def _broadcast_conversations_list(self) -> None:
@@ -394,8 +398,11 @@ class ConversationsMixin:
         max_messages: int = 200,
         before_index: int | None = None,
     ) -> None:
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
+        is_navigation = not only_refresh and before_index is None
         nav_token = 0
-        if not only_refresh:
+        if is_navigation:
             self._nav_seq += 1
             nav_token = self._nav_seq
 
@@ -417,7 +424,9 @@ class ConversationsMixin:
             self._api_sessions_dir,
             **detail_kw,
         )
-        if not only_refresh and nav_token != self._nav_seq:
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
+        if is_navigation and nav_token != self._nav_seq:
             return
         if detail is None:
             await self._safe_send(ws, {"type": "toast", "level": "err", "text": "未找到该对话记录"})
@@ -429,7 +438,7 @@ class ConversationsMixin:
         session = self._session_for_slot(slot_key)
         slot_is_running = slot_key in self._slot_inflight
 
-        if not only_refresh and before_index is None:
+        if is_navigation:
             new_watch_sig: tuple[str, str, int, int] = ("", "", 0, 0)
             # Only initialize/attach the slot's AgySession if it is NOT currently executing a turn!
             if not slot_is_running:
@@ -438,7 +447,7 @@ class ConversationsMixin:
                         await session.attach_cli_conversation(
                             detail.conversation_id, workspace=detail.workspace, title=detail.title
                         )
-                    if nav_token != self._nav_seq:
+                    if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
                         return
                 elif detail.store in {"ide", "codex"}:
                     handoff = build_ide_handoff_context(detail)
@@ -452,6 +461,8 @@ class ConversationsMixin:
                         )
                     elif not session.conversation_id:
                         session._pending_handoff_context = handoff
+                    if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
+                        return
                     sig = await asyncio.to_thread(
                         get_transcript_signature,
                         detail.conversation_id,
@@ -460,7 +471,7 @@ class ConversationsMixin:
                         self.cli_store_dir,
                         self.codex_store_dir,
                     )
-                    if nav_token != self._nav_seq:
+                    if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
                         return
                     new_watch_sig = (detail.store, detail.conversation_id, sig[0], sig[1])
                 else:
@@ -471,8 +482,9 @@ class ConversationsMixin:
                         title=detail.title,
                         store=detail.store,
                     )
-                    if nav_token != self._nav_seq:
+                    if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
                         return
+            slot_is_running = slot_key in self._slot_inflight
             self._active_slot = slot_key
             self._unread_slots.pop(slot_key, None)
             prev_ovr = str((self._slot_meta.get(slot_key) or {}).get("model_override") or "")
@@ -488,7 +500,8 @@ class ConversationsMixin:
             if not slot_is_running:
                 self._ide_watch_sig = new_watch_sig
 
-        # If this slot already has an in-memory turn running, keep its live history intact!
+        # Re-check inflight status after any awaits; never clobber live history if a turn started mid-load!
+        slot_is_running = slot_key in self._slot_inflight
         if slot_is_running and self._slot_history.get(slot_key):
             loaded_history = self._slot_history[slot_key]
         else:
@@ -512,7 +525,9 @@ class ConversationsMixin:
                         self.cli_store_dir,
                         self.codex_store_dir,
                     )
-                    if not only_refresh and nav_token != self._nav_seq:
+                    if not self.execution_guard.is_ws_authorized(ws):
+                        return
+                    if is_navigation and nav_token != self._nav_seq:
                         return
                     if cont_detail and cont_detail.messages:
                         cont_hist = self._convert_detail_to_pwa_history(cont_detail, session.model or "default")
@@ -533,7 +548,12 @@ class ConversationsMixin:
                     _extend_deduplicated_turns(loaded_history, self._slot_local_turns[slot_key])
             elif self._slot_local_turns.get(slot_key) and detail.store != "ide":
                 _extend_deduplicated_turns(loaded_history, self._slot_local_turns[slot_key])
-            if before_index is None:
+
+            slot_is_running = slot_key in self._slot_inflight
+            if slot_is_running:
+                if self._slot_history.get(slot_key):
+                    loaded_history = self._slot_history[slot_key]
+            elif before_index is None:
                 self._slot_history[slot_key] = loaded_history[-300:]
                 meta_upd = self._slot_meta.setdefault(
                     slot_key,
@@ -543,10 +563,16 @@ class ConversationsMixin:
                 meta_upd["window_start"] = int(getattr(detail, "window_start", 0) or 0)
                 meta_upd["total_messages"] = int(detail.total_messages or len(loaded_history))
 
-        if (not only_refresh and before_index is None and nav_token != self._nav_seq) or (
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
+        if (is_navigation and nav_token != self._nav_seq) or (
             only_refresh and self._active_slot != slot_key
         ):
             return
+
+        slot_is_running = slot_key in self._slot_inflight
+        if slot_is_running and before_index is None and self._slot_history.get(slot_key):
+            loaded_history = self._slot_history[slot_key]
 
         payload_loaded = {
             "type": "conversation_loaded",
@@ -586,6 +612,8 @@ class ConversationsMixin:
         before_index: int,
         max_messages: int = 200,
     ) -> None:
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
         cid = (conversation_id or "").strip()
         if not cid:
             return
@@ -604,6 +632,8 @@ class ConversationsMixin:
             self._api_sessions_dir,
             before_index=max(0, int(before_index)),
         )
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
         if detail is None:
             return
         slot_key = f"{detail.store}:{detail.conversation_id}"
@@ -646,6 +676,8 @@ class ConversationsMixin:
         open_pc_window: bool = True,
         silent_keep_view: bool = False,
     ) -> None:
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
         self._nav_seq += 1
         nav_token = self._nav_seq
         new_slot = f"new:{uuid.uuid4().hex[:8]}"
@@ -653,10 +685,11 @@ class ConversationsMixin:
         try:
             await session.start_new_conversation(workspace=workspace)
         except FileNotFoundError as exc:
-            await self._safe_send(ws, {"type": "toast", "level": "err", "text": str(exc), "req_id": req_id})
+            if self.execution_guard.is_ws_authorized(ws):
+                await self._safe_send(ws, {"type": "toast", "level": "err", "text": str(exc), "req_id": req_id})
             return
 
-        if nav_token != self._nav_seq:
+        if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
             return
 
         req_target = (target or "ide").strip().lower()
@@ -669,7 +702,7 @@ class ConversationsMixin:
             title_label = "Stayy"
         elif req_target == "ide" and self._pc_window_new_opener is not None:
             opened, open_note = await asyncio.to_thread(self._invoke_pc_window_new_opener, str(session.workspace))
-            if nav_token != self._nav_seq:
+            if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
                 return
             if opened:
                 store_mode = "ide"
@@ -700,14 +733,14 @@ class ConversationsMixin:
                     title=title_label,
                     store=store_mode,
                 )
-                if nav_token != self._nav_seq:
+                if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
                     return
             else:
                 store_mode = "cli"
                 title_label = "新建远程会话"
                 toast_note = f"未找到代理「{req_target}」，已切回随身远程会话"
 
-        if nav_token != self._nav_seq:
+        if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
             return
 
         self._active_slot = new_slot

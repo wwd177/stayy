@@ -66,6 +66,7 @@ $PyInstallerArgs = @(
     "--distpath", $DistOut,
     "--workpath", $WorkOut,
     "--add-data", "src\stayy\static;stayy\static",
+    "--add-data", "src\stayy\embedded;stayy\embedded",
     "--add-data", "prompts;prompts",
     "--hidden-import", "stayy.main",
     "--hidden-import", "stayy.win_tray",
@@ -74,7 +75,8 @@ $PyInstallerArgs = @(
     "--hidden-import", "stayy.terminal",
     "--collect-submodules", "stayy.server",
     "--collect-submodules", "stayy.agents",
-    "--collect-submodules", "stayy.beacon"
+    "--collect-submodules", "stayy.beacon",
+    "--collect-submodules", "stayy.ecosystem"
 )
 
 if (Test-Path (Join-Path $RepoRoot "assets")) {

@@ -69,10 +69,22 @@ test.describe('Stayy V2.1 UI Craft & Ergonomics E2E', () => {
     await page.locator('#tabHome').click();
     await page.waitForTimeout(200);
 
-    // 2. Slash menu live filtering (`/de` filters down to `/desk`)
+    // 2. Slash menu live filtering (`/de` filters down to `/desk`) & unclipped hit-testing (FE-P0-02)
     const msgInput = page.locator('#msgInput');
     await msgInput.fill('/de');
     await expect(page.locator('#slashMenu.show')).toBeVisible();
+    const slashHit = await page.evaluate(() => {
+      const menu = document.getElementById('slashMenu')!;
+      const outer = document.querySelector('.composer-outer') as HTMLElement;
+      const rect = menu.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + 20, rect.top + 12);
+      return {
+        outerOverflowY: getComputedStyle(outer).overflowY,
+        insideMenu: Boolean(hit && menu.contains(hit)),
+      };
+    });
+    expect(slashHit.outerOverflowY).toBe('visible');
+    expect(slashHit.insideMenu).toBe(true);
     const visibleSlashCmds = await page.locator('#slashMenu .slash-item').evaluateAll((els) =>
       els.filter((e) => (e as HTMLElement).style.display !== 'none').map((e) => e.textContent || '')
     );

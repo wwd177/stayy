@@ -136,7 +136,7 @@ class SessionExecutionGuard:
         with self.server._remote_desktop_guard_lock:
             sub_gen = int(self.server._screen_sub_gens.get(ws, 0))
             desk_ok = bool(
-                self.server.remote_desktop_enabled
+                self._is_desktop_enabled_fast()
                 and sub_gen > 0
                 and sub_gen == int(self.server._remote_desktop_gen)
             )
@@ -178,8 +178,13 @@ class SessionExecutionGuard:
                     session_exp_ts=session_exp_ts,
                 )
             with self.server._remote_desktop_guard_lock:
+                if not self._is_desktop_enabled_fast():
+                    return False
                 return bool(self.server._build_capabilities()["remote_desktop"]["enabled"])
         if cap == "remote_clipboard":
+            plat = getattr(self.server, "_platform", None)
+            if plat is not None and not bool(getattr(plat, "supports_clipboard", True)):
+                return False
             return bool(self.server.remote_clipboard_enabled)
         if cap == "remote_task_runner":
             with self.server._remote_desktop_guard_lock:

@@ -27,7 +27,7 @@ from dotenv import dotenv_values
 from .agents import AgentRegistry
 from .agents.base import is_path_safe_no_reparse
 from .agents.desktop_apps import is_pe_executable_file
-from .auth import atomic_write_env_token
+from .auth import atomic_write_env_token, restrict_file_to_current_user
 from .config import BridgeConfig, resolve_agy_executable
 from .conversations import _default_codex_dir, _default_ide_dir, list_local_conversations
 from .desktop_tools import find_codex_cli_executable
@@ -46,7 +46,11 @@ from .tunnel_utils import (
 from .web_pwa import get_lan_ipv4
 
 logger = logging.getLogger(__name__)
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[2]
+)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
@@ -80,10 +84,10 @@ def _atomic_write_env_updates(
     env_path: Path,
     updates: dict[str, tuple[str, bool]],
 ) -> Path:
-    """Atomically apply `(value, only_if_empty)` updates to `env_path`, stripping legacy keys."""
+    """Atomically apply `(value, only_if_empty)` updates to `env_path`, stripping legacy keys and tightening ACL."""
     lines = [
         ln
-        for ln in env_path.read_text(encoding="utf-8").splitlines()
+        for ln in env_path.read_text(encoding="utf-8-sig").splitlines()
         if not any(ln.strip().startswith(p) for p in _DEPRECATED_ENV_PREFIXES)
     ]
     for key, (val, only_if_empty) in updates.items():
@@ -91,8 +95,11 @@ def _atomic_write_env_updates(
 
     tmp = env_path.with_name(f".{env_path.name}.{secrets.token_hex(4)}.tmp")
     try:
+        tmp.write_text("", encoding="utf-8")
+        restrict_file_to_current_user(tmp)
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(tmp, env_path)
+        restrict_file_to_current_user(env_path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -116,7 +123,7 @@ def ensure_env_configured(
 
     if not env_path.is_file() or force_overwrite:
         if example_path.is_file():
-            base_text = example_path.read_text(encoding="utf-8")
+            base_text = example_path.read_text(encoding="utf-8-sig")
         else:
             base_text = (
                 "WEB_PWA_ENABLED=true\n"
@@ -125,7 +132,19 @@ def ensure_env_configured(
                 "AGY_DANGEROUSLY_SKIP_PERMISSIONS=false\n"
                 "BEACON_ENABLED=false\n"
             )
-        env_path.write_text(base_text, encoding="utf-8")
+        init_tmp = env_path.with_name(f".{env_path.name}.{secrets.token_hex(4)}.init.tmp")
+        try:
+            init_tmp.write_text("", encoding="utf-8")
+            restrict_file_to_current_user(init_tmp)
+            init_tmp.write_text(base_text, encoding="utf-8")
+            os.replace(init_tmp, env_path)
+            restrict_file_to_current_user(env_path)
+        except Exception:
+            try:
+                init_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     updates: dict[str, tuple[str, bool]] = {
         "WEB_ACCESS_TOKEN": (secrets.token_urlsafe(24), True),

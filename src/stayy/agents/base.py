@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import hashlib
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -130,7 +131,21 @@ def kill_pid_tree_sync(pid: int) -> None:
                 creationflags=CREATE_NO_WINDOW,
             )
         else:
-            os.kill(int(pid), 9)
+            sig_kill = getattr(signal, "SIGKILL", 9)
+            pgid: int | None = None
+            if hasattr(os, "getpgid") and hasattr(os, "killpg"):
+                try:
+                    pgid = os.getpgid(int(pid))
+                except OSError:
+                    pgid = None
+            own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+            if pgid is not None and pgid > 0 and (own_pgrp is None or pgid != own_pgrp):
+                try:
+                    os.killpg(pgid, sig_kill)
+                    return
+                except OSError:
+                    pass
+            os.kill(int(pid), sig_kill)
     except Exception:
         pass
 

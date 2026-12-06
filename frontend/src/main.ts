@@ -276,7 +276,11 @@ function initGlobalModalAndEscapeBindings(): void {
         else if (mid === 'voiceConsentModal') closeVoiceConsentModal();
         else if (mid === 'superTeamsModal') closeSuperTeamsModal();
         else if (mid === 'aiCleanerModal') closeAiCleanerModal();
-        else el.classList.remove('show');
+        else if (mid === 'canvasModal') {
+          el.classList.remove('show');
+          const frame = $('canvasFrame') as HTMLIFrameElement | null;
+          if (frame) frame.srcdoc = '';
+        } else el.classList.remove('show');
       }
     });
   });

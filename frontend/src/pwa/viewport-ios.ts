@@ -52,7 +52,10 @@ export function initEnvironmentFlags(): void {
       // Ignore storage quota errors
     }
     if (state.isStaticShell && state.isIOS && !state.isStandalone) {
-      const cleanPath = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
+      const cleanPath =
+        location.pathname.endsWith('/') || /\.html?$/i.test(location.pathname)
+          ? location.pathname
+          : `${location.pathname}/`;
       history.replaceState({}, '', `${cleanPath}#key=${encodeURIComponent(incomingToken)}`);
     } else {
       history.replaceState({}, '', location.pathname);

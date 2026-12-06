@@ -9,6 +9,7 @@ import secrets
 import socket
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse, urlsplit
@@ -16,7 +17,7 @@ from urllib.parse import unquote, urlparse, urlsplit
 from websockets.asyncio.server import ServerConnection
 
 from ..auth import atomic_write_env_token
-from ..conversations import SAVED_PATH_RE, _uri_to_local_path
+from ..conversations import SAVED_PATH_RE, _uri_to_local_path, is_safe_conv_id_segment
 from ..desktop_tools import (
     ALLOWED_IMAGE_EXTS,
     SEND_FILE_RE,
@@ -308,7 +309,7 @@ def harvest_recent_cli_turn_images(
 ) -> list[Path]:
     """Find screenshots saved by MCP / browser tools in `~/.gemini/antigravity-cli/brain/<cid>/.../media/`."""
     cid = (conversation_id or "").strip()
-    if not cid:
+    if not is_safe_conv_id_segment(cid):
         return []
     media_dir = cli_store_root / "brain" / cid / ".system_generated" / "logs" / "media"
     if not media_dir.is_dir():
@@ -465,6 +466,23 @@ def read_ide_live_turn_snapshot(
 ) -> dict[str, Any]:
     """Read live progress of an active PC Antigravity IDE turn starting at `baseline_lines`."""
     cid = (conversation_id or "").strip()
+    if not is_safe_conv_id_segment(cid):
+        if cursor_state is not None:
+            cursor_state.clear()
+        return {
+            "total_lines": 0,
+            "mtime_ns": 0,
+            "size": 0,
+            "has_db_row": False,
+            "db_running": False,
+            "saw_user_input": False,
+            "user_input_line_nos": [],
+            "saw_activity_after_user": False,
+            "last_planner_had_tools": False,
+            "latest_tool_name": "",
+            "text": "",
+            "images": [],
+        }
     db_path = ide_store_root / "conversation_summaries.db"
     has_db_row = False
     db_running = False
@@ -699,18 +717,23 @@ class _UploadState:
         self.expected_size = max(0, int(expected_size))
         self.written = 0
         self._closed = False
+        self._aborted = False
+        self._lock = threading.Lock()
         self.fh = self.temp_path.open("wb")
 
     def write(self, data: bytes) -> None:
         limit_bytes = int(wp_attr("MAX_UPLOAD_BYTES", MAX_UPLOAD_BYTES))
-        if self.written + len(data) > limit_bytes:
-            raise ValueError("上传文件超过 100MB 上限")
-        if self.expected_size > 0 and self.written + len(data) > self.expected_size:
-            raise ValueError("上传分片超出声明文件大小")
-        self.fh.write(data)
-        self.written += len(data)
+        with self._lock:
+            if self._aborted or self._closed:
+                raise ValueError("上传已中止")
+            if self.written + len(data) > limit_bytes:
+                raise ValueError("上传文件超过 100MB 上限")
+            if self.expected_size > 0 and self.written + len(data) > self.expected_size:
+                raise ValueError("上传分片超出声明文件大小")
+            self.fh.write(data)
+            self.written += len(data)
 
-    def close(self) -> None:
+    def _close_locked(self) -> None:
         if not self._closed:
             self._closed = True
             try:
@@ -718,26 +741,38 @@ class _UploadState:
             except Exception:
                 pass
 
-    def finalize(self) -> Path:
-        try:
-            if not self._closed:
-                self.fh.flush()
-                self.fh.close()
-                self._closed = True
-            if self.expected_size > 0 and self.written != self.expected_size:
-                raise ValueError("上传文件不完整，请重试")
-            self.temp_path.replace(self.path)
-            return self.path
-        except Exception:
-            self.abort()
-            raise
-
-    def abort(self) -> None:
-        self.close()
+    def _abort_locked(self) -> None:
+        self._aborted = True
+        self._close_locked()
         try:
             self.temp_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def finalize(self) -> Path:
+        with self._lock:
+            try:
+                if self._aborted:
+                    raise ValueError("上传已中止")
+                if not self._closed:
+                    self.fh.flush()
+                    self.fh.close()
+                    self._closed = True
+                if self.expected_size > 0 and self.written != self.expected_size:
+                    raise ValueError("上传文件不完整，请重试")
+                self.temp_path.replace(self.path)
+                return self.path
+            except Exception:
+                self._abort_locked()
+                raise
+
+    def abort(self) -> None:
+        with self._lock:
+            self._abort_locked()
 
 
 _MAX_POST_HEAD_BYTES = 16384

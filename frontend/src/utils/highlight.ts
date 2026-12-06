@@ -20,7 +20,7 @@ const CODE_REGEX = new RegExp(
     /\b(?:0x[0-9a-fA-F]+|0b[01]+|\d+(?:\.\d+)?)\b/.source,
     /\b(?:async|await|break|case|catch|class|const|continue|def|default|delete|do|elif|else|enum|except|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|is|lambda|let|match|mut|new|none|None|null|or|and|not|package|pass|private|pub|public|raise|return|select|self|static|struct|switch|this|throw|true|True|False|try|type|typeof|undefined|use|using|var|void|while|with|yield)\b/.source,
     /\b(?:Array|Boolean|Dict|Error|List|Map|Number|Object|Optional|Promise|Record|Set|String|Tuple|Union|any|bool|f64|float|i32|i64|int|number|str|string|u32|u64|unknown|usize|vec|Vec)\b/.source,
-    /\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/.source,
+    /\b[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/.source,
     /==|!=|<=|>=|=>|->|&&|\|\||[=+\-*/%<>!&|^~?:]/.source,
     /[{}[\]();,.]/.source,
   ]
