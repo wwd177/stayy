@@ -70,11 +70,11 @@ body.kb-open #deskModal .screen-frame {
 .desk-mode-bar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  border-radius: 13px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
   margin-bottom: 8px;
   flex-shrink: 0;
 }
@@ -85,19 +85,20 @@ body.kb-open #deskModal .screen-frame {
   border-radius: 9px;
   padding: 6.5px 6px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  transition: background 0.15s, color 0.15s, transform 0.1s;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s, transform 0.1s;
 }
 .desk-mode-seg.active {
-  background: var(--bg-elev-3);
+  background: var(--seg-active-bg);
   color: var(--text-pri);
-  box-shadow: var(--specular-top), 0 3px 8px rgba(0, 0, 0, 0.25);
+  font-weight: 600;
+  box-shadow: var(--shadow-seg);
 }
 .desk-mode-seg:active { transform: scale(0.96); }
 
@@ -386,10 +387,10 @@ body.kb-open #deskModal .screen-frame {
   margin-bottom: 8px;
 }
 .sys-card {
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 12px;
-  padding: 10px;
+  border-radius: 13px;
+  padding: 10px 11px;
 }
 .sys-val { font-size: 16px; font-weight: 700; color: var(--text-pri); margin-top: 3px; }
 .sys-lbl { font-size: 11px; color: var(--text-muted); }

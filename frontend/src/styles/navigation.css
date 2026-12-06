@@ -1,9 +1,9 @@
 /* ── Minimalist Bottom Tab Bar + Spring Sliding Pill Indicator ── */
 .tabbar {
   width: 100%;
-  max-width: 360px;
+  max-width: 340px;
   margin: 0 auto;
-  padding: 4px 16px var(--bot-pad);
+  padding: 4px 12px var(--bot-pad);
   background: transparent;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -12,7 +12,7 @@
   flex-shrink: 0;
   position: relative;
   z-index: 16;
-  max-height: calc((1 - var(--kb-open, 0)) * 74px);
+  max-height: calc((1 - var(--kb-open, 0)) * 70px);
   overflow: hidden;
   transition: max-height 0.22s var(--spring-ios), opacity 0.18s ease, padding 0.22s var(--spring-ios);
 }
@@ -20,20 +20,20 @@
   position: absolute;
   top: 4px;
   left: 0;
-  height: 40px;
+  height: 36px;
   width: 76px;
   border-radius: 999px;
-  background: var(--bg-elev-2);
-  border: 1px solid var(--border-hairline);
-  box-shadow: var(--specular-top);
+  background: var(--bg-pill-hover);
+  border: none;
+  box-shadow: none;
   pointer-events: none;
   z-index: 0;
   transition: transform 0.34s var(--spring-ios), width 0.34s var(--spring-ios), background 0.24s ease;
   will-change: transform, width;
 }
 .tab-glider.assistant-tint {
-  background: linear-gradient(135deg, rgba(59, 130, 246, 0.24) 0%, rgba(139, 92, 246, 0.22) 100%);
-  box-shadow: var(--specular-top);
+  background: var(--accent-purple-soft);
+  box-shadow: none;
 }
 body.kb-open .tabbar {
   max-height: 0;
@@ -49,7 +49,7 @@ body.kb-open .composer-outer {
 .tab-item {
   position: relative;
   z-index: 1;
-  height: 40px;
+  height: 36px;
   padding: 0 14px;
   border: none;
   background: transparent;
@@ -60,7 +60,7 @@ body.kb-open .composer-outer {
   justify-content: center;
   gap: 5.5px;
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 550;
   letter-spacing: -0.1px;
   white-space: nowrap;
   cursor: pointer;
@@ -68,8 +68,9 @@ body.kb-open .composer-outer {
 }
 .tab-item.active {
   color: var(--text-pri);
+  font-weight: 600;
 }
-.tab-item:active { transform: scale(0.88); }
+.tab-item:active { transform: scale(0.9); }
 
 @keyframes viewStageEnter {
   from { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.988); }
@@ -116,10 +117,10 @@ body.view-more #iosInstallBanner { display: none !important; }
   gap: 14px;
 }
 .ai-hero-banner {
-  background: var(--bg-hero-banner);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
-  border-radius: 24px;
+  border-radius: 22px;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -159,16 +160,17 @@ body.view-more #iosInstallBanner { display: none !important; }
   background: transparent;
   color: var(--text-muted);
   border-radius: 11px;
-  padding: 8px 6px;
+  padding: 9px 6px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
-  transition: background 0.16s, color 0.16s, transform 0.1s;
+  transition: background 0.16s, color 0.16s, box-shadow 0.16s, transform 0.1s;
 }
 .ai-mode-btn span.sub {
   font-size: 10px;
@@ -180,17 +182,17 @@ body.view-more #iosInstallBanner { display: none !important; }
   max-width: 100%;
 }
 .ai-mode-btn.active {
-  background: var(--bg-elev-3);
+  background: var(--seg-active-bg);
   color: var(--text-pri);
-  box-shadow: var(--specular-top), 0 3px 10px rgba(0, 0, 0, 0.15);
+  box-shadow: var(--shadow-seg);
 }
 .ai-mode-btn:active { transform: scale(0.96); }
 
 .ai-install-card {
   background: var(--accent-green-soft);
-  border: 1px solid rgba(16, 185, 129, 0.3);
-  border-radius: 16px;
-  padding: 12px 14px;
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  border-radius: 18px;
+  padding: 13px 15px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -223,10 +225,10 @@ body.view-more #iosInstallBanner { display: none !important; }
   gap: 10px;
 }
 .ai-skill-card {
-  background: var(--bg-card-grad);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
-  border-radius: 20px;
+  border-radius: 18px;
   padding: 14px;
   text-align: left;
   color: var(--text-pri);
@@ -248,7 +250,7 @@ body.view-more #iosInstallBanner { display: none !important; }
 .ai-tool-list {
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
   border-radius: 16px;
   overflow: hidden;
@@ -392,8 +394,8 @@ body.view-more #iosInstallBanner { display: none !important; }
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  box-shadow: var(--specular-top);
+  background: var(--bg-group-card);
+  box-shadow: none;
   color: var(--text-pri);
   font-size: 12.5px;
   display: inline-flex;
@@ -472,19 +474,19 @@ body.view-more .chat-wrap { display: none; }
 }
 .more-card {
   position: relative;
-  background: var(--bg-card-grad);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
   color: var(--text-pri);
-  border-radius: 22px;
-  min-height: 112px;
-  height: clamp(106px, 14.5dvh, 128px);
+  border-radius: 20px;
+  min-height: 110px;
+  height: clamp(104px, 14.2dvh, 126px);
   padding: 15px 16px 14px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   align-items: flex-start;
-  font-size: 15.5px;
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
   text-align: left;
@@ -560,15 +562,15 @@ body.view-more .chat-wrap { display: none; }
 .more-search-pill {
   max-width: 520px;
   margin: 0 auto;
-  height: 48px;
+  height: 50px;
   border-radius: 999px;
-  background: var(--bg-surface);
+  background: var(--bg-composer);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--specular-top);
+  box-shadow: var(--shadow-composer);
   display: none;
   grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: center;
-  padding: 0 4px;
+  padding: 0 5px;
   position: relative;
 }
 body.view-more .more-search-pill { display: grid; }
@@ -587,13 +589,13 @@ body.view-more #composerCard { display: none; }
 .more-search-input:focus { text-align: left; }
 .more-search-input::placeholder { color: var(--text-muted); }
 
-/* Adaptive Composer Outer & Card */
+/* Adaptive Composer Outer & Card (ChatGPT iOS Pill Aesthetic) */
 .composer-outer {
   width: 100%;
   max-width: 100vw;
   min-width: 0;
   overflow-x: hidden;
-  padding: 2px 12px 4px;
+  padding: 4px 12px 6px;
   background: var(--bg-composer-fade);
   flex-shrink: 0;
   position: relative;
@@ -607,13 +609,13 @@ body.view-more #composerCard { display: none; }
   margin: 0 auto;
   background: var(--bg-composer);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-card);
-  border-radius: 26px;
-  padding: 9px 10px 8px 13px;
+  box-shadow: var(--shadow-composer);
+  border-radius: 28px;
+  padding: 9px 10px 8px 15px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transition: border-color 0.24s var(--spring-ios), background 0.24s ease, border-radius 0.26s var(--spring-ios), padding 0.24s var(--spring-ios), box-shadow 0.24s ease;
+  gap: 4px;
+  transition: border-color 0.22s var(--spring-ios), background 0.22s ease, border-radius 0.26s var(--spring-ios), padding 0.22s var(--spring-ios), box-shadow 0.22s ease;
 }
 .composer-extra-chip {
   animation: cardCascadeIn 0.2s var(--spring-ios) both;
@@ -622,15 +624,15 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   display: none;
 }
 .composer-card:focus-within {
-  border-color: var(--border-focus);
-  box-shadow: var(--specular-top), 0 0 0 3px rgba(56, 189, 248, 0.1), 0 12px 30px rgba(0, 0, 0, 0.24);
+  border-color: var(--border-med);
+  box-shadow: var(--shadow-composer-focus);
 }
 
 /* Compact Single-Row Pill State */
 .composer-card.compact-pill {
   border-radius: 999px;
-  padding: 5px 6px;
-  min-height: 48px;
+  padding: 5px 7px;
+  min-height: 50px;
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr) 38px;
   align-items: center;
@@ -663,7 +665,7 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   align-items: center;
   justify-content: center;
   color: var(--text-muted);
-  font-size: 16px;
+  font-size: 15.5px;
   pointer-events: none;
   user-select: none;
   white-space: nowrap;
@@ -675,7 +677,7 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   width: 100%;
   background: transparent;
   border: none;
-  padding: 4px 4px 4px 0;
+  padding: 3px 4px 2px 0;
   color: var(--text-pri);
   font-size: 16px;
   line-height: 1.45;
@@ -714,11 +716,11 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
 
 .plus-btn {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-2);
+  border: none;
+  background: var(--bg-pill);
   color: var(--text-pri);
   display: inline-flex;
   align-items: center;
@@ -727,16 +729,17 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   flex-shrink: 0;
   transition: background 0.15s, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.plus-btn:hover { background: var(--bg-pill-hover); }
 .plus-btn::after,
 .send-btn::after,
 .mic-btn::after,
 .stop-inline-btn::after {
   content: "";
   position: absolute;
-  inset: -4px;
+  inset: -5px;
 }
 .plus-btn.open {
-  background: var(--bg-surface-hover);
+  background: var(--bg-pill-hover);
   transform: rotate(45deg);
 }
 .plus-btn:active { transform: scale(0.92); }
@@ -744,13 +747,13 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
 
 .composer-pill-btn {
   position: relative;
-  height: 32px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 11px;
   border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: transparent;
+  border: 1px solid transparent;
+  background: var(--bg-pill);
   color: var(--text-sec);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
@@ -763,7 +766,7 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
 .composer-pill-btn::after {
   content: "";
   position: absolute;
-  inset: -6px -2px;
+  inset: -7px -2px;
 }
 .composer-pill-btn:hover, .composer-pill-btn:active {
   background: var(--bg-pill-hover);
@@ -802,8 +805,8 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
 
 .stop-inline-btn {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 1px solid rgba(239, 68, 68, 0.35);
   background: var(--danger-soft);
@@ -819,8 +822,8 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
 
 .send-btn {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: none;
   background: var(--btn-inv-bg);
@@ -833,7 +836,7 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   transition: opacity 0.16s ease, transform 0.2s var(--spring-pop), background 0.16s ease;
 }
 .send-btn.empty:not(.stop) {
-  background: var(--bg-elev-3);
+  background: var(--bg-pill-hover);
   color: var(--text-muted);
 }
 .send-btn:active { transform: scale(0.9); }
@@ -847,7 +850,7 @@ body:not(.has-ide-actions) #qCheckIdeBtn {
   background: var(--bg-glass-strong);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid var(--border-med);
+  border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-float);
   border-radius: 20px;
   padding: 6px;

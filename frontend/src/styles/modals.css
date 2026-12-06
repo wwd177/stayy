@@ -22,15 +22,15 @@
   max-width: 640px;
   max-height: calc(var(--app-h, 100dvh) - max(var(--top-safe), 16px));
   background: var(--bg-sheet);
-  backdrop-filter: blur(32px) saturate(165%);
-  -webkit-backdrop-filter: blur(32px) saturate(165%);
-  border-top: 1px solid var(--border-med);
+  backdrop-filter: blur(36px) saturate(180%);
+  -webkit-backdrop-filter: blur(36px) saturate(180%);
+  border-top: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-sheet);
-  border-radius: 26px 26px 0 0;
-  padding: 14px 16px calc(var(--safe-bot) + 20px);
+  border-radius: 28px 28px 0 0;
+  padding: 12px 16px calc(var(--safe-bot) + 20px);
   display: flex;
   flex-direction: column;
-  animation: sheetSlideUp 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: sheetSlideUp 0.24s var(--spring-ios);
   transition: transform 0.24s var(--spring-ios);
 }
 .sheet.sheet-dragging {
@@ -41,20 +41,20 @@
   to { transform: translateY(0); opacity: 1; }
 }
 .overlay.center .sheet {
-  border-radius: 22px;
-  border: 1px solid var(--border-med);
+  border-radius: 24px;
+  border: 1px solid var(--border-subtle);
   padding: 20px;
 }
 @media (min-width: 700px) {
   .overlay { align-items: center; padding: 16px; }
-  .sheet { border-radius: 22px; border: 1px solid var(--border-med); padding: 20px; }
+  .sheet { border-radius: 24px; border: 1px solid var(--border-subtle); padding: 20px; }
 }
 
 .sheet-handle {
-  width: 38px;
-  height: 4px;
+  width: 36px;
+  height: 4.5px;
   border-radius: 999px;
-  background: var(--border-med);
+  background: var(--sheet-handle-bg);
   margin: 0 auto 14px;
   touch-action: none;
   cursor: grab;
@@ -67,12 +67,12 @@
   margin-bottom: 14px;
   flex-shrink: 0;
 }
-.sheet-hdr h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.2px; color: var(--text-pri); }
+.sheet-hdr h3 { margin: 0; font-size: 16.5px; font-weight: 600; letter-spacing: -0.3px; color: var(--text-pri); }
 
 .pill-btn {
   background: var(--bg-pill);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--specular-top);
+  border: 1px solid transparent;
+  box-shadow: none;
   color: var(--text-pri);
   padding: 6.5px 13px;
   border-radius: 999px;
@@ -99,16 +99,16 @@
   padding: 13px 15px;
   margin-bottom: 8px;
   border-radius: 16px;
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--specular-top);
+  box-shadow: none;
   color: var(--text-pri);
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s;
+  transition: background 0.14s, border-color 0.14s, transform 0.1s;
 }
 .model-opt:hover, .model-opt:active {
   background: var(--bg-pill-hover);
-  border-color: var(--border-med);
+  border-color: var(--border-subtle);
 }
 
 .screen-frame {
@@ -146,11 +146,11 @@
 }
 .primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-/* Settings Panel Extensions */
+/* Settings Panel Extensions (iOS Grouped Inset Style) */
 .settings-status-card {
-  background: var(--bg-pill);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--specular-top);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
+  box-shadow: none;
   border-radius: 16px;
   padding: 13px 15px;
   margin-bottom: 10px;
@@ -164,7 +164,7 @@
 .settings-install-btn {
   padding: 4px 10px;
   background: var(--accent-green-soft);
-  border-color: rgba(16, 185, 129, 0.45);
+  border-color: rgba(16, 185, 129, 0.26);
   color: var(--accent-green-text);
   font-weight: 600;
 }
@@ -219,11 +219,11 @@
   cursor: pointer;
 }
 
-/* Segmented Theme & Density Controls */
+/* Segmented Theme & Density Controls (Native iOS UISegmentedControl Craft) */
 .seg-control {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   border-radius: 12px;
   background: var(--bg-input);
@@ -237,15 +237,16 @@
   border-radius: 9px;
   padding: 7px 4px;
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.16s, color 0.16s, transform 0.1s;
+  transition: background 0.16s, color 0.16s, box-shadow 0.16s, transform 0.1s;
 }
 .seg-opt.active {
-  background: var(--bg-elev-3);
+  background: var(--seg-active-bg);
   color: var(--text-pri);
-  box-shadow: var(--specular-top), 0 2px 8px rgba(0, 0, 0, 0.16);
+  font-weight: 600;
+  box-shadow: var(--shadow-seg);
 }
 .seg-opt:active { transform: scale(0.96); }
 
@@ -258,7 +259,8 @@
   max-width: 540px !important;
   padding: 0 !important;
   overflow: hidden;
-  border-radius: 20px !important;
+  border-radius: 22px !important;
+  box-shadow: var(--shadow-float) !important;
 }
 .cmd-palette-search-row {
   display: flex;
@@ -511,7 +513,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 5px;
+  margin-top: 4px;
   font-size: 11px;
   color: var(--text-muted);
 }
@@ -577,8 +579,8 @@
 .q-chip {
   flex-shrink: 0;
   background: var(--bg-pill);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--specular-top);
+  border: 1px solid var(--border-hairline);
+  box-shadow: none;
   color: var(--text-sec);
   padding: 5px 11px;
   border-radius: 999px;
@@ -651,10 +653,10 @@
   flex-shrink: 0;
 }
 .host-section {
-  background: var(--bg-pill);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
   border-radius: 16px;
-  padding: 11px 12px;
+  padding: 12px 13px;
   margin-bottom: 10px;
 }
 .host-sec-hdr {
@@ -683,7 +685,7 @@
   border: 1px solid var(--border-hairline);
 }
 .host-card.active {
-  border-color: rgba(16, 185, 129, 0.48);
+  border-color: rgba(16, 185, 129, 0.26);
   background: var(--accent-green-soft);
 }
 .host-card-meta { min-width: 0; flex: 1; }
@@ -889,8 +891,8 @@
 
 /* ── Mission Control & Inbox ── */
 .mission-panel {
-  background: var(--bg-card-grad);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
   border-radius: 18px;
   padding: 12px 13px;
@@ -917,7 +919,7 @@
   padding: 7px 6px;
   text-align: center;
 }
-.mission-kpi-num { font-size: 16px; font-weight: 700; color: var(--text-pri); line-height: 1.1; }
+.mission-kpi-num { font-size: 17px; font-weight: 700; color: var(--text-pri); line-height: 1.15; font-variant-numeric: tabular-nums; }
 .mission-kpi-lbl { font-size: 10.5px; color: var(--text-muted); margin-top: 2px; }
 .mission-inbox { display: flex; flex-direction: column; gap: 6px; }
 .mission-item {
@@ -962,10 +964,10 @@
   margin-bottom: 10px;
 }
 .eco-kpi-card {
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 13px;
-  padding: 9px 10px;
+  border-radius: 14px;
+  padding: 10px 11px;
   min-width: 0;
 }
 .eco-kpi-lbl { font-size: 11px; color: var(--text-muted); }
@@ -1024,9 +1026,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 10px;
-  border-radius: 13px;
-  background: var(--bg-pill);
+  padding: 9px 11px;
+  border-radius: 14px;
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
 }
 .eco-zone-card.active {
@@ -1075,10 +1077,10 @@
 
 .eco-cand-list { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
 .eco-cand-card {
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 12px;
-  padding: 9px 11px;
+  border-radius: 13px;
+  padding: 10px 12px;
 }
 .eco-cand-card.is-caution { border-color: rgba(245, 158, 11, 0.48); background: var(--accent-amber-soft); }
 .eco-cand-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
@@ -1224,10 +1226,10 @@
 }
 .st-load-older-btn { align-self: center; font-size: 11.5px; padding: 4px 12px; }
 .st-msg-card {
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 14px;
-  padding: 9px 11px;
+  border-radius: 16px;
+  padding: 10px 12px;
 }
 .st-msg-card.is-user {
   background: var(--bg-user-bubble);
@@ -1457,9 +1459,9 @@
 .st-bring-back-btn:hover { color: var(--accent-blue-text); background: var(--accent-blue-soft); }
 
 .st-member-card {
-  background: var(--bg-pill);
+  background: var(--bg-group-card);
   border: 1px solid var(--border-hairline);
-  border-radius: 13px;
+  border-radius: 14px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
