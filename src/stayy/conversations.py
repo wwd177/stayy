@@ -136,7 +136,28 @@ def _query_dsh_store(dsh_root: Path, limit: int = 200) -> list[ConversationItem]
     return items
 
 
-def _load_dsh_detail(cid: str, dsh_root: Path, max_messages: int = 200) -> ConversationDetail | None:
+def _slice_history_page(
+    msgs: list[ChatMessage],
+    max_messages: int,
+    before_index: int | None = None,
+) -> tuple[list[ChatMessage], int, int, bool]:
+    total = len(msgs)
+    end = total if before_index is None else min(total, max(0, int(before_index)))
+    if max_messages > 0:
+        start = max(0, end - max_messages)
+        sliced = msgs[start:end]
+    else:
+        start = 0
+        sliced = msgs[:end]
+    return sliced, total, start, start > 0
+
+
+def _load_dsh_detail(
+    cid: str,
+    dsh_root: Path,
+    max_messages: int = 200,
+    before_index: int | None = None,
+) -> ConversationDetail | None:
     jf = dsh_root / "storages" / "session_projcache" / "sessions" / f"{cid}.json"
     if not jf.is_file():
         return None
@@ -181,7 +202,7 @@ def _load_dsh_detail(cid: str, dsh_root: Path, max_messages: int = 200) -> Conve
             )
         )
 
-    sliced = msgs[-max_messages:]
+    sliced, total, window_start, has_more = _slice_history_page(msgs, max_messages, before_index)
     return ConversationDetail(
         conversation_id=cid,
         title=title,
@@ -189,8 +210,9 @@ def _load_dsh_detail(cid: str, dsh_root: Path, max_messages: int = 200) -> Conve
         workspace=ws,
         running=False,
         messages=sliced,
-        total_messages=len(msgs),
-        has_more=len(msgs) > len(sliced),
+        total_messages=total,
+        has_more=has_more,
+        window_start=window_start,
     )
 
 
@@ -274,7 +296,12 @@ def _query_workbuddy_store(wb_root: Path, limit: int = 200) -> list[Conversation
     return items
 
 
-def _load_workbuddy_detail(cid: str, wb_root: Path, max_messages: int = 200) -> ConversationDetail | None:
+def _load_workbuddy_detail(
+    cid: str,
+    wb_root: Path,
+    max_messages: int = 200,
+    before_index: int | None = None,
+) -> ConversationDetail | None:
     proj_root = wb_root / "projects"
     if not proj_root.is_dir():
         return None
@@ -308,7 +335,7 @@ def _load_workbuddy_detail(cid: str, wb_root: Path, max_messages: int = 200) -> 
 
     first_user = next((m.text for m in msgs if m.role == "user"), "")
     title = _clean_display_title(first_user, 60) or f"WorkBuddy {cid[:8]}"
-    sliced = msgs[-max_messages:]
+    sliced, total, window_start, has_more = _slice_history_page(msgs, max_messages, before_index)
     return ConversationDetail(
         conversation_id=cid,
         title=title,
@@ -316,8 +343,9 @@ def _load_workbuddy_detail(cid: str, wb_root: Path, max_messages: int = 200) -> 
         workspace=ws,
         running=False,
         messages=sliced,
-        total_messages=len(msgs),
-        has_more=len(msgs) > len(sliced),
+        total_messages=total,
+        has_more=has_more,
+        window_start=window_start,
     )
 
 
@@ -398,7 +426,13 @@ def _query_api_sessions_store(api_root: Path, limit: int = 120) -> list[Conversa
     return items
 
 
-def _load_api_session_detail(cid: str, store: str, api_root: Path, max_messages: int = 200) -> ConversationDetail | None:
+def _load_api_session_detail(
+    cid: str,
+    store: str,
+    api_root: Path,
+    max_messages: int = 200,
+    before_index: int | None = None,
+) -> ConversationDetail | None:
     cand = api_root / re.sub(r"[^A-Za-z0-9_.-]", "_", store or "") / f"{cid}.json"
     if not cand.is_file():
         matches = list(api_root.rglob(f"{cid}.json"))
@@ -424,7 +458,7 @@ def _load_api_session_detail(cid: str, store: str, api_root: Path, max_messages:
                     ts_ms=int(m.get("ts") or 0),
                 )
             )
-    sliced = msgs[-max_messages:]
+    sliced, total, window_start, has_more = _slice_history_page(msgs, max_messages, before_index)
     return ConversationDetail(
         conversation_id=cid,
         title=str(data.get("title") or cid),
@@ -432,8 +466,9 @@ def _load_api_session_detail(cid: str, store: str, api_root: Path, max_messages:
         workspace=str(data.get("workspace") or ""),
         running=False,
         messages=sliced,
-        total_messages=len(msgs),
-        has_more=len(msgs) > len(sliced),
+        total_messages=total,
+        has_more=has_more,
+        window_start=window_start,
     )
 
 
@@ -723,6 +758,7 @@ class ConversationDetail:
     messages: list[ChatMessage] = field(default_factory=list)
     total_messages: int = 0
     has_more: bool = False
+    window_start: int = 0
 
 
 def _peek_transcript_summary(brain_dir: Path, conv_id: str) -> tuple[str, str, int, bool]:
@@ -1153,6 +1189,7 @@ def _load_codex_detail(
     cid: str,
     codex_root: Path,
     max_messages: int,
+    before_index: int | None = None,
 ) -> ConversationDetail | None:
     rpath, title, workspace = _resolve_codex_rollout(codex_root, cid)
     if rpath is None or not rpath.is_file():
@@ -1330,8 +1367,7 @@ def _load_codex_detail(
         logger.warning("Failed reading Codex rollout %s: %s", rpath, exc)
         return None
 
-    total = len(parsed_msgs)
-    sliced = parsed_msgs[-max_messages:] if max_messages > 0 else parsed_msgs
+    sliced, total, window_start, has_more = _slice_history_page(parsed_msgs, max_messages, before_index)
     return ConversationDetail(
         conversation_id=cid,
         title=title or f"Codex 对话 {cid[:8]}",
@@ -1340,7 +1376,8 @@ def _load_codex_detail(
         running=False,
         messages=sliced,
         total_messages=total,
-        has_more=total > len(sliced),
+        has_more=has_more,
+        window_start=window_start,
     )
 
 
@@ -1355,6 +1392,8 @@ def load_conversation_detail(
     workbuddy_dir: Path | None = None,
     copilot_dir: Path | None = None,
     api_sessions_dir: Path | None = None,
+    *,
+    before_index: int | None = None,
 ) -> ConversationDetail | None:
     """Load clean human-readable chat history (user + assistant turns & images) for any local store."""
     cid = (conversation_id or "").strip().removeprefix("codex:")
@@ -1370,29 +1409,32 @@ def load_conversation_detail(
     api_root = api_sessions_dir if api_sessions_dir is not None else (Path(__file__).resolve().parents[2] / ".runtime" / "api_sessions")
 
     if store == "codex":
-        return _load_codex_detail(cid, codex_root, max_messages)
+        return _load_codex_detail(cid, codex_root, max_messages, before_index=before_index)
     if store == "dsh":
-        return _load_dsh_detail(cid, dsh_root, max_messages)
+        return _load_dsh_detail(cid, dsh_root, max_messages, before_index=before_index)
     if store == "workbuddy":
-        return _load_workbuddy_detail(cid, wb_root, max_messages)
+        return _load_workbuddy_detail(cid, wb_root, max_messages, before_index=before_index)
     if store == "copilot":
+        base_cop = [
+            ChatMessage(
+                role="assistant",
+                text=f"GitHub Copilot CLI 会话 `{cid}` 已索引。发送消息将通过 `--resume={cid}` 在只读安全工具策略下续聊。",
+            )
+        ]
+        sliced, total, window_start, has_more = _slice_history_page(base_cop, max_messages, before_index)
         return ConversationDetail(
             conversation_id=cid,
             title=f"Copilot {cid[:12]}",
             store="copilot",
             workspace="",
             running=False,
-            messages=[
-                ChatMessage(
-                    role="assistant",
-                    text=f"GitHub Copilot CLI 会话 `{cid}` 已索引。发送消息将通过 `--resume={cid}` 在只读安全工具策略下续聊。",
-                )
-            ],
-            total_messages=1,
-            has_more=False,
+            messages=sliced,
+            total_messages=total,
+            has_more=has_more,
+            window_start=window_start,
         )
     if store in {"doubao_api", "deepseek_api", "ollama"} or store.startswith("api:"):
-        return _load_api_session_detail(cid, store, api_root, max_messages)
+        return _load_api_session_detail(cid, store, api_root, max_messages, before_index=before_index)
 
     # Check both stores with preference matching requested `store`, ALWAYS falling back to the other store
     # so cross-store IDs never return empty!
@@ -1415,17 +1457,17 @@ def load_conversation_detail(
             break
 
     if chosen_base is None and store == "auto":
-        codex_det = _load_codex_detail(cid, codex_root, max_messages)
+        codex_det = _load_codex_detail(cid, codex_root, max_messages, before_index=before_index)
         if codex_det is not None:
             return codex_det
-        dsh_det = _load_dsh_detail(cid, dsh_root, max_messages)
+        dsh_det = _load_dsh_detail(cid, dsh_root, max_messages, before_index=before_index)
         if dsh_det is not None:
             return dsh_det
-        wb_det = _load_workbuddy_detail(cid, wb_root, max_messages)
+        wb_det = _load_workbuddy_detail(cid, wb_root, max_messages, before_index=before_index)
         if wb_det is not None:
             return wb_det
         if api_root.is_dir():
-            api_det = _load_api_session_detail(cid, "", api_root, max_messages)
+            api_det = _load_api_session_detail(cid, "", api_root, max_messages, before_index=before_index)
             if api_det is not None:
                 return api_det
 
@@ -1506,30 +1548,14 @@ def load_conversation_detail(
         logger.warning("Error reading transcript %s: %s", tfile, exc)
         return None
 
-    # Upgrade truncated lines within our target slice
-    slice_raw = raw_entries[-(max_messages * 5) :] if max_messages > 0 else raw_entries
-    needed_full = {ln for ln, _ in slice_raw if ln in truncated_line_nums}
-    full_lookup: dict[int, dict[str, Any]] = {}
-    if needed_full and full_tfile.is_file():
-        max_ln = max(needed_full)
-        try:
-            with full_tfile.open("r", encoding="utf-8", errors="replace") as ffull:
-                for line_no, raw_line in enumerate(ffull):
-                    if line_no in needed_full:
-                        try:
-                            full_lookup[line_no] = json.loads(raw_line)
-                        except json.JSONDecodeError:
-                            pass
-                    if line_no >= max_ln:
-                        break
-        except OSError:
-            pass
-
-    def _parse_entry_slice(entries: list[tuple[int, dict[str, Any]]]) -> list[ChatMessage]:
+    # Pass 1 on already-loaded `raw_entries` (without reading transcript_full.jsonl) to map messages -> source lines
+    def _parse_entry_slice(entries: list[tuple[int, dict[str, Any]]], *, placeholder_for_truncated: bool = False) -> tuple[list[ChatMessage], list[set[int]]]:
         nonlocal title
         out_msgs: list[ChatMessage] = []
+        msg_lines: list[set[int]] = []
         skip_next_prewarm_reply = False
         pending_tool_imgs: list[Path] = []
+        pending_tool_lines: set[int] = set()
         pending_steps: list[str] = []
 
         def _append_unique(dst: list[Path], src: list[Path]) -> None:
@@ -1542,7 +1568,7 @@ def load_conversation_detail(
                     pass
 
         for line_no, obj in entries:
-            if line_no in full_lookup:
+            if not placeholder_for_truncated and line_no in full_lookup:
                 obj = full_lookup[line_no]
 
             etype = obj.get("type")
@@ -1569,6 +1595,7 @@ def load_conversation_detail(
                         images.append(sp)
                 if images and not skip_next_prewarm_reply:
                     _append_unique(pending_tool_imgs, images)
+                    pending_tool_lines.add(line_no)
                     if len(pending_tool_imgs) > 4:
                         pending_tool_imgs = pending_tool_imgs[-4:]
                 continue
@@ -1578,16 +1605,18 @@ def load_conversation_detail(
                     continue
                 if pending_tool_imgs and out_msgs and out_msgs[-1].role == "assistant":
                     _append_unique(out_msgs[-1].image_paths, pending_tool_imgs[-4:])
+                    msg_lines[-1].update(pending_tool_lines)
                 pending_tool_imgs = []
+                pending_tool_lines = set()
                 pending_steps = []
                 cleaned_u = clean_user_input_text(str(obj.get("content") or ""))
                 if PREWARM_PROMPT_MARKER in cleaned_u:
                     skip_next_prewarm_reply = True
                     continue
                 skip_next_prewarm_reply = False
-                if not cleaned_u and not images:
+                if not cleaned_u and not images and not (placeholder_for_truncated and line_no in truncated_line_nums):
                     continue
-                if not title:
+                if not title and cleaned_u:
                     first_ln = next((ln.strip() for ln in cleaned_u.splitlines() if ln.strip()), "")
                     title = first_ln[:54]
                 out_msgs.append(
@@ -1599,11 +1628,13 @@ def load_conversation_detail(
                         image_paths=images,
                     )
                 )
+                msg_lines.append({line_no})
             elif etype == "PLANNER_RESPONSE":
                 content = str(obj.get("content") or "").strip()
                 if skip_next_prewarm_reply and content in {"就绪", "就绪。", "收到"}:
                     skip_next_prewarm_reply = False
                     pending_tool_imgs = []
+                    pending_tool_lines = set()
                     pending_steps = []
                     continue
                 for tc in obj.get("tool_calls") or []:
@@ -1620,9 +1651,12 @@ def load_conversation_detail(
                 combined_imgs: list[Path] = []
                 _append_unique(combined_imgs, pending_tool_imgs[-4:])
                 _append_unique(combined_imgs, images)
-                if not content and not combined_imgs:
+                if not content and not combined_imgs and not (placeholder_for_truncated and line_no in truncated_line_nums):
                     continue
+                used_lines = set(pending_tool_lines)
+                used_lines.add(line_no)
                 pending_tool_imgs = []
+                pending_tool_lines = set()
                 cur_steps = list(pending_steps)
                 pending_steps = []
                 if out_msgs and out_msgs[-1].role == "assistant":
@@ -1637,6 +1671,7 @@ def load_conversation_detail(
                             prev.steps.append(st_lbl)
                     if ts_ms > prev.ts_ms:
                         prev.ts_ms = ts_ms
+                    msg_lines[-1].update(used_lines)
                 else:
                     out_msgs.append(
                         ChatMessage(
@@ -1648,9 +1683,11 @@ def load_conversation_detail(
                             steps=cur_steps,
                         )
                     )
+                    msg_lines.append(used_lines)
         if pending_tool_imgs:
             if out_msgs and out_msgs[-1].role == "assistant":
                 _append_unique(out_msgs[-1].image_paths, pending_tool_imgs[-4:])
+                msg_lines[-1].update(pending_tool_lines)
             else:
                 out_msgs.append(
                     ChatMessage(
@@ -1661,14 +1698,37 @@ def load_conversation_detail(
                         image_paths=list(pending_tool_imgs[-4:]),
                     )
                 )
-        return out_msgs
+                msg_lines.append(set(pending_tool_lines))
+        return out_msgs, msg_lines
 
-    parsed_msgs = _parse_entry_slice(slice_raw)
-    approx_older = len(raw_entries) > len(slice_raw)
-    total_est = len(parsed_msgs) + (max(1, (len(raw_entries) - len(slice_raw)) // 2) if approx_older else 0)
-    final_msgs = parsed_msgs[-max_messages:] if max_messages > 0 else parsed_msgs
-    has_more = approx_older or (len(parsed_msgs) > len(final_msgs))
-    total_count = max(total_est, len(parsed_msgs))
+    full_lookup: dict[int, dict[str, Any]] = {}
+    est_msgs, est_line_groups = _parse_entry_slice(raw_entries, placeholder_for_truncated=True)
+    _, _, est_start, _ = _slice_history_page(est_msgs, max_messages, before_index)
+    est_end = len(est_msgs) if before_index is None else min(len(est_msgs), max(0, int(before_index)))
+    window_line_nums: set[int] = set()
+    for lg in est_line_groups[est_start:est_end]:
+        window_line_nums.update(lg)
+
+    needed_full = window_line_nums & truncated_line_nums
+    if needed_full and full_tfile.is_file():
+        max_ln = max(needed_full)
+        try:
+            with full_tfile.open("r", encoding="utf-8", errors="replace") as ffull:
+                for line_no, raw_line in enumerate(ffull):
+                    if line_no in needed_full:
+                        try:
+                            full_lookup[line_no] = json.loads(raw_line)
+                        except json.JSONDecodeError:
+                            pass
+                    if line_no >= max_ln:
+                        break
+        except OSError:
+            pass
+
+    parsed_msgs, _ = (
+        _parse_entry_slice(raw_entries, placeholder_for_truncated=False) if full_lookup else (est_msgs, est_line_groups)
+    )
+    final_msgs, total_count, window_start, has_more = _slice_history_page(parsed_msgs, max_messages, before_index)
 
     if not title:
         title = next((_clean_display_title(m.text, 60) for m in parsed_msgs if m.role == "user" and m.text), "")
@@ -1682,6 +1742,7 @@ def load_conversation_detail(
         messages=final_msgs,
         total_messages=total_count,
         has_more=has_more,
+        window_start=window_start,
     )
 
 

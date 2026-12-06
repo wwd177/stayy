@@ -1366,7 +1366,7 @@ async def test_ergonomic_and_expert_upgrades_e2e(tmp_path: Path) -> None:
         invoked_tokens.append(tok)
         return (True, "已在电脑端触发「Proceed」")
 
-    def _mock_desk_input(act: str, xr: float, yr: float, kn: str) -> tuple[bool, str]:
+    def _mock_desk_input(act: str, xr: float, yr: float, kn: str, _txt: str = "", **_kw) -> tuple[bool, str]:
         remote_inputs.append((act, xr, yr, kn))
         return (True, f"已执行 {act}")
 
@@ -2239,32 +2239,33 @@ async def test_precision_remote_desktop_loupe_trackpad_hotkey_and_type_text(
     if sys.platform == "win32":
         import stayy.desktop_tools as _dt
 
-        if os.environ.get("RUN_LIVE_DESKTOP_CAPTURE_TEST") != "1":
-            def _fake_fast_cap(dest: Path, max_width: int = 1600, quality: int = 80) -> bool:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01" + (b"\xaa" * 600) + b"\xff\xd9")
-                return True
+        with monkeypatch.context() as mp:
+            if os.environ.get("RUN_LIVE_DESKTOP_CAPTURE_TEST") != "1":
+                def _fake_fast_cap(dest: Path, max_width: int = 1600, quality: int = 80) -> bool:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01" + (b"\xaa" * 600) + b"\xff\xd9")
+                    return True
 
-            monkeypatch.setattr(_dt, "_capture_desktop_gdiplus_fast", _fake_fast_cap)
-            monkeypatch.setattr(
-                _dt.subprocess,
-                "run",
-                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected real screen capture")),
-            )
+                mp.setattr(_dt, "_capture_desktop_gdiplus_fast", _fake_fast_cap)
+                mp.setattr(
+                    _dt.subprocess,
+                    "run",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected real screen capture")),
+                )
 
-        user_upload = tmp_path / "pwa_important_upload.png"
-        user_upload.write_bytes(b"\x89PNG\r\n\x1a\n" + b"U" * 64)
-        shot_p = capture_desktop_fast_jpeg_sync(tmp_path, max_width=800, quality=72)
-        assert shot_p.is_file() and shot_p.stat().st_size > 500
-        shot_bytes = shot_p.read_bytes()
-        assert shot_bytes.startswith(b"\xff\xd8") and shot_bytes.endswith(b"\xff\xd9")
-        assert shot_p.parent.name == "previews"
-        assert user_upload.is_file()
+            user_upload = tmp_path / "pwa_important_upload.png"
+            user_upload.write_bytes(b"\x89PNG\r\n\x1a\n" + b"U" * 64)
+            shot_p = capture_desktop_fast_jpeg_sync(tmp_path, max_width=800, quality=72)
+            assert shot_p.is_file() and shot_p.stat().st_size > 500
+            shot_bytes = shot_p.read_bytes()
+            assert shot_bytes.startswith(b"\xff\xd8") and shot_bytes.endswith(b"\xff\xd9")
+            assert shot_p.parent.name == "previews"
+            assert user_upload.is_file()
 
     # End-to-end WebSocket routing of `move`, `hotkey`, and `type_text`
     recorded_desk_ops: list[tuple[str, float, float, str, str]] = []
 
-    def _mock_5arg_handler(act: str, xr: float, yr: float, kn: str, txt: str = "") -> tuple[bool, str]:
+    def _mock_5arg_handler(act: str, xr: float, yr: float, kn: str, txt: str = "", **_kw) -> tuple[bool, str]:
         recorded_desk_ops.append((act, xr, yr, kn, txt))
         return (True, f"OK:{act}")
 

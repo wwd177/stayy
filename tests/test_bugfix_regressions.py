@@ -932,7 +932,7 @@ async def test_reg8_safe_defaults_and_live_capability_gating(tmp_path: Path) -> 
         ide_store_dir=tmp_path / "ide_reg8",
         cli_store_dir=tmp_path / "cli_reg8",
         codex_store_dir=tmp_path / "cdx_reg8",
-        desktop_input_handler=lambda *a: (desk_calls.append(a) or True, "ok"),
+        desktop_input_handler=lambda *a, **_kw: (desk_calls.append(a) or True, "ok"),
         pc_clipboard_getter=_clip_get,
         pc_clipboard_setter=lambda t: (clip_set_calls.append(t) or True, "ok"),
         pc_system_inspector=lambda _ws: {"cpu_pct": 12, "ram_pct": 33, "ports": []},

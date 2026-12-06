@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import codecs
+import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -15,14 +18,56 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .monitors import (
+    MonitorRect,
+    MonitorTopology,
+    enumerate_monitors,
+    is_point_in_any_monitor,
+    map_cursor_to_ratio,
+    map_ratio_to_screen_xy,
+    validate_input_target,
+)
+from .tunnel_utils import sanitized_subprocess_env
+
 logger = logging.getLogger(__name__)
 _DESKTOP_UIA_LOCK = threading.Lock()
+_ACTIVE_INPUT_GUARD_TLS = threading.local()
 _GDIP_LOCK = threading.Lock()
 _IDE_ACTION_LOCK = threading.Lock()
 _IDE_ACTION_TOKENS: dict[str, dict[str, Any]] = {}
+
+
+@contextlib.contextmanager
+def desktop_input_authorization_scope(guard: Callable[[], bool]):
+    """Bind a thread-local authorization predicate rechecked inside `_DESKTOP_UIA_LOCK` before dispatch."""
+    prev = getattr(_ACTIVE_INPUT_GUARD_TLS, "guard", None)
+    _ACTIVE_INPUT_GUARD_TLS.guard = guard
+    _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 0
+    try:
+        yield
+    finally:
+        if prev is None:
+            if hasattr(_ACTIVE_INPUT_GUARD_TLS, "guard"):
+                delattr(_ACTIVE_INPUT_GUARD_TLS, "guard")
+        else:
+            _ACTIVE_INPUT_GUARD_TLS.guard = prev
+
+
+def sync_desktop_input_barrier() -> None:
+    """Drain any in-flight critical section holding `_DESKTOP_UIA_LOCK` before returning from revocation."""
+    with _DESKTOP_UIA_LOCK:
+        pass
+
+
+def get_last_desktop_input_clicks() -> int:
+    """Read and clear physical mouse clicks committed on this thread so thread-pool workers never leak counts."""
+    val = int(getattr(_ACTIVE_INPUT_GUARD_TLS, "last_clicks_completed", 0) or 0)
+    _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 0
+    return val
 
 THOUGHT_TAG_RE = re.compile(
     r"<(?:thought|thinking|analysis)\b[^>]*>.*?</(?:thought|thinking|analysis)>",
@@ -44,6 +89,12 @@ SENSITIVE_FILENAMES = {
     "agents.local.json",
     "admin.json",
     "beacon_state.json",
+    "auth_state.json",
+    ".auth_epoch_hwm",
+    ".auth_state.initialized",
+    ".auth_rotation_pending",
+    "audit.jsonl",
+    ".continuation_map.json",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -57,8 +108,11 @@ SENSITIVE_KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 
 
 def is_sensitive_path(path_or_rel: Path | str) -> bool:
-    """Return True when filename or suffix matches credentials, private keys, or Stayy runtime secrets."""
-    name_low = Path(str(path_or_rel)).name.strip().lower()
+    """Return True when filename, parent dir, or suffix matches credentials, private keys, or Stayy runtime secrets."""
+    p = Path(str(path_or_rel))
+    if any(part.strip().lower() in {".runtime", ".git"} for part in p.parts):
+        return True
+    name_low = p.name.strip().lower()
     if not name_low:
         return False
     if name_low in SENSITIVE_FILENAMES or name_low.startswith(".env"):
@@ -67,6 +121,7 @@ def is_sensitive_path(path_or_rel: Path | str) -> bool:
 
 HIDDEN_DIR_SKIP = {
     ".git",
+    ".runtime",
     "__pycache__",
     "node_modules",
     ".venv",
@@ -157,9 +212,20 @@ def _ensure_win32_dpi_aware() -> None:
         pass
 
 
-def get_desktop_cursor_ratio() -> dict[str, float | int]:
-    """Return current Windows physical cursor position normalized to VirtualScreen `[0.0, 1.0]`."""
+def get_desktop_cursor_ratio(rect: MonitorRect | None = None) -> dict[str, Any]:
+    """Return current Windows physical cursor position normalized to `rect` (or VirtualScreen `[0.0, 1.0]`)."""
     if sys.platform != "win32":
+        if rect is not None:
+            return {
+                "x_ratio": 0.5,
+                "y_ratio": 0.5,
+                "screen_w": rect.width,
+                "screen_h": rect.height,
+                "monitor_id": rect.id,
+                "monitor_device": rect.device_name,
+                "rect_sig": rect.rect_sig,
+                "in_bounds": True,
+            }
         return {"x_ratio": 0.5, "y_ratio": 0.5, "screen_w": 1920, "screen_h": 1080}
     _ensure_win32_dpi_aware()
     try:
@@ -167,29 +233,57 @@ def get_desktop_cursor_ratio() -> dict[str, float | int]:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        pt = wintypes.POINT()
+        if rect is not None:
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                return map_cursor_to_ratio(int(pt.x), int(pt.y), rect)
+            return {
+                "x_ratio": 0.5,
+                "y_ratio": 0.5,
+                "screen_w": rect.width,
+                "screen_h": rect.height,
+                "monitor_id": rect.id,
+                "monitor_device": rect.device_name,
+                "rect_sig": rect.rect_sig,
+                "in_bounds": False,
+            }
         vx = int(user32.GetSystemMetrics(76))
         vy = int(user32.GetSystemMetrics(77))
         vw = max(1, int(user32.GetSystemMetrics(78)))
         vh = max(1, int(user32.GetSystemMetrics(79)))
-        pt = wintypes.POINT()
         if user32.GetCursorPos(ctypes.byref(pt)):
             xr = max(0.0, min(1.0, (pt.x - vx) / max(1, vw - 1)))
             yr = max(0.0, min(1.0, (pt.y - vy) / max(1, vh - 1)))
             return {"x_ratio": round(xr, 5), "y_ratio": round(yr, 5), "screen_w": vw, "screen_h": vh}
         return {"x_ratio": 0.5, "y_ratio": 0.5, "screen_w": vw, "screen_h": vh}
     except Exception:
+        if rect is not None:
+            return {
+                "x_ratio": 0.5,
+                "y_ratio": 0.5,
+                "screen_w": rect.width,
+                "screen_h": rect.height,
+                "monitor_id": rect.id,
+                "monitor_device": rect.device_name,
+                "rect_sig": rect.rect_sig,
+                "in_bounds": False,
+            }
         return {"x_ratio": 0.5, "y_ratio": 0.5, "screen_w": 1920, "screen_h": 1080}
 
 
-def _capture_desktop_gdiplus_fast(dest: Path, max_width: int, quality: int) -> bool:
+def _capture_desktop_gdiplus_fast(
+    dest: Path, max_width: int, quality: int, *, rect: MonitorRect | None = None
+) -> bool:
     """Serialize Win32 GDI/GDI+ desktop capture across threads."""
     if sys.platform != "win32":
         return False
     with _GDIP_LOCK:
-        return _capture_desktop_gdiplus_fast_locked(dest, max_width, quality)
+        return _capture_desktop_gdiplus_fast_locked(dest, max_width, quality, rect=rect)
 
 
-def _capture_desktop_gdiplus_fast_locked(dest: Path, max_width: int, quality: int) -> bool:
+def _capture_desktop_gdiplus_fast_locked(
+    dest: Path, max_width: int, quality: int, *, rect: MonitorRect | None = None
+) -> bool:
     """Fast ~35ms pure-ctypes Win32 GDI + GDI+ JPEG screen capture with hardware cursor stamped at exact hotspot."""
     if sys.platform != "win32":
         return False
@@ -311,10 +405,16 @@ def _capture_desktop_gdiplus_fast_locked(dest: Path, max_width: int, quality: in
             ("Parameter", EncoderParameter * 1),
         ]
 
-    vx = int(user32.GetSystemMetrics(76))
-    vy = int(user32.GetSystemMetrics(77))
-    vw = int(user32.GetSystemMetrics(78))
-    vh = int(user32.GetSystemMetrics(79))
+    if rect is not None:
+        vx = int(rect.left)
+        vy = int(rect.top)
+        vw = max(1, int(rect.width))
+        vh = max(1, int(rect.height))
+    else:
+        vx = int(user32.GetSystemMetrics(76))
+        vy = int(user32.GetSystemMetrics(77))
+        vw = int(user32.GetSystemMetrics(78))
+        vh = int(user32.GetSystemMetrics(79))
     if vw <= 0 or vh <= 0:
         return False
 
@@ -356,17 +456,20 @@ def _capture_desktop_gdiplus_fast_locked(dest: Path, max_width: int, quality: in
                     gdi32.DeleteObject(ii.hbmMask)
                 if ii.hbmColor:
                     gdi32.DeleteObject(ii.hbmColor)
-            user32.DrawIconEx(
-                hdc_src,
-                int(ci.ptScreenPos.x - vx - hx),
-                int(ci.ptScreenPos.y - vy - hy),
-                ci.hCursor,
-                0,
-                0,
-                0,
-                0,
-                0x0003,  # DI_NORMAL
-            )
+            cx = int(ci.ptScreenPos.x - vx - hx)
+            cy = int(ci.ptScreenPos.y - vy - hy)
+            if -64 <= cx < vw + 64 and -64 <= cy < vh + 64:
+                user32.DrawIconEx(
+                    hdc_src,
+                    cx,
+                    cy,
+                    ci.hCursor,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x0003,  # DI_NORMAL
+                )
 
         # Render into a top-down 32-bit RGB DIB section and wrap its raw pixel buffer via `GdipCreateBitmapFromScan0`
         # (PixelFormat32bppRGB = 0x0022009, completely compliant with GDI+ memory contract!)
@@ -452,16 +555,32 @@ def _capture_desktop_gdiplus_fast_locked(dest: Path, max_width: int, quality: in
 
 
 def capture_desktop_fast_jpeg_sync(
-    inbox_dir: Path, max_width: int = 1600, quality: int = 80
+    inbox_dir: Path,
+    max_width: int = 1600,
+    quality: int = 80,
+    *,
+    rect: MonitorRect | None = None,
 ) -> Path:
     """Capture a scaled, crisp JPEG desktop frame (~100-180 KB) with live cursor in ~35ms."""
     preview_dir = inbox_dir / "previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
     dest = preview_dir / f"preview_{int(time.time() * 1000)}_{uuid.uuid4().hex[:5]}.jpg"
 
-    if _capture_desktop_gdiplus_fast(dest, max_width=max_width, quality=quality):
+    if rect is None or rect.id == "all":
+        gdip_ok = _capture_desktop_gdiplus_fast(dest, max_width=max_width, quality=quality)
+    else:
+        gdip_ok = _capture_desktop_gdiplus_fast(dest, max_width=max_width, quality=quality, rect=rect)
+    if gdip_ok:
         prune_inbox(preview_dir, keep=28, prefix_only="preview_")
         return dest
+
+    if rect is not None:
+        ps_bounds = (
+            f"$bounds = New-Object System.Drawing.Rectangle ({int(rect.left)}, {int(rect.top)}, "
+            f"{max(1, int(rect.width))}, {max(1, int(rect.height))})"
+        )
+    else:
+        ps_bounds = "$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen"
 
     ps_script = f"""
 Add-Type -TypeDefinition @"
@@ -475,7 +594,7 @@ public class DpiHelper {{
 [DpiHelper]::SetProcessDPIAware() | Out-Null
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+{ps_bounds}
 $srcBmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
 $srcGfx = [System.Drawing.Graphics]::FromImage($srcBmp)
 $srcGfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
@@ -511,6 +630,7 @@ $outBmp.Dispose()
             "-Command",
             ps_script,
         ],
+        env=sanitized_subprocess_env(),
         check=True,
         capture_output=True,
         timeout=15,
@@ -539,7 +659,9 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
     if not ws.is_dir():
         return {"is_git": False, "branch": "", "changes": []}
 
-    extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    if sys.platform == "win32":
+        extra["creationflags"] = CREATE_NO_WINDOW
     try:
         branch_res = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -552,8 +674,31 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
             **extra,
         )
         if branch_res.returncode != 0:
-            return {"is_git": False, "branch": "", "changes": []}
-        branch = branch_res.stdout.strip()
+            inside_res = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+                **extra,
+            )
+            if inside_res.returncode != 0 or (inside_res.stdout or "").strip().lower() != "true":
+                return {"is_git": False, "branch": "", "changes": []}
+            sym_res = subprocess.run(
+                ["git", "symbolic-ref", "--short", "HEAD"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+                **extra,
+            )
+            branch = (sym_res.stdout or "").strip() or "HEAD"
+        else:
+            branch = branch_res.stdout.strip()
 
         st_res = subprocess.run(
             ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
@@ -565,11 +710,17 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
             timeout=5,
             **extra,
         )
-        changes: list[dict[str, str]] = []
+        changes: list[dict[str, Any]] = []
         for raw in (st_res.stdout or "").splitlines():
             if len(raw) < 4:
                 continue
-            code = raw[:2].strip() or "M"
+            xy = raw[:2]
+            code = xy.strip() or "M"
+            idx_st = xy[0]
+            wt_st = xy[1]
+            is_untracked = xy == "??"
+            is_staged = idx_st not in {" ", "?", "!"}
+            is_unstaged = (wt_st not in {" ", "!"}) or is_untracked
             rel = raw[3:].strip()
             if " -> " in rel:
                 old_rel, new_rel = rel.split(" -> ", 1)
@@ -582,23 +733,251 @@ def inspect_workspace_git(workspace: Path) -> dict[str, Any]:
                 rel = rel.strip('"')
                 if is_sensitive_path(rel):
                     continue
-            changes.append({"status": code, "path": rel})
+            changes.append(
+                {
+                    "status": code,
+                    "path": rel,
+                    "index_status": idx_st,
+                    "worktree_status": wt_st,
+                    "staged": is_staged,
+                    "unstaged": is_unstaged,
+                    "untracked": is_untracked,
+                }
+            )
             if len(changes) >= 120:
+                truncated = True
                 break
-        return {"is_git": True, "branch": branch, "changes": changes}
+        ahead = 0
+        behind = 0
+        try:
+            ab_res = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", "rev-list", "--left-right", "--count", "@{u}...HEAD"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.5,
+                **extra,
+            )
+            if ab_res.returncode == 0:
+                parts = (ab_res.stdout or "").strip().split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    behind = int(parts[0])
+                    ahead = int(parts[1])
+        except Exception:
+            pass
+
+        recent_commits: list[dict[str, str]] = []
+        try:
+            log_res = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    "-n",
+                    "12",
+                    "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr",
+                ],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.0,
+                **extra,
+            )
+            if log_res.returncode == 0:
+                for raw_ln in (log_res.stdout or "").splitlines():
+                    cols = raw_ln.split("\x1f")
+                    if len(cols) >= 5 and re.fullmatch(r"[0-9a-fA-F]{7,40}", cols[0].strip()):
+                        recent_commits.append(
+                            {
+                                "sha": cols[0].strip(),
+                                "short_sha": cols[1].strip()[:12],
+                                "subject": cols[2].strip()[:180],
+                                "author": cols[3].strip()[:64],
+                                "rel_time": cols[4].strip()[:48],
+                            }
+                        )
+        except Exception:
+            pass
+
+        return {
+            "is_git": True,
+            "branch": branch,
+            "ahead": ahead,
+            "behind": behind,
+            "changes": changes,
+            "recent_commits": recent_commits,
+            "truncated": locals().get("truncated", False),
+        }
     except Exception:
-        return {"is_git": False, "branch": "", "changes": []}
+        return {"is_git": False, "branch": "", "ahead": 0, "behind": 0, "changes": [], "recent_commits": []}
+
+
+_SAFE_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def get_workspace_commit_detail(workspace: Path, commit_sha: str, max_chars: int = 24000) -> dict[str, Any]:
+    """Read bounded commit metadata, diffstat, and redacted patch for a validated commit hash."""
+    sha = str(commit_sha or "").strip()
+    if not _SAFE_COMMIT_SHA_RE.fullmatch(sha):
+        return {"ok": False, "sha": sha, "error": "无效的提交哈希格式。"}
+    ws = workspace.resolve()
+    if not ws.is_dir():
+        return {"ok": False, "sha": sha, "error": "工作区目录不存在。"}
+
+    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    if sys.platform == "win32":
+        extra["creationflags"] = CREATE_NO_WINDOW
+    try:
+        meta_res = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+                "show",
+                "-s",
+                "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ai%x1f%cr",
+                sha,
+                "--",
+            ],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4.0,
+            **extra,
+        )
+        if meta_res.returncode != 0:
+            return {"ok": False, "sha": sha, "error": "未找到该提交或当前目录非 Git 仓库。"}
+        cols = (meta_res.stdout or "").strip().split("\x1f")
+        full_sha = cols[0].strip() if len(cols) > 0 else sha
+        short_sha = cols[1].strip()[:12] if len(cols) > 1 else sha[:8]
+        subject = cols[2].strip()[:200] if len(cols) > 2 else ""
+        author = cols[3].strip()[:64] if len(cols) > 3 else ""
+        date_iso = cols[4].strip()[:32] if len(cols) > 4 else ""
+        rel_time = cols[5].strip()[:48] if len(cols) > 5 else ""
+
+        safe_max = min(max(2048, int(max_chars)), 64000)
+        raw_patch = _run_git_diff_bounded(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+                "show",
+                "--no-color",
+                "--stat",
+                "--patch",
+                "--format=",
+                sha,
+                "--",
+            ],
+            ws,
+            extra,
+            max_bytes=safe_max * 2,
+            timeout_sec=5.0,
+        )
+        # Filter out any diff sections belonging to sensitive files (e.g. historically committed .env/keys)
+        filtered_lines: list[str] = []
+        skip_section = False
+        for ln in raw_patch.splitlines():
+            if ln.startswith("diff --git "):
+                skip_section = False
+                m_pair = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', ln)
+                if m_pair and (is_sensitive_path(m_pair.group(1)) or is_sensitive_path(m_pair.group(2))):
+                    skip_section = True
+                    filtered_lines.append("diff --git [受保护敏感文件变更已隐藏]")
+                    continue
+            if skip_section:
+                continue
+            if ln.startswith(("--- a/", "+++ b/", "rename from ", "rename to ")):
+                ref_p = ln.split(" ", 1)[1].strip().strip('"')
+                if ref_p.startswith(("a/", "b/")):
+                    ref_p = ref_p[2:]
+                if ref_p and is_sensitive_path(ref_p):
+                    skip_section = True
+                    filtered_lines.append("[受保护敏感文件差异已隐藏]")
+                    continue
+            filtered_lines.append(ln)
+        diff_txt = "\n".join(filtered_lines)
+        if len(diff_txt) > safe_max:
+            diff_txt = diff_txt[:safe_max] + "\n\n... (提交差异较长，已截断显示)"
+        return {
+            "ok": True,
+            "sha": full_sha,
+            "short_sha": short_sha,
+            "subject": subject,
+            "author": author,
+            "date": date_iso,
+            "rel_time": rel_time,
+            "diff": diff_txt or "（无文本差异）",
+        }
+    except Exception as exc:
+        return {"ok": False, "sha": sha, "error": f"读取提交详情失败：{exc}"}
+
+
+def _run_git_diff_bounded(args: list[str], cwd: Path, extra: dict[str, Any], max_bytes: int, timeout_sec: float = 5.0) -> str:
+    """Capture `git diff` stdout up to `max_bytes` without pipe deadlock or hanging processes."""
+    proc = subprocess.Popen(
+        args,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        **extra,
+    )
+    buf = bytearray()
+    timed_out = threading.Event()
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        with contextlib.suppress(Exception):
+            if proc.poll() is None:
+                proc.kill()
+
+    timer = threading.Timer(max(0.5, float(timeout_sec)), _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        while len(buf) < max_bytes and not timed_out.is_set():
+            chunk = proc.stdout.read(min(8192, max_bytes - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+        if proc.stdout:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=1.5)
+    return buf.decode("utf-8", errors="replace")
 
 
 def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 24000) -> dict[str, Any]:
-    """Return unified git diff (or new-file preview for untracked files) inside `workspace`."""
+    """Return bounded unified git diff (or bounded new-file preview for untracked files) inside `workspace`."""
     target = _resolve_inside_workspace(workspace, rel_path)
     if target is None or is_sensitive_path(target):
         return {"ok": False, "path": rel_path, "diff": "无法读取该路径或敏感配置文件已受保护。"}
 
     ws = workspace.resolve()
     rel_clean = str(target.relative_to(ws)).replace("\\", "/")
-    extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    extra: dict[str, Any] = {"env": sanitized_subprocess_env()}
+    if sys.platform == "win32":
+        extra["creationflags"] = CREATE_NO_WINDOW
     try:
         st_chk = subprocess.run(
             ["git", "-c", "core.quotepath=false", "status", "--porcelain=v1"],
@@ -623,34 +1002,33 @@ def get_workspace_file_diff(workspace: Path, rel_path: str, max_chars: int = 240
                 ):
                     return {"ok": False, "path": rel_clean, "diff": "无法读取该路径或敏感配置文件已受保护。"}
 
-        res = subprocess.run(
+        max_diff_bytes = max(max_chars * 4, 65536)
+        diff_txt = _run_git_diff_bounded(
             ["git", "-c", "core.quotepath=false", "diff", "HEAD", "--", rel_clean],
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            **extra,
-        )
-        diff_txt = (res.stdout or "").strip()
+            ws,
+            extra,
+            max_diff_bytes,
+        ).strip()
         if not diff_txt:
             # Might be untracked or repo has no HEAD commit yet
-            res2 = subprocess.run(
+            diff_txt = _run_git_diff_bounded(
                 ["git", "-c", "core.quotepath=false", "diff", "--", rel_clean],
-                cwd=str(ws),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                **extra,
-            )
-            diff_txt = (res2.stdout or "").strip()
+                ws,
+                extra,
+                max_diff_bytes,
+            ).strip()
         if not diff_txt and target.is_file():
-            raw_txt = target.read_text(encoding="utf-8", errors="replace")
-            added = "\n".join(f"+{ln}" for ln in raw_txt.splitlines()[:300])
-            diff_txt = f"--- /dev/null\n+++ b/{rel_clean}\n@@ 新文件预览 @@\n{added}"
+            with target.open("rb") as fh:
+                raw_bytes = fh.read(max_diff_bytes + 1)
+            if b"\x00" in raw_bytes[:2048]:
+                return {"ok": True, "path": rel_clean, "diff": "（二进制文件，不支持文本 Diff 预览）"}
+            raw_truncated = len(raw_bytes) > max_diff_bytes
+            raw_txt = raw_bytes[:max_diff_bytes].decode("utf-8", errors="replace")
+            raw_lines = raw_txt.splitlines()
+            lines_truncated = len(raw_lines) > 300
+            added = "\n".join(f"+{ln}" for ln in raw_lines[:300])
+            suffix_note = "\n... (文件较长，已截断预览前部内容)" if (raw_truncated or lines_truncated) else ""
+            diff_txt = f"--- /dev/null\n+++ b/{rel_clean}\n@@ 新文件预览 @@\n{added}{suffix_note}"
         for dline in diff_txt.splitlines():
             ref_path = ""
             if dline.startswith("--- a/"):
@@ -708,41 +1086,241 @@ def list_workspace_directory(workspace: Path, rel_dir: str = "") -> dict[str, An
     }
 
 
-def read_workspace_file_preview(workspace: Path, rel_path: str, max_chars: int = 24000) -> dict[str, Any]:
-    """Read a safe UTF-8 text preview (or image metadata) of a file inside `workspace`."""
+def search_workspace_files(
+    workspace: Path,
+    query: str,
+    *,
+    mode: str = "all",
+    max_matches: int = 60,
+    max_files: int = 2500,
+    timeout_sec: float = 3.5,
+) -> dict[str, Any]:
+    """Bounded read-only filename + content search inside `workspace`, skipping sensitive/binary/reparse paths."""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "query": "", "error": "请输入要搜索的文件名或代码关键词。", "files": [], "matches": []}
+    if len(q) > 120:
+        return {"ok": False, "query": q[:120], "error": "搜索关键词过长（最多 120 字符）。", "files": [], "matches": []}
+
+    ws = workspace.resolve()
+    if not ws.is_dir():
+        return {"ok": False, "query": q, "error": "工作区目录不存在。", "files": [], "matches": []}
+
+    clean_mode = str(mode or "all").strip().lower()
+    if clean_mode not in {"all", "files", "content"}:
+        clean_mode = "all"
+
+    q_low = q.lower()
+    safe_max_matches = min(max(10, int(max_matches)), 120)
+    safe_max_files = min(max(100, int(max_files)), 5000)
+    deadline = time.monotonic() + max(0.5, min(float(timeout_sec), 6.0))
+
+    matched_files: list[dict[str, Any]] = []
+    content_matches: list[dict[str, Any]] = []
+    scanned_files = 0
+    truncated = False
+
+    def _is_reparse(path: Path) -> bool:
+        try:
+            if path.is_symlink():
+                return True
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            return bool(attrs & 0x0400)
+        except OSError:
+            return True
+
+    for root_str, dirnames, filenames in os.walk(str(ws), topdown=True, followlinks=False):
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
+        root_p = Path(root_str)
+        # Prune hidden/heavy/sensitive/reparse directories in-place
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames, key=str.lower):
+            if dname in HIDDEN_DIR_SKIP:
+                continue
+            dp = root_p / dname
+            if _is_reparse(dp) or is_sensitive_path(dp):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames, key=str.lower):
+            if time.monotonic() >= deadline or scanned_files >= safe_max_files:
+                truncated = True
+                break
+            fp = root_p / fname
+            if _is_reparse(fp) or is_sensitive_path(fp):
+                continue
+            try:
+                rel_p = str(fp.relative_to(ws)).replace("\\", "/")
+            except ValueError:
+                continue
+            scanned_files += 1
+            try:
+                st = fp.stat()
+                fsize = int(st.st_size)
+            except OSError:
+                continue
+
+            if clean_mode in {"all", "files"} and len(matched_files) < 30 and q_low in rel_p.lower():
+                matched_files.append({"path": rel_p, "name": fname, "size": fsize})
+
+            if clean_mode in {"all", "content"} and len(content_matches) < safe_max_matches:
+                if fsize == 0 or fsize > 512 * 1024:
+                    continue
+                if fp.suffix.lower() in ALLOWED_IMAGE_EXTS:
+                    continue
+                try:
+                    with fp.open("rb") as fh:
+                        raw = fh.read(512 * 1024)
+                except OSError:
+                    continue
+                if b"\x00" in raw[:2048]:
+                    continue
+                text = raw.decode("utf-8", errors="replace")
+                if q_low not in text.lower():
+                    continue
+                per_file_hits = 0
+                for lineno, line_txt in enumerate(text.splitlines(), start=1):
+                    idx = line_txt.lower().find(q_low)
+                    if idx >= 0:
+                        start_col = max(0, idx - 36)
+                        snippet = line_txt[start_col : start_col + 200].strip()
+                        content_matches.append(
+                            {
+                                "path": rel_p,
+                                "line": lineno,
+                                "col": idx + 1,
+                                "preview": snippet[:220],
+                            }
+                        )
+                        per_file_hits += 1
+                        if len(content_matches) >= safe_max_matches or per_file_hits >= 6:
+                            if len(content_matches) >= safe_max_matches:
+                                truncated = True
+                            break
+        if truncated and len(content_matches) >= safe_max_matches and len(matched_files) >= 30:
+            break
+
+    return {
+        "ok": True,
+        "query": q,
+        "mode": clean_mode,
+        "files": matched_files,
+        "matches": content_matches,
+        "scanned_files": scanned_files,
+        "truncated": truncated,
+    }
+
+
+def read_workspace_file_preview(
+    workspace: Path,
+    rel_path: str,
+    max_chars: int = 24000,
+    *,
+    start_line: int = 1,
+    line_count: int = 0,
+) -> dict[str, Any]:
+    """Read a safe UTF-8 text preview (or image metadata) of a file inside `workspace`, with optional line windowing."""
     safe_max_chars = min(max(1024, int(max_chars)), 128000)
+    safe_start_line = max(1, int(start_line or 1))
+    safe_line_count = min(max(0, int(line_count or 0)), 800)
     target = _resolve_inside_workspace(workspace, rel_path)
     ws = workspace.resolve()
-    if (
-        target is None
-        or not target.is_file()
-        or is_sensitive_path(target)
-        or not is_safe_outbound_file(target, image_only=False)
-    ):
+    if target is None or not target.is_file() or is_sensitive_path(target):
         return {"ok": False, "path": rel_path, "error": "文件不存在或属于受保护的隐私配置。"}
 
     rel_clean = str(target.relative_to(ws)).replace("\\", "/")
     ext = target.suffix.lower()
     is_img = ext in ALLOWED_IMAGE_EXTS
-    size = target.stat().st_size
+    try:
+        size = int(target.stat().st_size)
+    except OSError as exc:
+        return {"ok": False, "path": rel_clean, "error": str(exc)}
+    if size > MAX_SEND_FILE_BYTES:
+        return {"ok": False, "path": rel_clean, "error": "文件体积过大，超过安全预览上限。"}
     if is_img:
+        if size <= 0 or size > MAX_SEND_IMAGE_BYTES:
+            return {"ok": False, "path": rel_clean, "error": "图片文件为空或超过安全预览上限。"}
         return {"ok": True, "path": rel_clean, "name": target.name, "size": size, "is_image": True, "content": ""}
+
+    if size == 0:
+        return {
+            "ok": True,
+            "path": rel_clean,
+            "name": target.name,
+            "size": 0,
+            "is_image": False,
+            "is_binary": False,
+            "truncated": False,
+            "start_line": 1,
+            "total_lines": 0,
+            "content": "",
+        }
 
     try:
         with target.open("rb") as fh:
-            raw_bytes = fh.read(safe_max_chars * 3)
-        if b"\x00" in raw_bytes[:2048]:
-            return {
-                "ok": True,
-                "path": rel_clean,
-                "name": target.name,
-                "size": size,
-                "is_image": False,
-                "is_binary": True,
-                "content": "",
-            }
-        txt = raw_bytes.decode("utf-8", errors="replace")
-        truncated = len(txt) > safe_max_chars or size > len(raw_bytes)
+            head_probe = fh.read(2048)
+            if b"\x00" in head_probe:
+                return {
+                    "ok": True,
+                    "path": rel_clean,
+                    "name": target.name,
+                    "size": size,
+                    "is_image": False,
+                    "is_binary": True,
+                    "content": "",
+                }
+            fh.seek(0)
+            window_mode = safe_start_line > 1 or safe_line_count > 0
+            max_scan_bytes = min(size, 4 * 1024 * 1024) if window_mode else min(size, max(safe_max_chars * 3, 256 * 1024))
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            bytes_read = 0
+            carry = ""
+            total_lines = 0
+            selected_lines: list[str] = []
+            win_end = (safe_start_line - 1) + (safe_line_count or 300) if window_mode else 0
+            hit_scan_cap = False
+
+            while bytes_read < max_scan_bytes:
+                chunk = fh.read(min(65536, max_scan_bytes - bytes_read))
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                is_eof = bytes_read >= size
+                text_chunk = decoder.decode(chunk, final=is_eof)
+                combined = carry + text_chunk
+                parts = combined.splitlines(keepends=True)
+                if parts and not (parts[-1].endswith("\n") or parts[-1].endswith("\r")) and not is_eof:
+                    carry = parts.pop()
+                else:
+                    carry = ""
+                for raw_ln in parts:
+                    line_txt = raw_ln.rstrip("\r\n")
+                    idx0 = total_lines
+                    total_lines += 1
+                    if window_mode:
+                        if (safe_start_line - 1) <= idx0 < win_end:
+                            selected_lines.append(line_txt)
+                    else:
+                        selected_lines.append(line_txt)
+            if carry:
+                idx0 = total_lines
+                total_lines += 1
+                if not window_mode or ((safe_start_line - 1) <= idx0 < win_end):
+                    selected_lines.append(carry.rstrip("\r\n"))
+            if bytes_read < size:
+                hit_scan_cap = True
+
+        txt = "\n".join(selected_lines)
+        if window_mode:
+            actual_start = safe_start_line if total_lines >= safe_start_line else max(1, total_lines + 1)
+            truncated = (win_end < total_lines) or hit_scan_cap or (len(txt) > safe_max_chars)
+        else:
+            actual_start = 1
+            truncated = hit_scan_cap or (len(txt) > safe_max_chars)
         if len(txt) > safe_max_chars:
             txt = txt[:safe_max_chars]
         return {
@@ -753,6 +1331,8 @@ def read_workspace_file_preview(workspace: Path, rel_path: str, max_chars: int =
             "is_image": False,
             "is_binary": False,
             "truncated": truncated,
+            "start_line": actual_start,
+            "total_lines": total_lines,
             "content": txt,
         }
     except OSError as exc:
@@ -792,6 +1372,7 @@ def find_codex_cli_executable() -> Path | None:
                     "Sort-Object Version -Descending | Select-Object -First 1; "
                     "if ($pkg) { Join-Path $pkg.InstallLocation 'app\\resources\\codex.exe' }",
                 ],
+                env=sanitized_subprocess_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -831,7 +1412,7 @@ def _run_powershell_script(
     return subprocess.run(
         cmd,
         input=b64_payload,
-        env=env,
+        env=sanitized_subprocess_env(env),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1315,7 +1896,7 @@ foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, [
 }
 """
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    env = os.environ.copy()
+    env = sanitized_subprocess_env()
     env["AGY_TARGET_CID"] = conversation_id.strip()
     with _DESKTOP_UIA_LOCK:
         try:
@@ -1334,11 +1915,24 @@ foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, [
             return False
 
 
-def open_new_antigravity_ide_chat_window() -> tuple[bool, str]:
-    """Click `+ 新建会话` (`New Conversation`) in the open PC Antigravity Desktop window."""
+def _normalize_workspace_target(workspace: str = "") -> tuple[str, str]:
+    raw = str(workspace or "").strip()
+    if not raw:
+        return ("", "")
+    try:
+        resolved = str(Path(raw).expanduser().resolve())
+    except OSError:
+        resolved = os.path.abspath(raw)
+    name = Path(resolved).name.strip() or resolved
+    return (resolved, name)
+
+
+def open_new_antigravity_ide_chat_window(workspace: str = "") -> tuple[bool, str]:
+    """Click `+ 新建会话` (`New Conversation`) in the matching open PC Antigravity Desktop window."""
     if sys.platform != "win32":
         return (False, "仅支持 Windows 桌面窗口操作")
 
+    ws_full, ws_name = _normalize_workspace_target(workspace)
     ps_script = r"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -1366,19 +1960,44 @@ public static class AgyNewWin32 {
 "@
 [AgyNewWin32]::SetProcessDPIAware() | Out-Null
 
+$targetWsFull = ""
+$targetWsName = ""
+try {
+    if ($env:AGY_TARGET_WS_B64) { $targetWsFull = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGY_TARGET_WS_B64)) }
+    if ($env:AGY_TARGET_WS_NAME_B64) { $targetWsName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGY_TARGET_WS_NAME_B64)) }
+} catch {}
+
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $agyWin = $null
+$openedTitles = @()
 foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
     try {
         if ($el.Current.NativeWindowHandle -eq 0) { continue }
         $p = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
         if ($null -eq $p -or $p.ProcessName -ne 'Antigravity') { continue }
-        $agyWin = $el
-        if ($el.Current.Name -match 'Antigravity') { break }
+        $wTitle = [string]$el.Current.Name
+        if ($wTitle -ne "") { $openedTitles += $wTitle }
+        if ($targetWsName -ne "") {
+            $escName = [Regex]::Escape($targetWsName)
+            $segRe = "(?i)(?:^|[\s\-\u2014\u2013\|:：/\\])$escName(?:$|[\s\-\u2014\u2013\|:：])"
+            $fullMatch = ($targetWsFull -ne "" -and $wTitle.IndexOf($targetWsFull, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            if (($wTitle -match $segRe) -or $fullMatch) {
+                $agyWin = $el
+                break
+            }
+        } else {
+            $agyWin = $el
+            if ($wTitle -match 'Antigravity') { break }
+        }
     } catch {}
 }
 if ($null -eq $agyWin) {
-    Write-Output "ERR:未检测到打开的 Antigravity 桌面窗口"
+    if ($targetWsName -ne "") {
+        $openedDesc = if ($openedTitles.Count -gt 0) { ($openedTitles -join " / ") } else { "无" }
+        Write-Output "ERR:电脑端未检测到工作区为「$targetWsName」的 Antigravity 窗口（当前已打开：$openedDesc），已拦截以防误投至其他项目"
+    } else {
+        Write-Output "ERR:未检测到打开的 Antigravity 桌面窗口"
+    }
     exit 0
 }
 
@@ -1442,10 +2061,16 @@ Start-Sleep -Milliseconds 260
 Write-Output "OK:已在电脑端打开新对话窗口"
 """
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    run_env = sanitized_subprocess_env()
+    if ws_full:
+        run_env["AGY_TARGET_WS_B64"] = base64.b64encode(ws_full.encode("utf-8")).decode("ascii")
+    if ws_name:
+        run_env["AGY_TARGET_WS_NAME_B64"] = base64.b64encode(ws_name.encode("utf-8")).decode("ascii")
     with _DESKTOP_UIA_LOCK:
         try:
             res = subprocess.run(
                 ["powershell.exe", "-Sta", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                env=run_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1466,11 +2091,13 @@ Write-Output "OK:已在电脑端打开新对话窗口"
 def create_and_send_antigravity_ide_new_chat(
     prompt: str,
     ide_store_dir: Path | None = None,
+    workspace: str = "",
 ) -> tuple[bool, str, str]:
-    """Create a brand-new conversation in the open PC Antigravity window, submit `prompt`, and return `(ok, new_cid, note)`."""
+    """Create a brand-new conversation in the workspace-matched PC Antigravity window, submit `prompt`, and return `(ok, new_cid, note)`."""
     if sys.platform != "win32":
         return (False, "", "仅支持 Windows 桌面窗口投递")
 
+    ws_full, ws_name = _normalize_workspace_target(workspace)
     ide_root = ide_store_dir if ide_store_dir is not None else (Path.home() / ".gemini" / "antigravity")
     brain_dir = ide_root / "brain"
     before_ids: set[str] = set()
@@ -1525,19 +2152,44 @@ $promptBytes = [Convert]::FromBase64String($env:AGY_PROMPT_B64)
 $promptText = [System.Text.Encoding]::UTF8.GetString($promptBytes)
 $ideBrainDir = $env:AGY_IDE_BRAIN_DIR
 
+$targetWsFull = ""
+$targetWsName = ""
+try {
+    if ($env:AGY_TARGET_WS_B64) { $targetWsFull = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGY_TARGET_WS_B64)) }
+    if ($env:AGY_TARGET_WS_NAME_B64) { $targetWsName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGY_TARGET_WS_NAME_B64)) }
+} catch {}
+
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $agyWin = $null
+$openedTitles = @()
 foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
     try {
         if ($el.Current.NativeWindowHandle -eq 0) { continue }
         $p = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
         if ($null -eq $p -or $p.ProcessName -ne 'Antigravity') { continue }
-        $agyWin = $el
-        if ($el.Current.Name -match 'Antigravity') { break }
+        $wTitle = [string]$el.Current.Name
+        if ($wTitle -ne "") { $openedTitles += $wTitle }
+        if ($targetWsName -ne "") {
+            $escName = [Regex]::Escape($targetWsName)
+            $segRe = "(?i)(?:^|[\s\-\u2014\u2013\|:：/\\])$escName(?:$|[\s\-\u2014\u2013\|:：])"
+            $fullMatch = ($targetWsFull -ne "" -and $wTitle.IndexOf($targetWsFull, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            if (($wTitle -match $segRe) -or $fullMatch) {
+                $agyWin = $el
+                break
+            }
+        } else {
+            $agyWin = $el
+            if ($wTitle -match 'Antigravity') { break }
+        }
     } catch {}
 }
 if ($null -eq $agyWin) {
-    Write-Output "ERR:未检测到打开的 Antigravity 桌面端窗口"
+    if ($targetWsName -ne "") {
+        $openedDesc = if ($openedTitles.Count -gt 0) { ($openedTitles -join " / ") } else { "无" }
+        Write-Output "ERR:电脑端未检测到工作区为「$targetWsName」的 Antigravity 窗口（当前已打开：$openedDesc），已拦截以防误投至其他项目"
+    } else {
+        Write-Output "ERR:未检测到打开的 Antigravity 桌面端窗口"
+    }
     exit 0
 }
 
@@ -1733,6 +2385,10 @@ Write-Output "OK:$newCid"
     env = os.environ.copy()
     env["AGY_PROMPT_B64"] = base64.b64encode((prompt or "").encode("utf-8")).decode("ascii")
     env["AGY_IDE_BRAIN_DIR"] = str(brain_dir)
+    if ws_full:
+        env["AGY_TARGET_WS_B64"] = base64.b64encode(ws_full.encode("utf-8")).decode("ascii")
+    if ws_name:
+        env["AGY_TARGET_WS_NAME_B64"] = base64.b64encode(ws_name.encode("utf-8")).decode("ascii")
 
     with _DESKTOP_UIA_LOCK:
         try:
@@ -1909,6 +2565,7 @@ ConvertTo-Json -InputObject @($found) -Compress
                 verified = False
                 reason = "context_truncated"
 
+            ekey = hashlib.sha256(f"{hwnd}|{cid}|{label}|{ctx[:160]}".encode("utf-8")).hexdigest()[:16]
             out.append(
                 {
                     "hwnd": hwnd,
@@ -1919,6 +2576,7 @@ ConvertTo-Json -InputObject @($found) -Compress
                     "verified": verified,
                     "reason": reason,
                     "mode": "manual_screen_only",
+                    "event_key": ekey,
                 }
             )
         return out
@@ -1963,6 +2621,9 @@ ALLOWED_REMOTE_HOTKEYS: dict[str, tuple[list[int], int]] = {
     "ctrl+s": ([0x11], 0x53),
     "ctrl+w": ([0x11], 0x57),
     "ctrl+r": ([0x11], 0x52),
+    "ctrl+f": ([0x11], 0x46),
+    "ctrl+shift+p": ([0x11, 0x10], 0x50),
+    "ctrl+`": ([0x11], 0xC0),
     "alt+tab": ([0x12], 0x09),
     "win+d": ([0x5B], 0x44),
 }
@@ -2049,12 +2710,20 @@ def _send_unicode_text_win32(text: str, press_enter: bool = False) -> int:
 
 def perform_desktop_remote_input(
     action: str,
-    x_ratio: float = 0.5,
-    y_ratio: float = 0.5,
+    x_ratio: float | None = None,
+    y_ratio: float | None = None,
     key_name: str = "",
     text: str = "",
+    *,
+    monitor_id: str = "all",
+    expected_device: str = "",
+    expected_rect_sig: str = "",
+    expected_topology_sig: str = "",
+    strict_topology: bool = False,
+    pre_dispatch_guard: Callable[[], bool] | None = None,
 ) -> tuple[bool, str]:
-    """Perform sub-2ms DPI-accurate remote mouse/scroll, whitelisted key/hotkey, or Unicode text input on Windows."""
+    """Perform DPI-accurate remote mouse/scroll (0-px cursor verify + anti-misclick guard), whitelisted key/hotkey, or Unicode text input on Windows."""
+    _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 0
     if sys.platform != "win32":
         return (False, "仅支持 Windows 远程桌面控制")
 
@@ -2096,10 +2765,12 @@ def perform_desktop_remote_input(
         if len(clean_text) > 2000:
             return (False, "单次直输文本上限为 2000 字")
     else:
+        if x_ratio is None or y_ratio is None or isinstance(x_ratio, bool) or isinstance(y_ratio, bool):
+            return (False, "远程坐标格式无效")
         try:
             xr_val = float(x_ratio)
             yr_val = float(y_ratio)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return (False, "远程坐标格式无效")
         if not (math.isfinite(xr_val) and math.isfinite(yr_val)):
             return (False, "远程坐标必须为有限数值")
@@ -2110,9 +2781,54 @@ def perform_desktop_remote_input(
 
     _ensure_win32_dpi_aware()
     with _DESKTOP_UIA_LOCK:
+        eff_guard = (
+            pre_dispatch_guard
+            if pre_dispatch_guard is not None
+            else getattr(_ACTIVE_INPUT_GUARD_TLS, "guard", None)
+        )
+
+        def _check_guard() -> tuple[bool, str] | None:
+            if eff_guard is not None and not eff_guard():
+                return (False, "会话已失效或远程桌面授权已撤销，已取消输入")
+            return None
+
+        guard_err = _check_guard()
+        if guard_err is not None:
+            return guard_err
+
         try:
             import ctypes
             from ctypes import wintypes
+
+            px = 0
+            py = 0
+            topo: MonitorTopology | None = None
+            target_rect: MonitorRect | None = None
+            if act in {"move", "click", "double_click", "right_click", "scroll_up", "scroll_down"}:
+                topo = enumerate_monitors()
+                needs_check = bool(
+                    strict_topology
+                    or expected_topology_sig
+                    or expected_rect_sig
+                    or expected_device
+                    or ((monitor_id or "all").strip() != "all")
+                )
+                if needs_check:
+                    ok_tgt, target_rect, err_reason = validate_input_target(
+                        topo,
+                        monitor_id,
+                        expected_device=expected_device,
+                        expected_rect_sig=expected_rect_sig,
+                        expected_topology_sig=expected_topology_sig,
+                        require_topology_sig=strict_topology,
+                    )
+                    if not ok_tgt or target_rect is None:
+                        return (False, err_reason)
+                else:
+                    target_rect = topo.virtual_rect
+                px, py = map_ratio_to_screen_xy(xr, yr, target_rect)
+                if not is_point_in_any_monitor(topo, px, py):
+                    return (False, "目标坐标落在实际显示器范围之外（异形多屏空白区），已拦截误触")
 
             user32 = ctypes.windll.user32
             user32.mouse_event.argtypes = [
@@ -2128,44 +2844,88 @@ def perform_desktop_remote_input(
                 wintypes.DWORD,
                 ctypes.c_size_t,
             ]
+            user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+            user32.SetCursorPos.restype = wintypes.BOOL
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.GetCursorPos.restype = wintypes.BOOL
 
-            vx = int(user32.GetSystemMetrics(76))
-            vy = int(user32.GetSystemMetrics(77))
-            vw = max(1, int(user32.GetSystemMetrics(78)))
-            vh = max(1, int(user32.GetSystemMetrics(79)))
-            px = int(round(vx + (vw - 1) * xr))
-            py = int(round(vy + (vh - 1) * yr))
+            # Note: Win32 SetCursorPos/GetCursorPos/mouse_event are discrete syscalls, not a kernel transaction;
+            # 0-px exact readback, removing pre-press dwell sleep, and pre-press checks minimize drift/cross-screen races.
+            def _verify_cursor_still_at_target() -> tuple[bool, str] | None:
+                g_err = _check_guard()
+                if g_err is not None:
+                    return g_err
+                pt = wintypes.POINT()
+                if not user32.GetCursorPos(ctypes.byref(pt)):
+                    return (False, f"光标实际位置核验失败 ({px}, {py})，已取消输入")
+                ax, ay = int(pt.x), int(pt.y)
+                if (
+                    ax != px
+                    or ay != py
+                    or (
+                        target_rect is not None
+                        and not (target_rect.left <= ax < target_rect.right and target_rect.top <= ay < target_rect.bottom)
+                    )
+                    or (topo is not None and not is_point_in_any_monitor(topo, ax, ay))
+                ):
+                    return (
+                        False,
+                        f"光标实际位置 ({ax}, {ay}) 与目标 ({px}, {py}) 不符或已越出目标屏幕，已取消输入",
+                    )
+                return None
+
+            def _move_cursor_checked() -> tuple[bool, str] | None:
+                g_err = _check_guard()
+                if g_err is not None:
+                    return g_err
+                if not user32.SetCursorPos(px, py):
+                    return (False, f"光标定位至 ({px}, {py}) 失败，已取消输入")
+                return _verify_cursor_still_at_target()
 
             if act == "move":
-                user32.SetCursorPos(px, py)
+                err = _move_cursor_checked()
+                if err is not None:
+                    return err
                 return (True, f"已移动光标至 ({px}, {py})")
             if act == "click":
-                user32.SetCursorPos(px, py)
-                time.sleep(0.012)
+                err = _move_cursor_checked()
+                if err is not None:
+                    return err
                 user32.mouse_event(0x0002, 0, 0, 0, 0)
                 time.sleep(0.015)
                 user32.mouse_event(0x0004, 0, 0, 0, 0)
+                _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 1
                 return (True, f"已点击桌面 ({px}, {py})")
             if act == "double_click":
-                user32.SetCursorPos(px, py)
+                err = _move_cursor_checked()
+                if err is not None:
+                    return err
+                user32.mouse_event(0x0002, 0, 0, 0, 0)
                 time.sleep(0.012)
-                for i in range(2):
-                    user32.mouse_event(0x0002, 0, 0, 0, 0)
-                    time.sleep(0.012)
-                    user32.mouse_event(0x0004, 0, 0, 0, 0)
-                    if i == 0:
-                        time.sleep(0.035)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)
+                _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 1
+                time.sleep(0.035)
+                err2 = _verify_cursor_still_at_target()
+                if err2 is not None:
+                    return (False, f"已单击一次，第二次点击已取消：{err2[1]}")
+                user32.mouse_event(0x0002, 0, 0, 0, 0)
+                time.sleep(0.012)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)
+                _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 2
                 return (True, f"已双击桌面 ({px}, {py})")
             if act == "right_click":
-                user32.SetCursorPos(px, py)
-                time.sleep(0.012)
+                err = _move_cursor_checked()
+                if err is not None:
+                    return err
                 user32.mouse_event(0x0008, 0, 0, 0, 0)
                 time.sleep(0.015)
                 user32.mouse_event(0x0010, 0, 0, 0, 0)
+                _ACTIVE_INPUT_GUARD_TLS.last_clicks_completed = 1
                 return (True, f"已右键点击 ({px}, {py})")
             if act in {"scroll_up", "scroll_down"}:
-                user32.SetCursorPos(px, py)
-                time.sleep(0.008)
+                err = _move_cursor_checked()
+                if err is not None:
+                    return err
                 delta = 360 if act == "scroll_up" else (-360 & 0xFFFFFFFF)
                 user32.mouse_event(0x0800, 0, 0, delta, 0)
                 return (True, "已滚动画面")
@@ -2219,6 +2979,7 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
         try:
             res = subprocess.run(
                 ["powershell.exe", "-Sta", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                env=sanitized_subprocess_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -2257,7 +3018,7 @@ $txt = [System.Text.Encoding]::UTF8.GetString($bytes)
 Write-Output "OK"
 """
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    env = os.environ.copy()
+    env = sanitized_subprocess_env()
     env["AGY_CLIP_SET_B64"] = base64.b64encode(val.encode("utf-8")).decode("ascii")
     with _DESKTOP_UIA_LOCK:
         try:
@@ -2349,6 +3110,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
     try:
         res = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+            env=sanitized_subprocess_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2364,3 +3126,205 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
     except Exception as exc:
         logger.debug("inspect_pc_system_and_ports warning: %s", exc)
     return info
+
+
+def _build_win32_window_apis() -> tuple[Any, Any, Any]:
+    """Create isolated WinDLL handles with explicit 64-bit Win32 prototypes for window enumeration & focus."""
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        dwm: Any = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        dwm = None
+
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.GetWindowLongW.restype = ctypes.c_long
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.BringWindowToTop.argtypes = [wintypes.HWND]
+    u32.BringWindowToTop.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u32.AttachThreadInput.restype = wintypes.BOOL
+
+    k32.GetCurrentThreadId.argtypes = []
+    k32.GetCurrentThreadId.restype = wintypes.DWORD
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return u32, k32, dwm
+
+
+def list_desktop_windows(max_items: int = 20) -> list[dict[str, Any]]:
+    """Fast pure-Win32 enumeration of visible top-level desktop windows for remote switching."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    safe_limit = min(max(1, int(max_items)), 30)
+    try:
+        user32, kernel32, dwmapi = _build_win32_window_apis()
+    except Exception:
+        return []
+
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    DWMWA_CLOAKED = 14
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    SKIP_TITLES = {"Program Manager", "Windows Input Experience", "Settings", "Microsoft Text Input Application"}
+
+    def _proc_basename(pid: int) -> str:
+        if pid <= 0:
+            return ""
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            sz = wintypes.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                return Path(buf.value).stem[:40]
+        except Exception:
+            pass
+        finally:
+            kernel32.CloseHandle(hproc)
+        return ""
+
+    windows: list[dict[str, Any]] = []
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    def _cb(hwnd: int, _lparam: int) -> int:
+        if len(windows) >= safe_limit:
+            return 0
+        if not user32.IsWindowVisible(hwnd):
+            return 1
+        ex_style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) or 0)
+        if ex_style & WS_EX_TOOLWINDOW:
+            return 1
+        if dwmapi is not None:
+            cloaked = ctypes.c_int(0)
+            try:
+                if (
+                    dwmapi.DwmGetWindowAttribute(
+                        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                    )
+                    == 0
+                    and cloaked.value != 0
+                ):
+                    return 1
+            except Exception:
+                pass
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        if length <= 0:
+            return 1
+        buf = ctypes.create_unicode_buffer(min(length + 1, 256))
+        user32.GetWindowTextW(hwnd, buf, len(buf))
+        title = buf.value.strip()
+        if not title or title in SKIP_TITLES:
+            return 1
+        pid_val = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        windows.append(
+            {
+                "hwnd": int(hwnd),
+                "title": title[:120],
+                "process": _proc_basename(pid),
+                "pid": pid,
+                "minimized": bool(user32.IsIconic(hwnd)),
+                "active": int(hwnd) == fg_hwnd,
+            }
+        )
+        return 1
+
+    try:
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception as exc:
+        logger.debug("list_desktop_windows warning: %s", exc)
+        return []
+    return windows
+
+
+def focus_desktop_window(hwnd: int) -> tuple[bool, str]:
+    """Bring a visible top-level Win32 window to foreground under `_DESKTOP_UIA_LOCK` and active authorization gate."""
+    if sys.platform != "win32":
+        return False, "当前平台不支持窗口焦点切换。"
+    try:
+        target = int(hwnd)
+    except (TypeError, ValueError):
+        return False, "无效的窗口句柄。"
+    if target <= 0:
+        return False, "无效的窗口句柄。"
+    with _DESKTOP_UIA_LOCK:
+        guard = getattr(_ACTIVE_INPUT_GUARD_TLS, "guard", None)
+        if guard is not None and not guard():
+            return False, "桌面控制权限已撤销，已阻止切换窗口。"
+        try:
+            import ctypes
+
+            user32, kernel32, _dwm = _build_win32_window_apis()
+            if not user32.IsWindow(target) or not user32.IsWindowVisible(target):
+                return False, "目标窗口已关闭或不可见。"
+            SW_RESTORE = 9
+            if user32.IsIconic(target):
+                user32.ShowWindow(target, SW_RESTORE)
+            fg = int(user32.GetForegroundWindow() or 0)
+            cur_tid = int(kernel32.GetCurrentThreadId())
+            fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+            tgt_tid = int(user32.GetWindowThreadProcessId(target, None))
+            attached_fg = False
+            attached_tgt = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                if tgt_tid and tgt_tid != cur_tid:
+                    attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                user32.BringWindowToTop(target)
+                user32.SetForegroundWindow(target)
+            finally:
+                if attached_tgt:
+                    user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                if attached_fg:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+            length = int(user32.GetWindowTextLengthW(target) or 0)
+            buf = ctypes.create_unicode_buffer(min(length + 1, 128)) if length > 0 else None
+            if buf is not None:
+                user32.GetWindowTextW(target, buf, len(buf))
+                title = buf.value.strip()
+            else:
+                title = ""
+            return True, f"已切换到窗口：{title}" if title else "已切换目标窗口"
+        except Exception as exc:
+            return False, f"切换窗口失败：{exc}"

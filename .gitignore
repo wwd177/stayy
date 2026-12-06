@@ -7,6 +7,7 @@ agents.local.json
 .continuation_map.json
 .gh_pages_stage/
 .runtime/
+data/
 
 # Personal runtime memory (template is tracked via user_profile.example.md)
 memory/user_profile.md
@@ -27,3 +28,9 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Frontend Vite / Playwright artifacts
+frontend/node_modules/
+frontend/test-results/
+frontend/playwright-report/
+frontend/.playwright/

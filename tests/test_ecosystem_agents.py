@@ -927,16 +927,19 @@ def test_e2_desktop_app_pe_guards_junction_drift_and_uac(tmp_path: Path, monkeyp
 @pytest.mark.asyncio
 async def test_e3_ws_desktop_app_launch_blocked_after_revoke(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path, remote_desktop_enabled=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"WEB_ACCESS_TOKEN={cfg.web_access_token}\n", encoding="utf-8")
     sessions = SessionManager(cfg, command_override=[sys.executable, str(MOCK_AGY)])
     pwa = WebPwaServer(
         cfg,
         session_manager=sessions,
         access_token=cfg.web_access_token,
+        env_path=env_file,
         runtime_dir=tmp_path / ".runtime",
         ide_store_dir=tmp_path / "ide",
         cli_store_dir=tmp_path / "cli",
         codex_store_dir=tmp_path / "cdx",
-        desktop_input_handler=lambda *_a: (True, "ok"),
+        desktop_input_handler=lambda *_a, **_kw: (True, "ok"),
     )
 
     launch_calls: list[str] = []

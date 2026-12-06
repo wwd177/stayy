@@ -18,6 +18,7 @@ from .base import (
     is_path_safe_no_reparse,
     kill_pid_tree_sync,
 )
+from ..tunnel_utils import sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 STREAM_LIMIT = 4 * 1024 * 1024
@@ -238,6 +239,7 @@ async def run_cli_agent_turn(
     env.update(base_env)
     if extra_env:
         env.update(extra_env)
+    env = sanitized_subprocess_env(env)
 
     extra_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
@@ -456,6 +458,11 @@ async def run_cli_agent_turn(
             return_exceptions=True,
         )
         if proc.returncode is None:
+            if proc.pid:
+                try:
+                    await asyncio.shield(asyncio.to_thread(kill_pid_tree_sync, proc.pid))
+                except Exception:
+                    pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
@@ -485,15 +492,15 @@ async def run_cli_agent_turn(
 
     text_out = "".join(collected_text).strip()
     thought_out = "".join(collected_thought).strip()
-    if fatal_err and not text_out:
-        return AgentRunResult(ok=False, session_id=final_sid, error=fatal_err)
-    if rc not in (0, None) and not text_out:
+    if fatal_err:
+        return AgentRunResult(ok=False, session_id=final_sid, text=text_out, thought=thought_out, error=fatal_err)
+    if rc not in (0, None):
         err_detail = (
             "\n".join(stderr_lines).strip()
             or "\n".join(plain_lines[-8:]).strip()
             or f"{store} CLI 退出码: {rc}"
         )
-        return AgentRunResult(ok=False, session_id=final_sid, error=err_detail)
+        return AgentRunResult(ok=False, session_id=final_sid, text=text_out, thought=thought_out, error=err_detail)
 
     return AgentRunResult(
         ok=True,

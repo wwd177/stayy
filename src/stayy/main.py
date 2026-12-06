@@ -1,14 +1,48 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
+import dataclasses
 import logging
 import sys
 from pathlib import Path
 
 from .agy_session import SessionManager
 from .config import BridgeConfig
+from .platform_adapter import get_platform_adapter
 from .setup_wizard import detect_local_backends
 from .web_pwa import WebPwaServer, ensure_web_access_token, get_lan_ipv4
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stayy — 本地优先 AI 研发控制台网关")
+    parser.add_argument("--env", default=".env", help="环境配置文件路径（默认 .env）")
+    parser.add_argument("--port", type=int, default=0, help="覆盖 WEB_PWA_PORT")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="无桌面模式（Linux/SSH/无头主机：强制禁用桌面画面与剪贴板控制）",
+    )
+    ui_grp = parser.add_mutually_exclusive_group()
+    ui_grp.add_argument("--v2-ui", action="store_true", help="强制启用 Vite V2 前端产物")
+    ui_grp.add_argument("--legacy-ui", action="store_true", help="强制回退至内置稳定版单页前端")
+    return parser.parse_args(argv)
+
+
+def _apply_cli_overrides(config: BridgeConfig, args: argparse.Namespace) -> BridgeConfig:
+    updates: dict[str, object] = {}
+    if int(getattr(args, "port", 0) or 0) > 0:
+        updates["web_pwa_port"] = int(args.port)
+    eff_headless = bool(getattr(args, "headless", False) or getattr(config, "headless", False))
+    if eff_headless:
+        updates["headless"] = True
+        updates["remote_desktop_enabled"] = False
+        updates["remote_clipboard_enabled"] = False
+    if bool(getattr(args, "v2_ui", False)):
+        updates["stayy_frontend_v2"] = True
+    elif bool(getattr(args, "legacy_ui", False)):
+        updates["stayy_frontend_v2"] = False
+    return dataclasses.replace(config, **updates) if updates else config
 
 
 def _setup_logging(level: str) -> None:
@@ -19,7 +53,7 @@ def _setup_logging(level: str) -> None:
     )
 
 
-def _check_preflight(config: BridgeConfig) -> bool:
+def _check_preflight(config: BridgeConfig, *, headless: bool = False) -> bool:
     logger = logging.getLogger("stayy")
     ok = True
 
@@ -29,13 +63,21 @@ def _check_preflight(config: BridgeConfig) -> bool:
 
     backends = detect_local_backends(config.agy_executable)
     if not any(v["available"] for v in backends.values()):
-        logger.error(
-            "未检测到可用的 Antigravity IDE、Codex Desktop 或 agy CLI。请先安装至少其一后重试。"
-        )
-        ok = False
+        if headless or bool(getattr(config, "headless", False)):
+            logger.warning(
+                "Headless 模式下未检测到本地桌面 IDE，仅开放工作区、白名单任务、Git 与受控终端。"
+            )
+        else:
+            logger.error(
+                "未检测到可用的 Antigravity IDE、Codex Desktop 或 agy CLI。请先安装至少其一后重试。"
+            )
+            ok = False
     else:
         avail = [k for k, v in backends.items() if v["available"]]
         logger.info("已检测本机 AI 后端: %s", ", ".join(avail))
+
+    plat = get_platform_adapter(force_headless=bool(headless or getattr(config, "headless", False)))
+    logger.info("运行平台适配器 : %s (headless=%s)", plat.name, plat.is_headless)
 
     if config.agy_dangerously_skip_permissions:
         logger.warning(
@@ -56,16 +98,15 @@ async def _run_async(config: BridgeConfig, env_file: Path) -> None:
     )
 
     sessions = SessionManager(config)
-    web_token = ensure_web_access_token(env_file, config.web_access_token)
-    lan_ip = get_lan_ipv4()
-    logger.info(
-        "Stayy 局域网入口 : http://%s:%d/ （密钥保护与代次撤销已启用）",
-        lan_ip,
-        config.web_pwa_port,
-    )
-    pwa = WebPwaServer(config, session_manager=sessions, access_token=web_token, env_path=env_file)
-
     try:
+        web_token = ensure_web_access_token(env_file, config.web_access_token)
+        lan_ip = get_lan_ipv4()
+        logger.info(
+            "Stayy 局域网入口 : http://%s:%d/ （密钥保护与代次撤销已启用）",
+            lan_ip,
+            config.web_pwa_port,
+        )
+        pwa = WebPwaServer(config, session_manager=sessions, access_token=web_token, env_path=env_file)
         await pwa.run()
     except asyncio.CancelledError:
         pass
@@ -73,11 +114,17 @@ async def _run_async(config: BridgeConfig, env_file: Path) -> None:
         await sessions.shutdown_all()
 
 
-def main() -> None:
-    env_file = Path(".env")
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    raw_env = str(args.env or ".env")
+    env_file = Path(raw_env)
+    if getattr(sys, "frozen", False) and not env_file.is_absolute():
+        exe_env = Path(sys.executable).resolve().parent / env_file
+        if exe_env.is_file() or not env_file.is_file():
+            env_file = exe_env
     if not env_file.is_file():
         from .setup_wizard import ensure_env_configured
-        ensure_env_configured(Path.cwd())
+        ensure_env_configured(env_file.parent if str(env_file.parent) not in {"", "."} else Path.cwd())
 
     try:
         config = BridgeConfig.from_env(env_file)
@@ -85,9 +132,10 @@ def main() -> None:
         print(f"配置加载失败: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    config = _apply_cli_overrides(config, args)
     _setup_logging(config.log_level)
 
-    if not _check_preflight(config):
+    if not _check_preflight(config, headless=bool(args.headless or config.headless)):
         sys.exit(1)
 
     try:

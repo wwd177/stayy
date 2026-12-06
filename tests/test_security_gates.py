@@ -119,7 +119,7 @@ async def test_m1_revocation_race_barrier_atomic_env_failure_and_restart(
         ide_store_dir=tmp_path / "ide_rev",
         cli_store_dir=tmp_path / "cli_rev",
         codex_store_dir=tmp_path / "cdx_rev",
-        desktop_input_handler=lambda act, *_a: (desk_calls.append(act) or True, "ok"),
+        desktop_input_handler=lambda act, *_a, **_kw: (desk_calls.append(act) or True, "ok"),
         on_ws_pre_register=_pre_reg_barrier,
     )
     stop_event = asyncio.Event()
@@ -211,7 +211,7 @@ async def test_m1_closed_auth_loopback_admin_and_acl(tmp_path: Path) -> None:
         ide_store_dir=tmp_path / "ide_ca",
         cli_store_dir=tmp_path / "cli_ca",
         codex_store_dir=tmp_path / "cdx_ca",
-        desktop_input_handler=lambda act, *_a: (desk_calls.append(act) or True, "ok"),
+        desktop_input_handler=lambda act, *_a, **_kw: (desk_calls.append(act) or True, "ok"),
     )
     img_path = tmp_path / "demo_shot.png"
     img_bytes = b"\x89PNG\r\n\x1a\n" + b"PNGDATA" * 10
@@ -559,7 +559,7 @@ async def test_m2_branch_b_approval_tracker_watch_race_and_shared_screen_hub(
         ide_store_dir=ide_store,
         cli_store_dir=tmp_path / "cli_m2",
         codex_store_dir=tmp_path / "cdx_m2",
-        desktop_input_handler=lambda act, *_a: (desk_calls.append(act) or True, "ok"),
+        desktop_input_handler=lambda act, *_a, **_kw: (desk_calls.append(act) or True, "ok"),
     )
 
     shot_file = tmp_path / "frame_demo.jpg"

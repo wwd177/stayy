@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -102,6 +103,16 @@ def encrypt_beacon_payload(payload: dict[str, Any], access_token: str) -> dict[s
     }
 
 
+def _parse_ts_ms(raw: Any) -> int:
+    """Safely parse millisecond timestamp from JSON payload, rejecting booleans and malformed strings."""
+    if isinstance(raw, bool):
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def decrypt_beacon_payload(
     envelope: dict[str, Any],
     access_token: str,
@@ -126,7 +137,7 @@ def decrypt_beacon_payload(
     if not isinstance(parsed, dict):
         raise ValueError("Decrypted beacon payload is not an object")
     if max_age_sec is not None:
-        inner_ts = int(parsed.get("ts") or 0)
+        inner_ts = _parse_ts_ms(parsed.get("ts"))
         now_ms = int(time.time() * 1000)
         if inner_ts <= 0 or (now_ms - inner_ts) > int(max_age_sec * 1000) or (inner_ts - now_ms) > 300_000:
             raise ValueError("Beacon payload timestamp expired or invalid")
@@ -381,13 +392,11 @@ self.addEventListener('fetch', (e) => {
       fetchWithTimeout(e.request, 3200)
         .then((res) => {
           if (!res || !res.ok) throw new Error('HTTP_' + (res ? res.status : 0));
-          const clone = res.clone();
-          e.waitUntil(caches.open(CACHE_NAME).then((c) => c.put(e.request, clone)).catch(() => {}));
           return res;
         })
         .catch(() =>
           caches.open(CACHE_NAME)
-            .then((c) => c.match(e.request).then((m) => m || c.match('./index.html')))
+            .then((c) => c.match('./index.html').then((m) => m || c.match('./')))
             .then((m) => m || caches.match('./index.html'))
         )
     );
@@ -397,24 +406,71 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
       cache.match(e.request).then((cached) => {
-        const netUpdate = fetchWithTimeout(e.request, 3500)
-          .then((res) => {
-            if (res && res.ok) {
-              return cache.put(e.request, res.clone()).catch(() => {}).then(() => res);
-            }
-            return cached || res;
-          })
-          .catch(() => cached);
         if (cached) {
-          e.waitUntil(netUpdate);
           return cached;
         }
-        return netUpdate;
+        return fetchWithTimeout(e.request, 3500);
       })
     )
   );
 });
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
+      for (const client of clientsList) {
+        if ('focus' in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow('./');
+      }
+      return undefined;
+    })
+  );
+});
 """
+
+
+_SAFE_BUNDLE_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_junction_compat(path: Path) -> bool:
+    """Python 3.11+ compatible Windows junction / reparse-point check."""
+    fn = getattr(path, "is_junction", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _collect_flat_static_assets(src_assets_dir: Path) -> list[tuple[str, bytes, Path]]:
+    """Collect validated single-layer asset files in deterministic sorted order."""
+    if not src_assets_dir.exists():
+        return []
+    if not src_assets_dir.is_dir() or src_assets_dir.is_symlink() or _is_junction_compat(src_assets_dir):
+        raise ValueError(f"Unsafe static assets directory: {src_assets_dir}")
+    resolved_root = src_assets_dir.resolve(strict=True)
+    collected: list[tuple[str, bytes, Path]] = []
+    for item in sorted(src_assets_dir.iterdir(), key=lambda p: p.name):
+        if item.is_symlink() or _is_junction_compat(item) or not item.is_file():
+            raise ValueError(f"Unsupported nested directory or symlink in static assets: {item.name}")
+        if not _SAFE_BUNDLE_ASSET_NAME_RE.fullmatch(item.name):
+            raise ValueError(f"Unsafe static asset filename: {item.name}")
+        resolved_item = item.resolve(strict=True)
+        if resolved_item.parent != resolved_root:
+            raise ValueError(f"Static asset escapes root: {item.name}")
+        collected.append((f"./assets/{item.name}", resolved_item.read_bytes(), resolved_item))
+    return collected
 
 
 def build_static_pwa_bundle(
@@ -429,10 +485,15 @@ def build_static_pwa_bundle(
     host_id: str,
     nonce: str | None = None,
     beacon_branch: str = "gh-pages",
+    static_dir: Path | None = None,
+    tailscale_url: str = "",
+    named_tunnel_url: str = "",
+    host_label: str = "",
 ) -> tuple[dict[str, Any], str]:
     """Assemble the static iOS Standalone PWA shell + encrypted `beacon.json` into `stage_dir`."""
     stage_dir.mkdir(parents=True, exist_ok=True)
-    src_html = project_dir / "src" / "stayy" / "static" / "index.html"
+    resolved_static = Path(static_dir) if static_dir is not None else (project_dir / "src" / "stayy" / "static")
+    src_html = resolved_static / "index.html"
     assets_dir = project_dir / "assets"
 
     html_text = src_html.read_text(encoding="utf-8")
@@ -443,13 +504,45 @@ def build_static_pwa_bundle(
         f'<html lang="zh-CN" data-beacon-repo="{repo_slug}" data-beacon-branch="{safe_branch}">',
         1,
     )
-    html_hash = hashlib.sha256(html_text.encode("utf-8")).hexdigest()[:10]
+    html_bytes = html_text.encode("utf-8")
+    bundled_assets = _collect_flat_static_assets(resolved_static / "assets")
+
+    stage_assets = stage_dir / "assets"
+    if stage_assets.is_symlink():
+        stage_assets.unlink()
+    elif _is_junction_compat(stage_assets):
+        stage_assets.rmdir()
+    elif stage_assets.is_file():
+        stage_assets.unlink()
+    elif stage_assets.exists():
+        shutil.rmtree(stage_assets)
+
+    if bundled_assets:
+        stage_assets.mkdir(parents=True, exist_ok=True)
+        hasher = hashlib.sha256()
+        hasher.update(b"index.html\x00")
+        hasher.update(len(html_bytes).to_bytes(8, "big"))
+        hasher.update(html_bytes)
+        required_shell = ["./", "./index.html"]
+        for rel_url, asset_bytes, src_asset_path in bundled_assets:
+            shutil.copy2(src_asset_path, stage_assets / src_asset_path.name)
+            hasher.update(rel_url.encode("utf-8") + b"\x00")
+            hasher.update(len(asset_bytes).to_bytes(8, "big"))
+            hasher.update(asset_bytes)
+            required_shell.append(rel_url)
+        shell_hash = hasher.hexdigest()[:10]
+        sw_text = STATIC_PWA_SW_JS.replace("__SHELL_HASH__", shell_hash).replace(
+            "const REQUIRED_SHELL = ['./', './index.html'];",
+            f"const REQUIRED_SHELL = {json.dumps(required_shell)};",
+            1,
+        )
+    else:
+        shell_hash = hashlib.sha256(html_bytes).hexdigest()[:10]
+        sw_text = STATIC_PWA_SW_JS.replace("__SHELL_HASH__", shell_hash)
+
     (stage_dir / "index.html").write_text(html_text, encoding="utf-8")
     (stage_dir / ".nojekyll").write_text("", encoding="utf-8")
-    (stage_dir / "sw.js").write_text(
-        STATIC_PWA_SW_JS.replace("__SHELL_HASH__", html_hash),
-        encoding="utf-8",
-    )
+    (stage_dir / "sw.js").write_text(sw_text, encoding="utf-8")
 
     # Never put credentials into manifest start_url
     manifest = {
@@ -460,8 +553,8 @@ def build_static_pwa_bundle(
         "start_url": "./",
         "scope": "./",
         "display": "standalone",
-        "background_color": "#000000",
-        "theme_color": "#000000",
+        "background_color": "#090a0d",
+        "theme_color": "#090a0d",
         "orientation": "portrait-primary",
         "icons": [
             {"src": "./apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any maskable"},
@@ -482,14 +575,21 @@ def build_static_pwa_bundle(
             shutil.copy2(src_icon, stage_dir / icon_name)
 
     pub_nonce = nonce or secrets.token_urlsafe(12)
+    beacon_payload: dict[str, Any] = {
+        "host_id": host_id,
+        "nonce": pub_nonce,
+        "tunnel_url": tunnel_url.rstrip("/"),
+        "lan_url": lan_url.rstrip("/"),
+        "ts": int(time.time() * 1000),
+    }
+    if tailscale_url.strip():
+        beacon_payload["tailscale_url"] = tailscale_url.strip().rstrip("/")
+    if named_tunnel_url.strip():
+        beacon_payload["named_tunnel_url"] = named_tunnel_url.strip().rstrip("/")
+    if host_label.strip():
+        beacon_payload["host_label"] = host_label.strip()
     beacon_env = encrypt_beacon_payload(
-        {
-            "host_id": host_id,
-            "nonce": pub_nonce,
-            "tunnel_url": tunnel_url.rstrip("/"),
-            "lan_url": lan_url.rstrip("/"),
-            "ts": int(time.time() * 1000),
-        },
+        beacon_payload,
         access_token,
     )
     (stage_dir / "beacon.json").write_text(
@@ -497,6 +597,103 @@ def build_static_pwa_bundle(
         encoding="utf-8",
     )
     return beacon_env, pub_nonce
+
+
+_GIT_HEX_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _fetch_and_decrypt_beacon(
+    pages_url: str,
+    access_token: str,
+    *,
+    timeout: float = 10.0,
+) -> tuple[str, dict[str, Any] | None, str]:
+    """Fetch `beacon.json` with cache-buster and decrypt without discarding HTTP failure class."""
+    url = f"{pages_url.rstrip('/')}/beacon.json?_t={int(time.time() * 1000)}_{secrets.token_hex(4)}"
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return "pages_not_ready", None, f"Pages 返回状态 {resp.status}"
+            env_data = json.loads(resp.read(65536).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not_found", None, "GitHub Pages 尚未生成信标（HTTP 404）"
+        if exc.code in {401, 403}:
+            return "auth_denied", None, f"GitHub Pages 访问受限（HTTP {exc.code}，请确认仓库公开且 Pages 已启用）"
+        return "pages_not_ready", None, f"GitHub Pages 尚未生效（HTTP {exc.code}）"
+    except Exception as exc:
+        return "pages_not_ready", None, f"无法读回在线信标：{exc}"
+
+    try:
+        if not isinstance(env_data, dict):
+            raise ValueError("Beacon envelope must be a JSON object")
+        parsed = decrypt_beacon_payload(
+            env_data,
+            access_token,
+            max_age_sec=None,
+        )
+    except Exception as exc:
+        return "decrypt_failed", None, f"目标信标无法使用当前密钥解密（可能为旧密钥缓存或另一主机）：{exc}"
+    return "ok", parsed, ""
+
+
+def check_beacon_ownership(
+    pages_url: str,
+    access_token: str,
+    expected_host_id: str,
+    *,
+    timeout: float = 6.0,
+) -> tuple[bool, str, str]:
+    """Check whether published `beacon.json` is currently owned by `expected_host_id`."""
+    status, parsed, detail = _fetch_and_decrypt_beacon(pages_url, access_token, timeout=timeout)
+    if status != "ok" or parsed is None:
+        return False, status, detail
+    if parsed.get("host_id") != expected_host_id:
+        return False, "host_conflict", "目标分支当前绑定着另一台主机的 host_id，已拒绝复用"
+    return True, "owned", "已确认在线信标归属本机"
+
+
+def _query_remote_branch_oid(
+    cwd_dir: Path,
+    remote_url: str,
+    branch: str,
+    extra: dict[str, Any],
+) -> tuple[bool, str]:
+    """Query remote branch head OID via `git ls-remote --heads` for fail-closed CAS push."""
+    ref_name = f"refs/heads/{branch}"
+    work_cwd = str(cwd_dir) if cwd_dir.is_dir() else None
+    try:
+        res = subprocess.run(
+            ["git", "ls-remote", "--heads", remote_url, ref_name],
+            cwd=work_cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **extra,
+        )
+        if res.returncode != 0 and sys.platform == "win32":
+            res = subprocess.run(
+                ["git", "-c", "http.sslBackend=openssl", "ls-remote", "--heads", remote_url, ref_name],
+                cwd=work_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                **extra,
+            )
+    except Exception:
+        return False, ""
+    if res.returncode != 0:
+        return False, ""
+    for line in (res.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == ref_name and _GIT_HEX_OID_RE.match(parts[0]):
+            return True, parts[0].lower()
+    return True, ""
 
 
 def verify_published_beacon(
@@ -507,43 +704,42 @@ def verify_published_beacon(
     *,
     timeout: float = 10.0,
     ignore_nonce: bool = False,
+    enforce_freshness: bool = True,
+    allow_post_push_stale_host: bool = False,
 ) -> tuple[bool, str, str]:
     """Read back deployed `beacon.json` over HTTP(S) to verify live publish & host identity.
 
     Returns `(ok, state_code, human_detail)` where `state_code` is one of:
-    - `'verified'`
+    - `'verified'` / `'ownership_verified'`
     - `'pages_not_ready'`
     - `'host_conflict'`
     - `'decrypt_failed'`
+    - `'auth_denied'`
     """
-    url = pages_url.rstrip("/") + "/beacon.json?_t=" + str(int(time.time()))
-    try:
-        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return False, "pages_not_ready", f"Pages 返回状态 {resp.status}"
-            env_data = json.loads(resp.read(65536).decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code in {401, 403}:
-            return False, "auth_denied", f"GitHub Pages 访问受限（HTTP {exc.code}，请确认仓库公开且 Pages 已启用）"
-        return False, "pages_not_ready", f"GitHub Pages 尚未生效（HTTP {exc.code}）"
-    except Exception as exc:
-        return False, "pages_not_ready", f"无法读回在线信标：{exc}"
+    status, parsed, detail = _fetch_and_decrypt_beacon(pages_url, access_token, timeout=timeout)
+    if status != "ok" or parsed is None:
+        code_out = "pages_not_ready" if status == "not_found" else status
+        return False, code_out, detail
 
-    try:
-        parsed = decrypt_beacon_payload(
-            env_data,
-            access_token,
-            max_age_sec=(None if ignore_nonce else 600),
-        )
-    except Exception as exc:
-        # Either CDN still serves an older key version or another host pushed with a different secret
-        return False, "decrypt_failed", f"目标信标无法使用当前密钥解密（可能为旧密钥缓存或另一主机）：{exc}"
-
+    if allow_post_push_stale_host and not ignore_nonce and parsed.get("nonce") != expected_nonce:
+        return False, "pages_not_ready", "GitHub Pages CDN 仍在返回旧版信标，等待生效中"
     if parsed.get("host_id") != expected_host_id:
         return False, "host_conflict", "目标分支当前绑定着另一台主机的 host_id，已拒绝复用"
     if not ignore_nonce and parsed.get("nonce") != expected_nonce:
         return False, "pages_not_ready", "GitHub Pages CDN 仍在返回旧版信标，等待生效中"
+
+    inner_ts = _parse_ts_ms(parsed.get("ts"))
+    if ignore_nonce:
+        if inner_ts <= 0:
+            return False, "pages_not_ready", "GitHub Pages CDN 返回的信标时间戳异常或无效，等待重新核验"
+        return True, "ownership_verified", "已核验 GitHub Pages 在线信标归属本机身份"
+
+    if inner_ts <= 0:
+        return False, "pages_not_ready", "GitHub Pages CDN 返回的信标时间戳格式异常，等待刷新生效中"
+    if enforce_freshness:
+        now_ms = int(time.time() * 1000)
+        if (now_ms - inner_ts) > 600_000 or (inner_ts - now_ms) > 300_000:
+            return False, "pages_not_ready", "GitHub Pages CDN 返回的信标时间戳已过期，等待刷新生效中"
     return True, "verified", "已核验 GitHub Pages 在线信标归属本机"
 
 
@@ -561,6 +757,10 @@ def publish_ios_pwa_and_beacon(
     verify_live: bool = True,
     runtime_dir: Path | None = None,
     out_meta: dict[str, Any] | None = None,
+    static_dir: Path | None = None,
+    tailscale_url: str = "",
+    named_tunnel_url: str = "",
+    host_label: str = "",
 ) -> tuple[bool, str, str]:
     """Build and push static PWA + encrypted `beacon.json` ONLY when explicitly enabled for a user-owned remote.
 
@@ -582,38 +782,87 @@ def publish_ios_pwa_and_beacon(
     stage_dir = project_dir / ".gh_pages_stage"
     extra = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
-    def _record_state(state_code: str, nonce_val: str = "", pushed: bool = False) -> None:
-        snap = {
-            "state": state_code,
-            "target_remote": remote_url,
-            "owner": owner,
-            "repo": repo,
-            "branch": clean_branch,
-            "pages_url": pages_url,
-            "host_id": host_id,
-            "pending_nonce": nonce_val,
-            "pushed": pushed,
-            "updated_ms": int(time.time() * 1000),
-        }
-        if out_meta is not None:
-            out_meta.update(snap)
-        if runtime_dir is not None:
-            try:
-                save_beacon_state(runtime_dir, snap)
-            except Exception as exc:
-                logger.debug("save_beacon_state warning: %s", exc)
-
     with _BEACON_PUBLISH_LOCK:
+        prev_bstate = load_beacon_state(runtime_dir) if runtime_dir is not None else {}
+        prev_oid = ""
+        if (
+            isinstance(prev_bstate, dict)
+            and str(prev_bstate.get("host_id") or "") == host_id
+            and str(prev_bstate.get("pages_url") or "") == pages_url
+            and str(prev_bstate.get("branch") or "") == clean_branch
+        ):
+            cand_oid = str(prev_bstate.get("last_pushed_oid") or "").strip().lower()
+            if _GIT_HEX_OID_RE.match(cand_oid):
+                prev_oid = cand_oid
+
+        def _record_state(
+            state_code: str,
+            nonce_val: str = "",
+            pushed: bool = False,
+            pushed_oid: str | None = None,
+        ) -> None:
+            snap = {
+                "state": state_code,
+                "target_remote": remote_url,
+                "owner": owner,
+                "repo": repo,
+                "branch": clean_branch,
+                "pages_url": pages_url,
+                "host_id": host_id,
+                "pending_nonce": nonce_val,
+                "pushed": pushed,
+                "last_pushed_oid": pushed_oid if pushed_oid is not None else prev_oid,
+                "updated_ms": int(time.time() * 1000),
+            }
+            if out_meta is not None:
+                out_meta.update(snap)
+            if runtime_dir is not None:
+                try:
+                    save_beacon_state(runtime_dir, snap)
+                except Exception as exc:
+                    logger.debug("save_beacon_state warning: %s", exc)
+
+        lease_arg = ""
         if verify_live:
-            pre_ok, pre_state, pre_detail = verify_published_beacon(
-                pages_url, access_token, host_id, expected_nonce="__precheck__", timeout=4.0
-            )
-            if not pre_ok and pre_state == "host_conflict":
-                _record_state("host_conflict")
-                return (False, "host_conflict", pre_detail)
+            ok_ls, remote_oid = _query_remote_branch_oid(project_dir, remote_url, clean_branch, extra)
+            if not ok_ls:
+                _record_state("ownership_unverified")
+                return (
+                    False,
+                    "ownership_unverified",
+                    "无法核实远端信标分支状态（git ls-remote 失败），已拒绝覆盖推送",
+                )
+            if not remote_oid:
+                lease_arg = f"--force-with-lease=refs/heads/{clean_branch}:"
+            elif prev_oid and remote_oid == prev_oid:
+                lease_arg = f"--force-with-lease=refs/heads/{clean_branch}:{remote_oid}"
+            else:
+                own_ok, own_code, own_detail = check_beacon_ownership(
+                    pages_url, access_token, host_id, timeout=5.0
+                )
+                if not (own_ok and own_code == "owned"):
+                    _record_state(own_code)
+                    return (False, own_code, own_detail)
+                lease_arg = f"--force-with-lease=refs/heads/{clean_branch}:{remote_oid}"
+
+        def _rmtree_force(target: Path) -> None:
+            def _handle_readonly(func, p, _exc) -> None:
+                try:
+                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    func(p)
+                except OSError:
+                    pass
+
+            if target.exists():
+                try:
+                    shutil.rmtree(target, onexc=_handle_readonly)  # Python 3.12+
+                except TypeError:
+                    shutil.rmtree(target, onerror=_handle_readonly)
+
         try:
+            _rmtree_force(stage_dir)
             if stage_dir.exists():
-                shutil.rmtree(stage_dir, ignore_errors=True)
+                stage_dir = project_dir / f".gh_pages_stage_{secrets.token_hex(4)}"
             stage_dir.mkdir(parents=True, exist_ok=True)
 
             _, pub_nonce = build_static_pwa_bundle(
@@ -626,6 +875,10 @@ def publish_ios_pwa_and_beacon(
                 lan_url=lan_url,
                 host_id=host_id,
                 beacon_branch=clean_branch,
+                static_dir=static_dir,
+                tailscale_url=tailscale_url,
+                named_tunnel_url=named_tunnel_url,
+                host_label=host_label,
             )
 
             def _git(*args: str, timeout: int = 25) -> subprocess.CompletedProcess[str]:
@@ -650,7 +903,16 @@ def publish_ios_pwa_and_beacon(
                 )
             _git("config", "user.name", "Stayy Beacon")
             _git("config", "user.email", "beacon@stayy.local")
-            _git("remote", "add", "_beacon_target", remote_url)
+            rem_res = _git("remote", "add", "_beacon_target", remote_url)
+            if rem_res.returncode != 0:
+                rem_res = _git("remote", "set-url", "_beacon_target", remote_url)
+                if rem_res.returncode != 0:
+                    _record_state("invalid_remote")
+                    return (
+                        False,
+                        "invalid_remote",
+                        f"配置信标远端失败：{(rem_res.stderr or rem_res.stdout).strip()[:120]}",
+                    )
             re_checked = resolve_explicit_beacon_target(
                 stage_dir,
                 beacon_enabled=True,
@@ -663,9 +925,7 @@ def publish_ios_pwa_and_beacon(
             ):
                 _record_state("invalid_remote")
                 return (False, "invalid_remote", "最终 Git push 目标校验未通过（已拦截受保护上游或 rewrite 规则）")
-            add_res = _git(
-                "add",
-                "--",
+            stage_add_paths = [
                 "index.html",
                 ".nojekyll",
                 "sw.js",
@@ -674,7 +934,11 @@ def publish_ios_pwa_and_beacon(
                 "apple-touch-icon.png",
                 "icon-192.png",
                 "icon-512.png",
-            )
+            ]
+            staged_assets_dir = stage_dir / "assets"
+            if staged_assets_dir.is_dir() and any(staged_assets_dir.iterdir()):
+                stage_add_paths.append("assets")
+            add_res = _git("add", "--", *stage_add_paths)
             if add_res.returncode != 0:
                 _record_state("push_failed")
                 return (
@@ -691,12 +955,24 @@ def publish_ios_pwa_and_beacon(
                     "push_failed",
                     f"生成信标提交失败：{(c_res.stderr or c_res.stdout).strip()[:120]}",
                 )
+            rev_res = _git("rev-parse", "HEAD")
+            raw_commit_oid = (rev_res.stdout or "").strip().lower()
+            commit_oid = raw_commit_oid if (rev_res.returncode == 0 and _GIT_HEX_OID_RE.match(raw_commit_oid)) else ""
 
             _record_state("pushing", pub_nonce, pushed=False)
-            p_res = _git("push", "-f", "_beacon_target", f"HEAD:refs/heads/{clean_branch}", timeout=30)
+            push_flags = [lease_arg] if lease_arg else ["-f"]
+            p_res = _git("push", *push_flags, "_beacon_target", f"HEAD:refs/heads/{clean_branch}", timeout=30)
             if p_res.returncode != 0 and sys.platform == "win32":
-                # Transient Windows schannel retry
-                p_res = _git("-c", "http.sslBackend=openssl", "push", "-f", "_beacon_target", f"HEAD:refs/heads/{clean_branch}", timeout=30)
+                # Transient Windows schannel retry preserving the same lease guard
+                p_res = _git(
+                    "-c",
+                    "http.sslBackend=openssl",
+                    "push",
+                    *push_flags,
+                    "_beacon_target",
+                    f"HEAD:refs/heads/{clean_branch}",
+                    timeout=30,
+                )
             if p_res.returncode != 0:
                 _record_state("push_failed", pub_nonce, pushed=False)
                 return (
@@ -707,14 +983,21 @@ def publish_ios_pwa_and_beacon(
 
             if verify_live:
                 ok_live, state_code, detail = verify_published_beacon(
-                    pages_url, access_token, host_id, pub_nonce
+                    pages_url,
+                    access_token,
+                    host_id,
+                    pub_nonce,
+                    allow_post_push_stale_host=True,
                 )
                 if not ok_live:
-                    _record_state(state_code, pub_nonce, pushed=True)
+                    _record_state(state_code, pub_nonce, pushed=True, pushed_oid=commit_oid)
                     return (False, state_code, detail)
 
-            _record_state("verified", pub_nonce, pushed=True)
-            return (True, "verified", pages_url)
+                _record_state("verified", pub_nonce, pushed=True, pushed_oid=commit_oid)
+                return (True, "verified", pages_url)
+
+            _record_state("pushed_unverified", pub_nonce, pushed=True, pushed_oid=commit_oid)
+            return (True, "pushed_unverified", pages_url)
         except Exception as exc:
             _record_state("push_failed")
             return (False, "push_failed", f"同步永久入口异常：{exc}")

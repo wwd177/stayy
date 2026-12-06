@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "git-status-short",
+      "label": "检查 Git 状态摘要",
+      "description": "只读查看当前工作区短格式 Git 变更",
+      "argv": ["git", "status", "--short"],
+      "cwd_rel": "",
+      "timeout_sec": 30
+    },
+    {
+      "id": "pytest-quick",
+      "label": "运行核心单元测试",
+      "description": "在当前工作区运行 pytest 快速回归",
+      "argv": ["python", "-m", "pytest", "-q"],
+      "cwd_rel": "",
+      "timeout_sec": 300
+    }
+  ]
+}

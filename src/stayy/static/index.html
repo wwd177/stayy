@@ -2355,6 +2355,35 @@
     }
     .desk-mode-seg:active { transform: scale(0.96); }
 
+    .desk-monitor-bar {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 2px 2px 6px;
+      margin-bottom: 4px;
+      flex-shrink: 0;
+      scrollbar-width: none;
+    }
+    .desk-monitor-bar::-webkit-scrollbar { display: none; }
+    .desk-mon-chip {
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(18, 22, 30, 0.85);
+      color: #a1a1aa;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .desk-mon-chip.active {
+      background: rgba(16, 163, 127, 0.22);
+      color: #6ee7b7;
+      border-color: rgba(16, 163, 127, 0.72);
+    }
+
     .screen-wrap {
       position: relative;
       width: 100%;
@@ -2769,11 +2798,116 @@
       border-radius: 14px;
       background: #ffffff;
     }
+
+    /* ── UX Polish: SW Update Pill, Upload Progress & Thumbnails, Drag-Over, Streaming Code & Task Lists ── */
+    .sw-update-pill {
+      position: absolute;
+      top: calc(var(--app-y, 0px) + var(--top-safe) + 54px);
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      z-index: 43;
+      display: none;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      background: rgba(16, 24, 22, 0.94);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      color: #a7f3d0;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .sw-update-pill.show {
+      display: inline-flex;
+      transform: translateX(-50%) translateY(0);
+    }
+    .att-badge.uploading {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .att-thumb {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      object-fit: cover;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      cursor: pointer;
+    }
+    .att-prog-bar {
+      width: 48px;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .att-prog-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #34d399);
+      border-radius: 999px;
+      transition: width 0.15s ease-out;
+    }
+    .composer-card.drag-over {
+      border-color: rgba(52, 211, 153, 0.72) !important;
+      box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.22), 0 10px 30px rgba(0, 0, 0, 0.45) !important;
+    }
+    .conv-item.is-loading {
+      opacity: 0.72;
+      background: rgba(255, 255, 255, 0.08);
+    }
+    .conv-item.is-loading .conv-item-title::after {
+      content: ' · 加载中...';
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+    .code-card.is-streaming {
+      border-color: rgba(56, 189, 248, 0.32);
+    }
+    .md-task-item {
+      list-style: none;
+      margin-left: -16px;
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+    }
+    .md-task {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 15px;
+      height: 15px;
+      margin-top: 3px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      background: rgba(255, 255, 255, 0.05);
+      color: transparent;
+    }
+    .md-task.checked {
+      border-color: rgba(16, 163, 127, 0.8);
+      background: rgba(16, 163, 127, 0.24);
+      color: #6ee7b7;
+    }
+    .asst-body h5, .asst-body h6 {
+      margin: 10px 0 4px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #d4d4d8;
+    }
   </style>
 </head>
 <body class="is-home-empty">
   <div class="ios-top-black-guard" aria-hidden="true"></div>
   <div id="toast" class="toast"></div>
+  <button id="swUpdatePill" class="sw-update-pill" type="button">✨ 发现新版本，点击刷新</button>
 
   <!-- Slide-Over Pure Black Sidebar Drawer with Real-Time Finger Tracking -->
   <div id="drawerBackdrop" class="drawer-backdrop"></div>
@@ -3196,6 +3330,8 @@
         <button type="button" class="desk-mode-seg" data-dmode="view" id="deskModeView">👁 缩放预览</button>
       </div>
 
+      <div id="deskMonitorBar" class="desk-monitor-bar" style="display:none" role="tablist" aria-label="切换显示器"></div>
+
       <div id="deskApproveBar" style="display:none;gap:6px;flex-wrap:wrap;margin-bottom:8px;flex-shrink:0"></div>
 
       <div id="screenWrap" class="screen-wrap touch-active" data-no-drawer-pan="1">
@@ -3235,7 +3371,7 @@
 
       <!-- Direct Mobile-to-PC Unicode Text Input Strip (Zero Clipboard Pollution) -->
       <div id="deskTypeBar" class="desk-type-bar">
-        <input id="deskTypeInput" class="token-input" style="padding:8px 11px;font-size:16px" type="text" placeholder="输入中英文/网址/命令直敲到电脑焦点..." />
+        <input id="deskTypeInput" class="token-input" style="padding:8px 11px;font-size:16px" type="text" placeholder="输入文字直敲到当前桌面焦点窗口（发送前请确认焦点窗口）..." />
         <button type="button" id="deskSendTextBtn" class="pill-btn" style="flex-shrink:0">输入</button>
         <button type="button" id="deskSendTextEnterBtn" class="pill-btn" style="background:#fff;color:#09090b;font-weight:600;flex-shrink:0">输入+↵</button>
       </div>
@@ -3316,14 +3452,43 @@
   if ('serviceWorker' in navigator) {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let reloadedForSw = false;
-    const tryApplySwReload = () => {
-      if (!pendingSwReload || reloadedForSw) return;
-      const inp = document.getElementById('msgInput');
-      const hasDraft = Boolean(inp && inp.value && inp.value.trim());
-      if (!hasDraft && document.activeElement !== inp) {
+    const swUpdatePill = document.getElementById('swUpdatePill');
+    if (swUpdatePill) {
+      swUpdatePill.onclick = () => {
         reloadedForSw = true;
         pendingSwReload = false;
         location.reload();
+      };
+    }
+    const canAutoReloadForSw = () => {
+      try {
+        const inp = document.getElementById('msgInput');
+        const hasDraft = Boolean(inp && inp.value && inp.value.trim());
+        const busyStreaming = typeof isStreaming !== 'undefined' && isStreaming;
+        const hasWait = typeof optimisticWaitRowId !== 'undefined' && Boolean(optimisticWaitRowId);
+        const hasLocal = typeof pendingLocalUserIds !== 'undefined' && pendingLocalUserIds.size > 0;
+        const hasAtt = typeof pendingAttachments !== 'undefined' && pendingAttachments.length > 0;
+        const hasUp = typeof activeUploads !== 'undefined' && activeUploads.size > 0;
+        const hasOut = typeof outboundQueue !== 'undefined' && outboundQueue.length > 0;
+        const openModal = ['deskModal', 'canvasModal', 'wsModal', 'wsPickerModal', 'authModal', 'lightbox']
+          .some((id) => {
+            const el = document.getElementById(id);
+            return Boolean(el && el.classList && el.classList.contains('show'));
+          });
+        return !hasDraft && (!inp || document.activeElement !== inp) && !busyStreaming && !hasWait && !hasLocal && !hasAtt && !hasUp && !hasOut && !openModal;
+      } catch (_) {
+        return false;
+      }
+    };
+    const tryApplySwReload = () => {
+      if (!pendingSwReload || reloadedForSw) return;
+      if (canAutoReloadForSw()) {
+        reloadedForSw = true;
+        pendingSwReload = false;
+        if (swUpdatePill) swUpdatePill.classList.remove('show');
+        location.reload();
+      } else if (swUpdatePill) {
+        swUpdatePill.classList.add('show');
       }
     };
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -3442,7 +3607,13 @@
     pendingPairCode = incomingPair;
     history.replaceState({}, '', location.pathname);
   } else if (incomingToken) {
-    try { localStorage.setItem('stayy_token', incomingToken); } catch (_) {}
+    try {
+      const prevTok = localStorage.getItem('stayy_token') || '';
+      if (prevTok && prevTok !== incomingToken) {
+        localStorage.removeItem('stayy_last_tunnel');
+      }
+      localStorage.setItem('stayy_token', incomingToken);
+    } catch (_) {}
     if (isStaticShell && isIOS && !isStandalone) {
       // Store `#key=` strictly in client-side hash fragment (never sent to CDN server logs!)
       const cleanPath = location.pathname.endsWith('/') ? location.pathname : `${location.pathname}/`;
@@ -3719,10 +3890,23 @@
   let activeStreamMsgId = '';
   let liveScreenOn = false;
   let pendingAttachments = [];
+  let slotAttachments = {};
+  const activeUploads = new Map();
+  let pendingNewConvReqId = '';
+  let pendingNewConvTarget = '';
+  let pendingNewConvFromModeSwitch = false;
+  let pendingNewConvTimer = null;
+  let pendingSwitchDraftSlot = '';
+  let pendingSwitchDispatch = null;
+  let pendingSelectConvId = '';
+  let pendingSelectTimer = null;
+  const streamRenderPending = new Set();
+  let streamRenderTimer = null;
   let pingTimer = null;
   let lastRttMs = null;
   let optimisticWaitRowId = null;
   let optimisticWaitClientId = '';
+  const pendingLocalUserIds = new Set();
   let pendingReattachCid = '';
   let activeSlot = '';
   let activeConvId = '';
@@ -3795,18 +3979,28 @@
     if (Array.isArray(rawPins)) pinnedConvIds = new Set(rawPins);
   } catch (_) {}
 
+  function getActiveDraftSlotKey() {
+    if (pendingNewConvReqId && pendingSwitchDraftSlot) return pendingSwitchDraftSlot;
+    return activeSlot || 'default-chat';
+  }
+
   function saveCurrentSlotState() {
-    const key = activeSlot || 'default-chat';
+    const key = getActiveDraftSlotKey();
     slotDrafts[key] = msgInput.value || '';
-    try { localStorage.setItem('stayy_slot_drafts_v1', JSON.stringify(slotDrafts)); } catch (_) {}
-    slotScrollMap.set(key, {
-      top: chatScroll.scrollTop,
-      nearBottom: isNearBottom(160),
-    });
+    slotAttachments[key] = [...pendingAttachments];
+    if (!pendingNewConvReqId) {
+      try { localStorage.setItem('stayy_slot_drafts_v1', JSON.stringify(slotDrafts)); } catch (_) {}
+      slotScrollMap.set(key, {
+        top: chatScroll.scrollTop,
+        nearBottom: isNearBottom(160),
+      });
+    }
   }
 
   function restoreSlotDraft(slotKey) {
-    const key = slotKey || activeSlot || 'default-chat';
+    const key = slotKey || getActiveDraftSlotKey();
+    pendingAttachments = Array.isArray(slotAttachments[key]) ? [...slotAttachments[key]] : [];
+    renderPendingAttachments();
     const saved = Object.prototype.hasOwnProperty.call(slotDrafts, key) ? slotDrafts[key] : '';
     if (document.activeElement !== msgInput || !msgInput.value) {
       msgInput.value = saved;
@@ -4125,15 +4319,22 @@
   }
 
   const mediaTicketCache = new Map();
+  const mediaTicketIssuedAt = new Map();
+  const mediaTicketPendingReqs = new Map();
+  const mediaTicketLastReqAt = new Map();
   function rememberMediaTicket(mediaId, mediaTicket) {
     const mid = String(mediaId || '').trim();
     const t = String(mediaTicket || '').trim();
     if (!mid || !t) return;
     if (mediaTicketCache.has(mid)) mediaTicketCache.delete(mid);
     mediaTicketCache.set(mid, t);
+    mediaTicketIssuedAt.set(mid, Date.now());
     if (mediaTicketCache.size > 500) {
       const firstKey = mediaTicketCache.keys().next().value;
-      if (firstKey !== undefined) mediaTicketCache.delete(firstKey);
+      if (firstKey !== undefined) {
+        mediaTicketCache.delete(firstKey);
+        mediaTicketIssuedAt.delete(firstKey);
+      }
     }
   }
   function collectMessageMediaTickets(item) {
@@ -4159,8 +4360,93 @@
   function mediaUrl(mediaId, mediaTicket = '') {
     const base = `${apiBase}/dl/${encodeURIComponent(mediaId)}`;
     const t = String(mediaTicket || '').trim() || mediaTicketCache.get(String(mediaId || '').trim()) || '';
-    if (t) return `${base}?ticket=${encodeURIComponent(t)}`;
-    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+    return t ? `${base}?ticket=${encodeURIComponent(t)}` : base;
+  }
+
+  function refreshLiveMediaTicketsInDom(onlyMediaId = '') {
+    const filterId = String(onlyMediaId || '').trim();
+    const updateLink = (aEl) => {
+      const mid = String((aEl && aEl.dataset && aEl.dataset.mediaId) || '').trim();
+      if (!mid || (filterId && mid !== filterId)) return;
+      const nextHref = mediaUrl(mid, '');
+      if (nextHref && aEl.getAttribute('href') !== nextHref) {
+        aEl.setAttribute('href', nextHref);
+      }
+    };
+    chatScroll.querySelectorAll('a.file-card[data-media-id]').forEach(updateLink);
+    document.querySelectorAll('a.file-dl-link[data-media-id]').forEach(updateLink);
+
+    const wakeImg = (imgEl) => {
+      const mid = String((imgEl && imgEl.dataset && imgEl.dataset.mediaId) || '').trim();
+      if (!mid || (filterId && mid !== filterId)) return;
+      const isBroken = imgEl.dataset.ticketFailed === '1' || (imgEl.complete && imgEl.naturalWidth === 0);
+      if (!isBroken) return;
+      const nextSrc = mediaUrl(mid, '');
+      if (!nextSrc || imgEl.dataset.lastTriedSrc === nextSrc) return;
+      if (nextSrc === imgEl.getAttribute('src') && nextSrc === imgEl.src) return;
+      imgEl.dataset.ticketFailed = '0';
+      imgEl.dataset.lastTriedSrc = nextSrc;
+      imgEl.src = nextSrc;
+    };
+    chatScroll.querySelectorAll('img.chat-img[data-media-id]').forEach(wakeImg);
+    const lbImg = $('lightboxImg');
+    if (lbImg) wakeImg(lbImg);
+  }
+
+  function requestFreshMediaTicket(mediaId, timeoutMs = 4000) {
+    const mid = String(mediaId || '').trim();
+    if (!mid || !ws || ws.readyState !== 1) return Promise.resolve('');
+    const existing = mediaTicketPendingReqs.get(mid);
+    if (existing) return existing.promise;
+    const reqId = 'mt-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    let resolveFn = null;
+    let timerId = null;
+    const promise = new Promise((resolve) => {
+      resolveFn = (val) => {
+        if (timerId) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        mediaTicketPendingReqs.delete(mid);
+        resolve(String(val || ''));
+      };
+      timerId = setTimeout(() => {
+        const cur = mediaTicketPendingReqs.get(mid);
+        if (cur && cur.resolve === resolveFn) {
+          mediaTicketPendingReqs.delete(mid);
+          resolve('');
+        }
+      }, Math.max(500, timeoutMs));
+    });
+    mediaTicketPendingReqs.set(mid, { reqId, resolve: resolveFn, promise });
+    mediaTicketLastReqAt.set(mid, Date.now());
+    try {
+      ws.send(JSON.stringify({ type: 'request_media_ticket', media_id: mid, req_id: reqId }));
+    } catch (_) {
+      if (resolveFn) resolveFn('');
+    }
+    return promise;
+  }
+
+  function handleMediaLinkClick(linkEl, ev) {
+    const fMid = String((linkEl && linkEl.dataset && linkEl.dataset.mediaId) || '').trim();
+    if (!fMid) return false;
+    const issuedAt = mediaTicketIssuedAt.get(fMid) || 0;
+    const hasTicket = Boolean(mediaTicketCache.get(fMid));
+    const staleOrMissing = !hasTicket || !issuedAt || (Date.now() - issuedAt) > 180000;
+    if (staleOrMissing && ws && ws.readyState === 1 && linkEl.dataset.refreshBypass !== '1') {
+      ev.preventDefault();
+      requestFreshMediaTicket(fMid).then((freshTok) => {
+        const nextHref = mediaUrl(fMid, freshTok);
+        if (nextHref) linkEl.setAttribute('href', nextHref);
+        linkEl.dataset.refreshBypass = '1';
+        try { linkEl.click(); } finally { setTimeout(() => { delete linkEl.dataset.refreshBypass; }, 0); }
+      });
+      return true;
+    }
+    const curHref = mediaUrl(fMid, '');
+    if (curHref) linkEl.setAttribute('href', curHref);
+    return false;
   }
 
   function shortModelName(m) {
@@ -4182,6 +4468,11 @@
   }
 
   function refreshHeaderSubtitle() {
+    if (pendingNewConvReqId) {
+      subInfo.textContent = `正在切换至 ${storeDisplayName(pendingNewConvTarget || getEffectiveTargetEngine())}...`;
+      syncAppChromeState();
+      return;
+    }
     const wsName = subInfo.dataset.wsName || '';
     const mShort = shortModelName(currentModelLabel);
     const rttTag = lastRttMs ? ` · ${lastRttMs}ms` : '';
@@ -4236,6 +4527,7 @@
     // Markdown images pointing to http/https or /dl/ (cross-origin resolves /dl/ via apiBase + media_ticket)
     s = s.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|\/dl\/)[^\s)]+)\)/g, (_, alt, url) => {
       let finalUrl = url;
+      let dataMediaAttr = '';
       if (url.startsWith('/dl/')) {
         const rawTail = url.slice(4);
         const qPos = rawTail.indexOf('?');
@@ -4248,8 +4540,9 @@
         }
         const ticket = (ticketMap && ticketMap.get(decId)) || mediaTicketCache.get(decId) || qTicket || '';
         finalUrl = escapeHtml(mediaUrl(decId, ticket));
+        if (decId) dataMediaAttr = ` data-media-id="${escapeHtml(decId)}"`;
       }
-      const idx = codeSlots.push(`<img class="chat-img" src="${finalUrl}" alt="${alt}" />`) - 1;
+      const idx = codeSlots.push(`<img class="chat-img"${dataMediaAttr} src="${finalUrl}" alt="${alt}" />`) - 1;
       return `\x00C${idx}\x00`;
     });
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
@@ -4258,6 +4551,8 @@
     });
     s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
     s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[^\w*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=[^\w*]|$)/g, '$1<em>$2</em>');
     s = s.replace(/\x00C(\d+)\x00/g, (_, idx) => codeSlots[Number(idx)] || '');
     return s;
   }
@@ -4266,6 +4561,12 @@
     const lines = textBlock.split('\n');
     const out = [];
     let i = 0;
+    const isTableStartAt = (idx) => (
+      idx >= 0
+      && idx + 1 < lines.length
+      && lines[idx].trim().includes('|')
+      && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[idx + 1])
+    );
 
     while (i < lines.length) {
       const loopStart = i;
@@ -4279,7 +4580,7 @@
         continue;
       }
 
-      const hm = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      const hm = trimmed.match(/^(#{1,6})\s+(.+)$/);
       if (hm) {
         const lvl = hm[1].length;
         out.push(`<h${lvl}>${formatInlineMarkdown(escapeHtml(hm[2]), ticketMap)}</h${lvl}>`);
@@ -4287,7 +4588,7 @@
         continue;
       }
 
-      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      if (isTableStartAt(i)) {
         const parseCells = (rowStr) => rowStr.trim().replace(/^\||\|$/g, '').split('|').map((c) => formatInlineMarkdown(escapeHtml(c.trim()), ticketMap));
         const headers = parseCells(rawLine);
         i += 2;
@@ -4316,7 +4617,15 @@
       if (/^\s*[-*•]\s+/.test(rawLine)) {
         const items = [];
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-          items.push(`<li>${formatInlineMarkdown(escapeHtml(lines[i].replace(/^\s*[-*•]\s+/, '')), ticketMap)}</li>`);
+          const itemRaw = lines[i].replace(/^\s*[-*•]\s+/, '');
+          const tm = itemRaw.match(/^\[([ xX])\]\s+(.*)$/);
+          if (tm) {
+            const done = tm[1].toLowerCase() === 'x';
+            const box = `<span class="md-task${done ? ' checked' : ''}">${done ? '✓' : ''}</span>`;
+            items.push(`<li class="md-task-item">${box}<span>${formatInlineMarkdown(escapeHtml(tm[2]), ticketMap)}</span></li>`);
+          } else {
+            items.push(`<li>${formatInlineMarkdown(escapeHtml(itemRaw), ticketMap)}</li>`);
+          }
           i++;
         }
         out.push(`<ul>${items.join('')}</ul>`);
@@ -4337,7 +4646,8 @@
       while (
         i < lines.length &&
         lines[i].trim() &&
-        !/^(#{1,4}\s+|-{3,}$|\*{3,}$|\s*[-*•]\s+|\s*\d+\.\s+|\s*(?:>|&gt;))/.test(lines[i])
+        !/^(#{1,6}\s+|-{3,}$|\*{3,}$|\s*[-*•]\s+|\s*\d+\.\s+|\s*(?:>|&gt;))/.test(lines[i]) &&
+        !isTableStartAt(i)
       ) {
         pLines.push(formatInlineMarkdown(escapeHtml(lines[i]), ticketMap));
         i++;
@@ -4405,33 +4715,53 @@
     $('canvasModal').classList.add('show');
   }
 
+  function buildCodeCardHtml(innerRaw, isStreamingOpen = false) {
+    const lines = String(innerRaw || '').split('\n');
+    let lang = 'code';
+    if (lines.length > 1 && /^[a-zA-Z0-9_.+#-]+$/.test(lines[0].trim())) {
+      lang = lines.shift().trim();
+    } else if (lines.length > 1 && !lines[0].trim()) {
+      lines.shift();
+    } else if (isStreamingOpen && lines.length === 1 && /^[a-zA-Z0-9_.+#-]+$/.test(lines[0].trim())) {
+      lang = lines.shift().trim();
+    }
+    const trimmedCode = isStreamingOpen ? lines.join('\n').replace(/^\n+/, '') : lines.join('\n').trim();
+    const lineCount = trimmedCode ? trimmedCode.split('\n').length : 0;
+    const code = escapeHtml(trimmedCode);
+    const isLong = !isStreamingOpen && lineCount > 24;
+    const canPrev = !isStreamingOpen && isPreviewableMarkup(lang, trimmedCode);
+    const prevBtnHtml = canPrev
+      ? '<button type="button" class="copy-code-btn preview-canvas-btn" style="margin-right:6px;color:#6ee7b7">👁 预览</button>'
+      : '';
+    const expandHtml = isLong
+      ? `<button type="button" class="code-expand-bar" data-lines="${lineCount}">展开全部代码（共 ${lineCount} 行）▾</button>`
+      : '';
+    const hdrSub = isStreamingOpen ? ' · 生成中...' : (lineCount > 4 ? ' · ' + lineCount + ' 行' : '');
+    return `<div class="code-card${isLong ? ' collapsed' : ''}${isStreamingOpen ? ' is-streaming' : ''}"><div class="code-hdr"><span>${escapeHtml(lang)}${hdrSub}</span><div>${prevBtnHtml}<button type="button" class="copy-code-btn">复制代码</button></div></div><pre><code>${code}</code></pre>${expandHtml}</div>`;
+  }
+
   function renderRichText(raw, ticketMap = null) {
     if (!raw) return '';
     const parts = String(raw).split(/(```[\s\S]*?```)/g);
-    return parts.map((part) => {
-      if (part.startsWith('```') && part.endsWith('```')) {
-        const lines = part.slice(3, -3).split('\n');
-        let lang = 'code';
-        if (lines.length > 1 && /^[a-zA-Z0-9_+-]+$/.test(lines[0].trim())) {
-          lang = lines.shift().trim();
-        } else if (lines.length > 1 && !lines[0].trim()) {
-          lines.shift();
-        }
-        const trimmedCode = lines.join('\n').trim();
-        const lineCount = trimmedCode ? trimmedCode.split('\n').length : 0;
-        const code = escapeHtml(trimmedCode);
-        const isLong = lineCount > 24;
-        const canPrev = isPreviewableMarkup(lang, trimmedCode);
-        const prevBtnHtml = canPrev
-          ? '<button type="button" class="copy-code-btn preview-canvas-btn" style="margin-right:6px;color:#6ee7b7">👁 预览</button>'
-          : '';
-        const expandHtml = isLong
-          ? `<button type="button" class="code-expand-bar" data-lines="${lineCount}">展开全部代码（共 ${lineCount} 行）▾</button>`
-          : '';
-        return `<div class="code-card${isLong ? ' collapsed' : ''}"><div class="code-hdr"><span>${escapeHtml(lang)}${lineCount > 4 ? ' · ' + lineCount + ' 行' : ''}</span><div>${prevBtnHtml}<button type="button" class="copy-code-btn">复制代码</button></div></div><pre><code>${code}</code></pre>${expandHtml}</div>`;
+    const htmlParts = [];
+    for (let idx = 0; idx < parts.length; idx++) {
+      const part = parts[idx];
+      if (part.startsWith('```') && part.endsWith('```') && part.length >= 6) {
+        htmlParts.push(buildCodeCardHtml(part.slice(3, -3), false));
+        continue;
       }
-      return renderMarkdownBlocks(part, ticketMap);
-    }).join('');
+      if (idx === parts.length - 1) {
+        const openIdx = part.indexOf('```');
+        if (openIdx >= 0) {
+          const prefix = part.slice(0, openIdx);
+          if (prefix) htmlParts.push(renderMarkdownBlocks(prefix, ticketMap));
+          htmlParts.push(buildCodeCardHtml(part.slice(openIdx + 3), true));
+          continue;
+        }
+      }
+      htmlParts.push(renderMarkdownBlocks(part, ticketMap));
+    }
+    return htmlParts.join('');
   }
 
   chatScroll.addEventListener('click', (e) => {
@@ -4466,9 +4796,14 @@
       }
       return;
     }
+    const fileCard = e.target.closest('a.file-card[data-media-id]');
+    if (fileCard && handleMediaLinkClick(fileCard, e)) {
+      return;
+    }
     const zoomImg = e.target.closest('.chat-img');
     if (zoomImg && zoomImg.src) {
-      openLightbox(zoomImg.src);
+      const zMid = String((zoomImg.dataset && zoomImg.dataset.mediaId) || '').trim();
+      openLightbox(zMid ? mediaUrl(zMid, '') : zoomImg.src, zMid);
       return;
     }
     const codeBtn = e.target.closest('.copy-code-btn:not(.preview-canvas-btn)');
@@ -4745,6 +5080,7 @@
           showToast('请通过 3.2× 放大镜看屏确认「' + (cur.action.label || '待审批操作') + '」');
         } else if (cur.kind === 'conv' && cur.conv) {
           if (!ws || ws.readyState !== 1) return showToast('正在连接电脑...');
+          markConversationLoading(cur.conv.conversation_id);
           saveCurrentSlotState();
           ws.send(JSON.stringify({
             type: 'select_conversation',
@@ -4868,6 +5204,99 @@
     refreshSendBtnVisual();
   }
 
+  let renderedHistoryConvKey = '';
+  let renderedHistoryHasMore = false;
+  let renderedHistoryOrder = [];
+  const renderedMsgSigs = new Map();
+
+  function resetRenderedHistoryState() {
+    renderedIds.clear();
+    streamBuffers.clear();
+    rawMessageTexts.clear();
+    pendingLocalUserIds.clear();
+    renderedHistoryOrder = [];
+    renderedMsgSigs.clear();
+    renderedHistoryConvKey = '';
+    renderedHistoryHasMore = false;
+  }
+
+  function cacheHistoryMediaTickets(item) {
+    if (!item || typeof item !== 'object') return;
+    ['attachments', 'images', 'files'].forEach((k) => {
+      const arr = item[k];
+      if (!Array.isArray(arr)) return;
+      arr.forEach((sub) => {
+        if (sub && typeof sub === 'object' && sub.media_id && sub.media_ticket) {
+          rememberMediaTicket(sub.media_id, sub.media_ticket);
+        }
+      });
+    });
+  }
+
+  function computeHistoryItemSig(item) {
+    if (!item || typeof item !== 'object') return '';
+    const normMediaList = (arr) => (Array.isArray(arr) ? arr : []).map((sub) => (
+      sub && typeof sub === 'object'
+        ? [
+            String(sub.media_id || ''),
+            String(sub.name || ''),
+            Number(sub.size || 0),
+            Boolean(sub.is_image),
+          ]
+        : String(sub || '')
+    ));
+    return JSON.stringify([
+      String(item.id || ''),
+      String(item.role || ''),
+      String(item.text || ''),
+      String(item.model || ''),
+      Number(item.duration_sec || 0),
+      Array.isArray(item.steps) ? item.steps.map((s) => String(s || '')) : [],
+      normMediaList(item.attachments),
+      normMediaList(item.images),
+      normMediaList(item.files),
+    ]);
+  }
+
+  function attachImgTicketRetry(img, mediaId) {
+    const mid = String(mediaId || '').trim();
+    if (!img || !mid) return;
+    img.dataset.mediaId = mid;
+    if (img.dataset.ticketRetryBound === '1') return;
+    img.dataset.ticketRetryBound = '1';
+    img.addEventListener('load', () => {
+      img.dataset.ticketFailed = '0';
+    });
+    img.addEventListener('error', () => {
+      img.dataset.ticketFailed = '1';
+      const curAttr = img.getAttribute('src') || '';
+      const nextSrc = mediaUrl(mid, '');
+      if (
+        nextSrc
+        && nextSrc !== img.dataset.lastTriedSrc
+        && nextSrc !== curAttr
+        && nextSrc !== img.src
+      ) {
+        img.dataset.ticketFailed = '0';
+        img.dataset.lastTriedSrc = nextSrc;
+        img.src = nextSrc;
+        return;
+      }
+      const lastReq = mediaTicketLastReqAt.get(mid) || 0;
+      if (ws && ws.readyState === 1 && (Date.now() - lastReq) >= 8000) {
+        requestFreshMediaTicket(mid).then((freshTok) => {
+          if (!freshTok) return;
+          const freshSrc = mediaUrl(mid, freshTok);
+          if (freshSrc && freshSrc !== img.dataset.lastTriedSrc && freshSrc !== img.getAttribute('src')) {
+            img.dataset.ticketFailed = '0';
+            img.dataset.lastTriedSrc = freshSrc;
+            img.src = freshSrc;
+          }
+        });
+      }
+    });
+  }
+
   function appendUserBubble(item, autoScroll = true, initialReceipt = '') {
     const uid = String(item.id || ('u-hist-' + Math.random().toString(36).slice(2, 8)));
     if (renderedIds.has(uid)) return;
@@ -4876,6 +5305,7 @@
     hideHero();
     const row = document.createElement('div');
     row.className = 'msg-row user';
+    row.id = 'row-' + uid;
     if (item.attachments && item.attachments.length) {
       const grid = document.createElement('div');
       grid.className = 'media-grid';
@@ -4886,10 +5316,12 @@
           const img = document.createElement('img');
           img.className = 'chat-img';
           img.src = mediaUrl(a.media_id, a.media_ticket || '');
+          attachImgTicketRetry(img, a.media_id);
           grid.appendChild(img);
         } else if (a.media_id) {
           const link = document.createElement('a');
           link.className = 'file-card';
+          link.dataset.mediaId = String(a.media_id);
           link.href = mediaUrl(a.media_id, a.media_ticket || '');
           link.textContent = '📎 ' + (a.name || '附件');
           grid.appendChild(link);
@@ -5048,8 +5480,11 @@
     const orig = document.getElementById('orig-' + item.id);
     const ticketMap = collectMessageMediaTickets(item);
     bub.innerHTML = renderRichText(item.text || '', ticketMap);
-    if (orig && item.model) {
-      orig.textContent = shortModelName(item.model);
+    bub.querySelectorAll('img.chat-img[data-media-id]').forEach((imEl) => {
+      attachImgTicketRetry(imEl, imEl.dataset.mediaId);
+    });
+    if (orig) {
+      orig.textContent = item.model ? shortModelName(item.model) : '';
     }
 
     if (item.images && item.images.length) {
@@ -5060,6 +5495,7 @@
         img.className = 'chat-img';
         img.src = mediaUrl(im.media_id, im.media_ticket || ticketMap.get(im.media_id) || '');
         img.alt = im.name || '截图';
+        attachImgTicketRetry(img, im.media_id);
         grid.appendChild(img);
       });
       bub.appendChild(grid);
@@ -5068,6 +5504,7 @@
       item.files.forEach((f) => {
         const a = document.createElement('a');
         a.className = 'file-card';
+        if (f.media_id) a.dataset.mediaId = String(f.media_id);
         a.href = mediaUrl(f.media_id, f.media_ticket || ticketMap.get(f.media_id) || '');
         a.download = f.name || '';
         const kb = f.size ? ` (${(f.size / 1024).toFixed(1)} KB)` : '';
@@ -5075,21 +5512,143 @@
         bub.appendChild(a);
       });
     }
-    if (act && item.text) act.style.display = 'flex';
+    if (act) act.style.display = item.text ? 'flex' : 'none';
     if (autoScroll) scrollToBottom();
   }
 
-  function renderHistoryBatch(hist, preserveScroll = false) {
+  function renderHistoryBatch(hist, preserveScroll = false, allowDestructiveRebuild = true) {
     const wasNearBottom = isNearBottom(180);
     const prevScrollHeight = chatScroll.scrollHeight;
     const prevScrollTop = chatScroll.scrollTop;
-    chatScroll.innerHTML = '';
-    renderedIds.clear();
-    streamBuffers.clear();
-    rawMessageTexts.clear();
-    if (!hist || !hist.length) return;
+    if (!hist || !hist.length) {
+      if (!allowDestructiveRebuild) return;
+      chatScroll.innerHTML = '';
+      resetRenderedHistoryState();
+      return;
+    }
 
-    if (hasMoreHistory && activeConvId) {
+    const seenIds = new Set();
+    const normItems = hist.map((h, idx) => {
+      cacheHistoryMediaTickets(h);
+      const rawId = (h && h.id) ? String(h.id) : ('hist-idx-' + idx + '-' + String((h && h.role) || 'msg'));
+      let nid = rawId;
+      if (seenIds.has(nid)) {
+        nid = `${rawId}#${idx}`;
+        let dupSeq = 2;
+        while (seenIds.has(nid)) {
+          nid = `${rawId}#${idx}_${dupSeq++}`;
+        }
+      }
+      seenIds.add(nid);
+      const obj = (h && h.id === nid) ? h : Object.assign({}, h || {}, { id: nid });
+      return { id: nid, obj, sig: computeHistoryItemSig(obj) };
+    });
+    refreshLiveMediaTicketsInDom();
+
+    const convKey = `${activeSlot || ''}|${activeConvStore || ''}|${activeConvId || ''}`;
+    const wantMore = Boolean(hasMoreHistory && activeConvId);
+    const prevLen = renderedHistoryOrder.length;
+    const domRows = Array.from(chatScroll.children).filter(
+      (el) => el && el.classList && el.classList.contains('msg-row')
+    );
+    let canIncremental = Boolean(
+      preserveScroll
+      && activeConvId
+      && convKey === renderedHistoryConvKey
+      && wantMore === renderedHistoryHasMore
+      && prevLen > 0
+      && domRows.length === prevLen
+      && normItems.length >= prevLen
+      && !optimisticWaitRowId
+    );
+    if (canIncremental) {
+      for (let i = 0; i < prevLen; i++) {
+        const expId = renderedHistoryOrder[i];
+        const rowEl = domRows[i];
+        if (normItems[i].id !== expId || !rowEl || rowEl.id !== ('row-' + expId)) {
+          canIncremental = false;
+          break;
+        }
+      }
+    }
+    if (canIncremental) {
+      const lastPrevRow = domRows[prevLen - 1];
+      if (!lastPrevRow || chatScroll.lastElementChild !== lastPrevRow) {
+        canIncremental = false;
+      }
+    }
+
+    if (canIncremental) {
+      let anchorRowId = '';
+      let anchorOffset = 0;
+      if (!wasNearBottom) {
+        for (const r of domRows) {
+          if (r && (r.offsetTop + r.offsetHeight) >= prevScrollTop) {
+            anchorRowId = r.id;
+            anchorOffset = prevScrollTop - r.offsetTop;
+            break;
+          }
+        }
+      }
+      const moreBtn = chatScroll.querySelector('.load-more-btn');
+      if (moreBtn) {
+        moreBtn.textContent = `加载更早消息（共约 ${totalConvMessages} 条）`;
+      }
+      let anyChanged = false;
+      for (let i = 0; i < normItems.length; i++) {
+        const entry = normItems[i];
+        if (i < prevLen) {
+          if (renderedMsgSigs.get(entry.id) === entry.sig) continue;
+          anyChanged = true;
+          if (entry.obj.role === 'user') {
+            const oldRow = document.getElementById('row-' + entry.id);
+            const nextSib = oldRow ? oldRow.nextSibling : null;
+            if (oldRow) oldRow.remove();
+            renderedIds.delete(entry.id);
+            appendUserBubble(entry.obj, false);
+            const newRow = document.getElementById('row-' + entry.id);
+            if (nextSib && newRow && newRow.parentNode === chatScroll) {
+              chatScroll.insertBefore(newRow, nextSib);
+            }
+          } else {
+            finalizeAssistantBubble(entry.obj, false);
+          }
+          renderedMsgSigs.set(entry.id, entry.sig);
+        } else {
+          anyChanged = true;
+          if (entry.obj.role === 'user') appendUserBubble(entry.obj, false);
+          else finalizeAssistantBubble(entry.obj, false);
+          renderedHistoryOrder.push(entry.id);
+          renderedMsgSigs.set(entry.id, entry.sig);
+        }
+      }
+      if (anyChanged && wasNearBottom) {
+        scrollToBottom(true);
+      } else if (anyChanged && anchorRowId) {
+        const aEl = document.getElementById(anchorRowId);
+        if (aEl && aEl.parentNode === chatScroll) {
+          chatScroll.scrollTop = Math.max(0, aEl.offsetTop + anchorOffset);
+        } else {
+          chatScroll.scrollTop = prevScrollTop;
+        }
+        updateJumpButton();
+      } else {
+        chatScroll.scrollTop = prevScrollTop;
+        updateJumpButton();
+      }
+      return;
+    }
+
+    if (!allowDestructiveRebuild) {
+      return;
+    }
+
+    chatScroll.innerHTML = '';
+    resetRenderedHistoryState();
+    renderedHistoryConvKey = activeConvId ? convKey : '';
+    renderedHistoryHasMore = wantMore;
+
+    if (wantMore) {
       const bar = document.createElement('div');
       bar.className = 'load-more-bar';
       const btn = document.createElement('button');
@@ -5111,9 +5670,11 @@
       chatScroll.appendChild(bar);
     }
 
-    hist.forEach((h) => {
-      if (h.role === 'user') appendUserBubble(h, false);
-      else finalizeAssistantBubble(h, false);
+    normItems.forEach((entry) => {
+      if (entry.obj.role === 'user') appendUserBubble(entry.obj, false);
+      else finalizeAssistantBubble(entry.obj, false);
+      renderedHistoryOrder.push(entry.id);
+      renderedMsgSigs.set(entry.id, entry.sig);
     });
 
     if (!preserveScroll || wasNearBottom) {
@@ -5123,6 +5684,31 @@
       chatScroll.scrollTop = Math.max(0, prevScrollTop + (deltaH > 0 ? deltaH : 0));
       updateJumpButton();
     }
+  }
+
+  function clearConversationLoading() {
+    pendingSelectConvId = '';
+    if (pendingSelectTimer) {
+      clearTimeout(pendingSelectTimer);
+      pendingSelectTimer = null;
+    }
+    document.querySelectorAll('.conv-item.is-loading').forEach((el) => el.classList.remove('is-loading'));
+  }
+
+  function markConversationLoading(cid) {
+    clearConversationLoading();
+    const targetCid = String(cid || '');
+    pendingSelectConvId = targetCid;
+    if (targetCid) {
+      document.querySelectorAll('.conv-item').forEach((el) => {
+        if (el.dataset && el.dataset.cid === targetCid) el.classList.add('is-loading');
+      });
+    }
+    if (subInfo) subInfo.textContent = '正在加载对话...';
+    pendingSelectTimer = setTimeout(() => {
+      clearConversationLoading();
+      refreshHeaderSubtitle();
+    }, 8000);
   }
 
   function restoreInflightStream(inf) {
@@ -5139,11 +5725,56 @@
     if (bub) {
       if (curText) {
         bub.innerHTML = renderRichText(curText) + '<span class="gpt-dot"></span>';
+        bub.querySelectorAll('img.chat-img[data-media-id]').forEach((imEl) => {
+          attachImgTicketRetry(imEl, imEl.dataset.mediaId);
+        });
       } else {
         bub.innerHTML = '<span class="gpt-dot"></span>';
       }
     }
     scrollToBottom(true);
+  }
+
+  function flushStreamRender(msgId) {
+    streamRenderPending.delete(msgId);
+    const cur = streamBuffers.get(msgId);
+    if (typeof cur !== 'string') return;
+    const bub = document.getElementById('bub-' + msgId);
+    if (!bub) return;
+    const expandedIdxs = new Set();
+    bub.querySelectorAll('.code-card').forEach((card, idx) => {
+      if (card.querySelector('.code-expand-bar') && !card.classList.contains('collapsed')) {
+        expandedIdxs.add(idx);
+      }
+    });
+    bub.innerHTML = renderRichText(cur) + '<span class="gpt-dot"></span>';
+    if (expandedIdxs.size > 0) {
+      const nextCards = bub.querySelectorAll('.code-card');
+      expandedIdxs.forEach((idx) => {
+        const c = nextCards[idx];
+        if (!c) return;
+        c.classList.remove('collapsed');
+        const eb = c.querySelector('.code-expand-bar');
+        if (eb) eb.textContent = '收起长代码 ▴';
+      });
+    }
+    bub.querySelectorAll('img.chat-img[data-media-id]').forEach((imEl) => {
+      attachImgTicketRetry(imEl, imEl.dataset.mediaId);
+    });
+    scrollToBottom(false, true);
+  }
+
+  function scheduleStreamRender(msgId) {
+    if (!msgId) return;
+    streamRenderPending.add(msgId);
+    if (streamRenderTimer) return;
+    streamRenderTimer = setTimeout(() => {
+      streamRenderTimer = null;
+      requestAnimationFrame(() => {
+        const ids = Array.from(streamRenderPending);
+        ids.forEach((id) => flushStreamRender(id));
+      });
+    }, 42);
   }
 
   function clearPongWatchdog() {
@@ -5575,9 +6206,7 @@
         backendStatus = data.backend_status || null;
         agentCatalog = Array.isArray(data.agents) ? data.agents : [];
         renderWsPickerTargets();
-        if (Number.isFinite(Number(data.nav_seq))) {
-          lastAppliedNavSeq = Math.max(lastAppliedNavSeq, Number(data.nav_seq));
-        }
+        lastAppliedNavSeq = Number.isFinite(Number(data.nav_seq)) ? Number(data.nav_seq) : 0;
         const prevCid = activeConvId;
         const prevStore = activeConvStore;
         let remembered = null;
@@ -5623,9 +6252,7 @@
           }
         } else if (!data.inflight) {
           chatScroll.innerHTML = buildHeroHtml();
-          renderedIds.clear();
-          streamBuffers.clear();
-          rawMessageTexts.clear();
+          resetRenderedHistoryState();
           renderHeroDeck();
         }
         if (data.inflight) {
@@ -5648,10 +6275,24 @@
         }
       } else if (data.type === 'slots_overview') {
         applySlotsOverview(data);
+      } else if (data.type === 'media_ticket_refreshed') {
+        const rMid = String(data.media_id || '').trim();
+        const rTok = String(data.media_ticket || '').trim();
+        if (data.ok && rMid && rTok) {
+          rememberMediaTicket(rMid, rTok);
+          refreshLiveMediaTicketsInDom(rMid);
+        }
+        const pend = mediaTicketPendingReqs.get(rMid);
+        if (pend && (!data.req_id || pend.reqId === data.req_id)) {
+          pend.resolve(data.ok ? rTok : '');
+        }
       } else if (data.type === 'chat_ack') {
-        if (data.stage === 'duplicate_ignored' && data.client_id && data.client_id === optimisticWaitClientId) {
-          clearOptimisticPlaceholder();
-          if (!activeStreamMsgId) setStreamingState(false);
+        if (data.stage === 'duplicate_ignored' && data.client_id) {
+          pendingLocalUserIds.delete(data.client_id);
+          if (data.client_id === optimisticWaitClientId) {
+            clearOptimisticPlaceholder();
+            if (!activeStreamMsgId) setStreamingState(false);
+          }
         }
         const rcptEl = document.getElementById('rcpt-' + data.client_id);
         if (rcptEl && data.label) {
@@ -5696,11 +6337,15 @@
         renderMoreBentoGrid();
         syncAppChromeState();
       } else if (data.type === 'conversation_loaded') {
+        clearConversationLoading();
         pendingReattachCid = '';
         const msgNav = Number(data.nav_seq);
         if (Number.isFinite(msgNav) && msgNav < lastAppliedNavSeq) return;
         if (Number.isFinite(msgNav) && msgNav > lastAppliedNavSeq) lastAppliedNavSeq = msgNav;
-        if (!data.silent) setMainView('home');
+        if (!data.silent) {
+          clearPendingNewConversation();
+          setMainView('home');
+        }
         const switchingSlot = !data.silent && data.slot && data.slot !== activeSlot;
         activeSlot = data.slot || activeSlot;
         activeConvId = data.conversation_id || '';
@@ -5714,16 +6359,40 @@
         totalConvMessages = Number(data.total_messages || 0);
         activeConvTitle = data.title || '';
         if (data.workspace) subInfo.dataset.wsName = data.workspace.split(/[\\/]/).pop() || '';
-        setStreamingState(Boolean(data.busy));
-        if (data.slots_overview) applySlotsOverview(data.slots_overview);
-        if (switchingSlot) restoreSlotDraft(activeSlot);
         const hist = data.history || [];
         const savedScroll = slotScrollMap.get(activeSlot);
-        if (!hist.length && !data.inflight) {
+        const hasLocalUnsettled = Boolean(
+          optimisticWaitRowId
+          || isStreaming
+          || activeStreamMsgId
+          || outboundQueue.length > 0
+          || pendingLocalUserIds.size > 0
+        );
+        const canSettleLocal = Boolean(
+          !optimisticWaitRowId
+          && !isStreaming
+          && !activeStreamMsgId
+          && !data.busy
+          && !data.inflight
+          && outboundQueue.length === 0
+          && pendingLocalUserIds.size > 0
+          && Array.isArray(hist)
+          && hist.length >= renderedHistoryOrder.length + pendingLocalUserIds.size
+        );
+        const preserveUnsettled = Boolean(data.silent && hasLocalUnsettled && !canSettleLocal);
+        if (!data.silent || canSettleLocal) {
+          pendingLocalUserIds.clear();
+        }
+        setStreamingState(preserveUnsettled ? Boolean(data.busy || isStreaming || optimisticWaitRowId) : Boolean(data.busy));
+        if (data.slots_overview) applySlotsOverview(data.slots_overview);
+        if (switchingSlot) restoreSlotDraft(activeSlot);
+        if (preserveUnsettled) {
+          if (hist.length) {
+            renderHistoryBatch(hist, true, false);
+          }
+        } else if (!hist.length && !data.inflight) {
           chatScroll.innerHTML = buildHeroHtml();
-          renderedIds.clear();
-          streamBuffers.clear();
-          rawMessageTexts.clear();
+          resetRenderedHistoryState();
           renderHeroDeck();
         } else {
           renderHistoryBatch(hist, Boolean(data.silent) || Boolean(savedScroll && !savedScroll.nearBottom));
@@ -5749,6 +6418,19 @@
           }
         }
       } else if (data.type === 'clear_history') {
+        if (pendingNewConvReqId && data.req_id && data.req_id !== pendingNewConvReqId) {
+          return;
+        }
+        const wasPendingReq = pendingNewConvReqId;
+        const pendingDraftKey = pendingSwitchDraftSlot;
+        const pendingDispatch = pendingSwitchDispatch;
+        const wasModeSwitch = pendingNewConvFromModeSwitch;
+        const typedDraftDuringSwitch = wasPendingReq ? (msgInput.value || '') : '';
+        const typedAttsDuringSwitch = wasPendingReq ? [...pendingAttachments] : [];
+        const bgSlotAtts = (pendingDraftKey && Array.isArray(slotAttachments[pendingDraftKey])) ? [...slotAttachments[pendingDraftKey]] : [];
+        clearPendingNewConversation();
+
+        clearConversationLoading();
         const keepAsst = Boolean(data.keep_view && currentMainView === 'assistant');
         if (!keepAsst) setMainView('home');
         if (data.slot) activeSlot = data.slot;
@@ -5770,6 +6452,20 @@
           msgInput.value = matchedBranchDraft;
           msgInput.dispatchEvent(new Event('input'));
           msgInput.focus();
+        } else if (wasPendingReq) {
+          const sk = activeSlot || 'default-chat';
+          const mergedAtts = [];
+          const seenAttKeys = new Set();
+          for (const a of [...typedAttsDuringSwitch, ...bgSlotAtts]) {
+            if (!a || typeof a !== 'object') continue;
+            const k = a.media_id ? ('id:' + a.media_id) : ('meta:' + (a.name || '') + ':' + (a.size || 0));
+            if (seenAttKeys.has(k)) continue;
+            seenAttKeys.add(k);
+            mergedAtts.push(a);
+          }
+          if (typedDraftDuringSwitch) slotDrafts[sk] = typedDraftDuringSwitch;
+          if (mergedAtts.length > 0) slotAttachments[sk] = mergedAtts;
+          restoreSlotDraft(activeSlot);
         } else {
           restoreSlotDraft(activeSlot);
         }
@@ -5779,13 +6475,17 @@
           clearInChatSearchHighlights();
         }
         chatScroll.innerHTML = buildHeroHtml();
-        renderedIds.clear();
-        streamBuffers.clear();
-        rawMessageTexts.clear();
+        resetRenderedHistoryState();
         renderHeroDeck();
         if (keepAsst) renderAssistantHub();
         refreshHeaderSubtitle();
         closeDrawer();
+        if (wasModeSwitch) {
+          showToast(`✦ 已切换至 ${storeDisplayName(activeConvStore || newChatTarget || 'ide')}`);
+        }
+        if (pendingDispatch && (!data.req_id || pendingDispatch.reqId === data.req_id)) {
+          sendChat(pendingDispatch.overrideText);
+        }
       } else if (data.type === 'workspace_state') {
         latestWsData = data;
         renderWsInspector();
@@ -5812,11 +6512,13 @@
         updateThoughtAccordion(data.msg_id, data.steps || [], data.status || '');
       } else if (data.type === 'stream_reset') {
         if (!isForActiveSlot(data)) return;
+        streamRenderPending.delete(data.msg_id);
         streamBuffers.set(data.msg_id, '');
         const bub = document.getElementById('bub-' + data.msg_id);
         if (bub) bub.innerHTML = '<span class="gpt-dot"></span>';
       } else if (data.type === 'stream_abandon') {
         if (!isForActiveSlot(data)) return;
+        streamRenderPending.delete(data.msg_id);
         const abRow = document.getElementById('row-' + data.msg_id);
         if (abRow) abRow.remove();
         renderedIds.delete(data.msg_id);
@@ -5836,9 +6538,7 @@
         streamBuffers.set(data.msg_id, cur);
         rawMessageTexts.set(data.msg_id, cur);
         ensureAssistantRow(data.msg_id);
-        const bub = document.getElementById('bub-' + data.msg_id);
-        if (bub) bub.innerHTML = renderRichText(cur) + '<span class="gpt-dot"></span>';
-        scrollToBottom(false, true);
+        scheduleStreamRender(data.msg_id);
       } else if (data.type === 'stream_end') {
         if (data.slots_overview) applySlotsOverview(data.slots_overview);
         if (!isForActiveSlot(data)) return;
@@ -5846,14 +6546,39 @@
         if (!data.keep_busy) {
           setStreamingState(false);
         }
+        streamRenderPending.delete(data.item.id);
         streamBuffers.delete(data.item.id);
         finalizeAssistantBubble(data.item, false);
         scrollToBottom(false, true);
         if (!data.keep_busy) {
           notifyReplyFinished(data.item.text || '');
         }
+      } else if (data.type === 'desktop_monitors') {
+        if (Array.isArray(data.monitors)) deskMonitors = data.monitors;
+        if (typeof data.topology_sig === 'string') deskTopologySig = data.topology_sig;
+        renderDeskMonitorBar();
       } else if (data.type === 'desktop_frame') {
         if (data.media_id && data.media_ticket) rememberMediaTicket(data.media_id, data.media_ticket);
+        if (Array.isArray(data.monitors)) deskMonitors = data.monitors;
+        if (typeof data.topology_sig === 'string') deskTopologySig = data.topology_sig;
+        const incomingMid = String(data.monitor_id || 'all');
+        if (data.fallback_used) {
+          deskActiveMonitorId = incomingMid;
+          deskAwaitingSwitch = false;
+          showToast('目标显示器已断开，已切回全部屏幕，请核对画面后再点按');
+        } else if (deskAwaitingSwitch) {
+          if (incomingMid !== String(deskActiveMonitorId || 'all')) {
+            return;
+          }
+          deskAwaitingSwitch = false;
+        }
+        deskActiveMonitorId = incomingMid;
+        if (typeof data.monitor_device === 'string') deskActiveMonitorDevice = data.monitor_device;
+        if (typeof data.monitor_rect_sig === 'string') deskActiveMonitorRectSig = data.monitor_rect_sig;
+        renderDeskMonitorBar();
+
+        const frameEpoch = deskSwitchEpoch;
+        deskFrameReady = false;
         const mUrl = mediaUrl(data.media_id, data.media_ticket || '');
         const sep = mUrl.includes('?') ? '&' : '?';
         const u = mUrl + sep + '_t=' + data.ts;
@@ -5866,10 +6591,29 @@
             deskCursorRatioY = Math.max(0, Math.min(1, Number(data.cursor.y_ratio)));
           }
         }
+        let deskImgRetried = false;
         dImg.onload = () => {
+          if (frameEpoch === deskSwitchEpoch && !deskAwaitingSwitch) {
+            deskFrameReady = true;
+          }
           syncDeskVisualOverlays();
           if (deskActiveLoupeRatio) {
             renderDeskLoupeAt(deskActiveLoupeRatio.xr, deskActiveLoupeRatio.yr, deskActiveLoupeRatio.wx, deskActiveLoupeRatio.wy, deskControlMode === 'trackpad');
+          }
+          updateDeskStatusHint(data.ts);
+        };
+        dImg.onerror = () => {
+          if (frameEpoch !== deskSwitchEpoch) return;
+          if (!deskImgRetried && data.media_id && ws && ws.readyState === 1) {
+            deskImgRetried = true;
+            requestFreshMediaTicket(data.media_id, 3500).then((freshTok) => {
+              if (!freshTok || frameEpoch !== deskSwitchEpoch) return;
+              const retryBase = mediaUrl(data.media_id, freshTok);
+              const rSep = retryBase.includes('?') ? '&' : '?';
+              dImg.src = retryBase + rSep + '_t=' + (data.ts || Date.now());
+            });
+          } else {
+            $('deskTs').textContent = '画面加载失败，请点右上角「刷新」重试';
           }
         };
         dImg.src = u;
@@ -5886,13 +6630,46 @@
         if (data.capability === 'remote_desktop' && $('deskModal') && $('deskModal').classList.contains('show')) {
           closeDesktopModal();
         }
+      } else if (data.type === 'upload_progress') {
+        const up = activeUploads.get(data.upload_id);
+        if (up) {
+          const pct = Math.min(99, Math.max(1, Math.round((Number(data.written || 0) / Math.max(1, Number(data.total || 1))) * 100)));
+          up.pct = pct;
+          updateUploadProgressDom(data.upload_id, pct);
+        }
+      } else if (data.type === 'upload_error') {
+        if (data.upload_id) {
+          clearActiveUpload(data.upload_id);
+          renderPendingAttachments();
+          refreshSendBtnVisual();
+        }
       } else if (data.type === 'upload_done') {
+        const upMeta = data.upload_id ? activeUploads.get(data.upload_id) : null;
+        if (data.upload_id) clearActiveUpload(data.upload_id);
         if (data.media_id && data.media_ticket) rememberMediaTicket(data.media_id, data.media_ticket);
-        pendingAttachments.push(data);
-        renderPendingAttachments();
-        refreshSendBtnVisual();
-        showToast(`已添加：${data.name}`);
+        const curSlotKey = getActiveDraftSlotKey();
+        const targetAttSlot = (upMeta && upMeta.slot) ? upMeta.slot : curSlotKey;
+        if (targetAttSlot !== curSlotKey) {
+          const list = Array.isArray(slotAttachments[targetAttSlot]) ? slotAttachments[targetAttSlot] : [];
+          list.push(data);
+          slotAttachments[targetAttSlot] = list;
+          showToast(`已添加至原会话：${data.name}`);
+        } else {
+          pendingAttachments.push(data);
+          slotAttachments[curSlotKey] = [...pendingAttachments];
+          renderPendingAttachments();
+          refreshSendBtnVisual();
+          showToast(`已添加：${data.name}`);
+        }
       } else if (data.type === 'toast') {
+        if (String(data.text || '').includes('未找到该对话记录')) {
+          clearConversationLoading();
+        }
+        if (data.req_id && data.req_id === pendingNewConvReqId && data.level === 'err') {
+          clearPendingNewConversation(data.req_id);
+          refreshHeaderSubtitle();
+          refreshSendBtnVisual();
+        }
         if (data.req_id && branchDraftByReq.has(data.req_id)) {
           branchingInFlight = false;
           branchDraftByReq.delete(data.req_id);
@@ -5934,8 +6711,19 @@
       wakeWatchdogActive = false;
       missedPongCount = 0;
       ws = null;
+      Array.from(mediaTicketPendingReqs.values()).forEach((p) => { try { p.resolve(''); } catch (_) {} });
+      mediaTicketPendingReqs.clear();
+      clearConversationLoading();
+      if (activeUploads.size > 0) {
+        Array.from(activeUploads.keys()).forEach((k) => clearActiveUpload(k));
+        renderPendingAttachments();
+        refreshSendBtnVisual();
+      }
       branchingInFlight = false;
       branchDraftByReq.clear();
+      clearPendingNewConversation();
+      refreshHeaderSubtitle();
+      refreshSendBtnVisual();
       connDot.className = 'conn-dot offline';
       if (ev.code === 4001 || ev.code === 4003) {
         setReconnectBanner(false);
@@ -5948,6 +6736,8 @@
         const revokeMsg = ev.code === 4001 ? '配对已撤销或密钥失效，请重新扫码' : '非法来源域名拦截 (4003)';
         subInfo.textContent = revokeMsg;
         mediaTicketCache.clear();
+        mediaTicketIssuedAt.clear();
+        mediaTicketLastReqAt.clear();
         try { localStorage.removeItem('stayy_token'); } catch (_) {}
         token = '';
         syncManifestToken();
@@ -6054,24 +6844,101 @@
   window.addEventListener('online', handleAppWakeup);
   window.addEventListener('focus', handleAppWakeup);
 
+  function clearActiveUpload(uid) {
+    const up = activeUploads.get(uid);
+    if (!up) return;
+    if (up.previewUrl) {
+      try { URL.revokeObjectURL(up.previewUrl); } catch (_) {}
+    }
+    activeUploads.delete(uid);
+  }
+
+  function updateUploadProgressDom(uid, pct) {
+    const strip = $('attStrip');
+    if (!strip) return;
+    const badge = strip.querySelector(`[data-upload-id="${uid}"]`);
+    if (!badge) return renderPendingAttachments();
+    const pctEl = badge.querySelector('.att-pct');
+    const fillEl = badge.querySelector('.att-prog-fill');
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (fillEl) fillEl.style.width = `${pct}%`;
+  }
+
   function renderPendingAttachments() {
     const strip = $('attStrip');
-    if (!pendingAttachments.length) {
+    if (!pendingAttachments.length && activeUploads.size === 0) {
       strip.style.display = 'none';
       strip.innerHTML = '';
       return;
     }
     strip.style.display = 'flex';
     strip.innerHTML = '';
+    activeUploads.forEach((up, uid) => {
+      const b = document.createElement('span');
+      b.className = 'att-badge uploading';
+      b.dataset.uploadId = uid;
+      if (up.previewUrl) {
+        const img = document.createElement('img');
+        img.className = 'att-thumb';
+        img.src = up.previewUrl;
+        img.alt = up.name || '上传中';
+        b.appendChild(img);
+      } else {
+        const ico = document.createElement('span');
+        ico.textContent = '⏫';
+        b.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.style.cssText = 'max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      nm.textContent = up.name || '文件';
+      b.appendChild(nm);
+      const pctEl = document.createElement('span');
+      pctEl.className = 'att-pct';
+      pctEl.style.cssText = 'font-size:11px;color:#7dd3fc';
+      pctEl.textContent = `${up.pct || 1}%`;
+      b.appendChild(pctEl);
+      const bar = document.createElement('span');
+      bar.className = 'att-prog-bar';
+      const fill = document.createElement('span');
+      fill.className = 'att-prog-fill';
+      fill.style.width = `${up.pct || 1}%`;
+      bar.appendChild(fill);
+      b.appendChild(bar);
+      strip.appendChild(b);
+    });
     pendingAttachments.forEach((a, idx) => {
       const b = document.createElement('span');
       b.className = 'att-badge';
-      b.innerHTML = `${a.is_image ? '🖼' : '📄'} ${escapeHtml(a.name)} <button type="button">✕</button>`;
-      b.querySelector('button').onclick = () => {
+      if (a.is_image && a.media_id) {
+        const thumb = document.createElement('img');
+        thumb.className = 'att-thumb';
+        const thumbSrc = mediaUrl(a.media_id, a.media_ticket || '');
+        thumb.src = thumbSrc;
+        thumb.alt = a.name || '图片';
+        attachImgTicketRetry(thumb, a.media_id);
+        thumb.onclick = (ev) => {
+          ev.stopPropagation();
+          openLightbox(thumb.src || thumbSrc, a.media_id);
+        };
+        b.appendChild(thumb);
+      } else {
+        const ico = document.createElement('span');
+        ico.textContent = a.is_image ? '🖼' : '📄';
+        b.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.textContent = a.name || '附件';
+      b.appendChild(nm);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '✕';
+      delBtn.onclick = () => {
         pendingAttachments.splice(idx, 1);
+        slotAttachments[getActiveDraftSlotKey()] = [...pendingAttachments];
         renderPendingAttachments();
         refreshSendBtnVisual();
       };
+      b.appendChild(delBtn);
       strip.appendChild(b);
     });
   }
@@ -6081,31 +6948,67 @@
     if (!file || file.size <= 0) return showToast('无法上传空文件');
     if (file.size > 100 * 1024 * 1024) return showToast('文件超过 100MB 上限');
     const uid = Math.random().toString(36).slice(2, 10);
-    showToast(`正在上传 ${file.name}...`);
-    if (!safeWsSend({ type: 'upload_init', upload_id: uid, name: file.name, size: file.size })) {
-      return showToast('网络波动，请重连后重试上传');
+    const isImgFile = /^image\//i.test(file.type || '') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name || '');
+    let previewUrl = '';
+    if (isImgFile) {
+      try { previewUrl = URL.createObjectURL(file); } catch (_) {}
     }
+    activeUploads.set(uid, { name: file.name || '未命名文件', size: file.size, pct: 1, previewUrl, slot: getActiveDraftSlotKey() });
+    renderPendingAttachments();
+    refreshSendBtnVisual();
+    try {
+      if (!safeWsSend({ type: 'upload_init', upload_id: uid, name: file.name, size: file.size })) {
+        clearActiveUpload(uid);
+        renderPendingAttachments();
+        refreshSendBtnVisual();
+        return showToast('网络波动，请重连后重试上传');
+      }
 
-    const chunkSize = 384 * 1024;
-    for (let offset = 0; offset < file.size; offset += chunkSize) {
-      if (!ws || ws.readyState !== 1) return showToast('上传中断，正在自动重连...');
-      // Mobile WebKit send-buffer backpressure guard (>1.5MB buffered -> yield briefly)
-      let guard = 0;
-      while (ws && ws.readyState === 1 && ws.bufferedAmount > 1536 * 1024 && guard++ < 40) {
-        await new Promise((r) => setTimeout(r, 45));
+      const chunkSize = 384 * 1024;
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        if (!ws || ws.readyState !== 1) {
+          clearActiveUpload(uid);
+          renderPendingAttachments();
+          refreshSendBtnVisual();
+          return showToast('上传中断，正在自动重连...');
+        }
+        // Mobile WebKit send-buffer backpressure guard (>1.5MB buffered -> yield briefly)
+        let guard = 0;
+        while (ws && ws.readyState === 1 && ws.bufferedAmount > 1536 * 1024 && guard++ < 40) {
+          await new Promise((r) => setTimeout(r, 45));
+        }
+        const slice = file.slice(offset, offset + chunkSize);
+        const buf = await slice.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+        }
+        if (!safeWsSend({ type: 'upload_chunk', upload_id: uid, data: btoa(parts.join('')) })) {
+          clearActiveUpload(uid);
+          renderPendingAttachments();
+          refreshSendBtnVisual();
+          return showToast('上传中断，请稍后重试');
+        }
+        const upObj = activeUploads.get(uid);
+        if (upObj) {
+          const estPct = Math.min(95, Math.max(upObj.pct || 1, Math.round(((offset + bytes.length) / file.size) * 95)));
+          upObj.pct = estPct;
+          updateUploadProgressDom(uid, estPct);
+        }
       }
-      const slice = file.slice(offset, offset + chunkSize);
-      const buf = await slice.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const parts = [];
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+      if (!safeWsSend({ type: 'upload_complete', upload_id: uid })) {
+        clearActiveUpload(uid);
+        renderPendingAttachments();
+        refreshSendBtnVisual();
+        showToast('上传完成确认失败，请重试');
       }
-      if (!safeWsSend({ type: 'upload_chunk', upload_id: uid, data: btoa(parts.join('')) })) {
-        return showToast('上传中断，请稍后重试');
-      }
+    } catch (_) {
+      clearActiveUpload(uid);
+      renderPendingAttachments();
+      refreshSendBtnVisual();
+      showToast('读取或发送文件失败，请重试');
     }
-    safeWsSend({ type: 'upload_complete', upload_id: uid });
   }
 
   function clearOptimisticPlaceholder() {
@@ -6142,8 +7045,21 @@
       cancelCurrentStream();
       return;
     }
+    if (overrideText === null && activeUploads.size > 0) {
+      showToast(`还有 ${activeUploads.size} 个附件正在上传，请等待完成再发送`, 2400);
+      return;
+    }
     const text = overrideText !== null ? overrideText : msgInput.value.trim();
     if (!text && !pendingAttachments.length) return;
+    if (pendingNewConvReqId) {
+      if (!pendingSwitchDispatch || pendingSwitchDispatch.reqId !== pendingNewConvReqId) {
+        pendingSwitchDispatch = { reqId: pendingNewConvReqId, overrideText };
+        showToast('目标会话正在确认，已保留草稿，就绪后自动发送', 2200);
+      } else {
+        showToast('目标会话正在切换中，请稍候...', 1600);
+      }
+      return;
+    }
     if ('Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission().catch(() => {});
     }
@@ -6153,6 +7069,7 @@
     const steeringMidTurn = Boolean(isStreaming);
     const clientId = 'u-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const atts = pendingAttachments.splice(0, pendingAttachments.length);
+    slotAttachments[activeSlot || 'default-chat'] = [];
     const payload = {
       type: 'chat',
       slot: activeSlot,
@@ -6163,6 +7080,7 @@
     };
 
     const isConnected = Boolean(ws && ws.readyState === 1);
+    pendingLocalUserIds.add(clientId);
     appendUserBubble(
       { id: clientId, role: 'user', text, attachments: atts },
       true,
@@ -6179,7 +7097,17 @@
       }
       ws.send(JSON.stringify(payload));
     } else {
-      if (outboundQueue.length >= 5) outboundQueue.shift();
+      if (outboundQueue.length >= 5) {
+        const dropped = outboundQueue.shift();
+        if (dropped && dropped.client_id) {
+          const dropRcpt = document.getElementById('rcpt-' + dropped.client_id);
+          if (dropRcpt) {
+            dropRcpt.textContent = '⚠️ 离线队列已满，该消息未投递';
+            dropRcpt.style.color = '#f87171';
+          }
+        }
+        showToast('离线待发消息超过 5 条上限，最早一条未投递', 3200);
+      }
       outboundQueue.push(Object.assign({ _queuedAt: Date.now() }, payload));
       handleAppWakeup();
     }
@@ -6198,9 +7126,33 @@
     }
   }
 
-  function openLightbox(src) {
-    if (!src) return;
-    $('lightboxImg').src = src;
+  function openLightbox(src, mediaId = '') {
+    const lbImg = $('lightboxImg');
+    const mid = String(mediaId || '').trim();
+    const effSrc = mid ? (mediaUrl(mid, '') || src) : src;
+    if (!effSrc || !lbImg) return;
+    delete lbImg.dataset.ticketFailed;
+    delete lbImg.dataset.lastTriedSrc;
+    if (mid) {
+      attachImgTicketRetry(lbImg, mid);
+      const issuedAt = mediaTicketIssuedAt.get(mid) || 0;
+      const staleOrMissing = !mediaTicketCache.get(mid) || !issuedAt || (Date.now() - issuedAt) > 180000;
+      if (staleOrMissing && ws && ws.readyState === 1) {
+        requestFreshMediaTicket(mid).then((freshTok) => {
+          if (!freshTok || !$('lightbox').classList.contains('show')) return;
+          if (lbImg.dataset.mediaId !== mid) return;
+          const nextUrl = mediaUrl(mid, freshTok);
+          if (nextUrl && nextUrl !== lbImg.getAttribute('src')) {
+            lbImg.dataset.ticketFailed = '0';
+            lbImg.dataset.lastTriedSrc = nextUrl;
+            lbImg.src = nextUrl;
+          }
+        });
+      }
+    } else {
+      delete lbImg.dataset.mediaId;
+    }
+    lbImg.src = effSrc;
     $('lightbox').classList.add('show');
   }
 
@@ -6345,17 +7297,56 @@
   if ($('stopBtn')) $('stopBtn').onclick = () => cancelCurrentStream();
   sendBtn.onclick = () => sendChat();
   msgInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 700) {
       e.preventDefault();
       if (hasComposerPayload()) sendChat();
     }
   });
+  msgInput.addEventListener('paste', async (e) => {
+    const cd = e.clipboardData;
+    if (!cd || !cd.items) return;
+    const files = [];
+    for (const item of cd.items) {
+      if (item && item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f && f.size > 0) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    const hasPlainText = Boolean(cd.getData('text/plain'));
+    if (!hasPlainText) e.preventDefault();
+    for (const f of files) await uploadFile(f);
+  });
+  const composerCardEl = $('composerCard');
+  if (composerCardEl) {
+    composerCardEl.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+        composerCardEl.classList.add('drag-over');
+      }
+    });
+    composerCardEl.addEventListener('dragleave', (e) => {
+      if (!composerCardEl.contains(e.relatedTarget)) {
+        composerCardEl.classList.remove('drag-over');
+      }
+    });
+    composerCardEl.addEventListener('drop', async (e) => {
+      composerCardEl.classList.remove('drag-over');
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (!files.length) return;
+      e.preventDefault();
+      for (const f of files) await uploadFile(f);
+    });
+  }
   msgInput.addEventListener('input', () => {
     msgInput.style.height = 'auto';
     msgInput.style.height = Math.min(msgInput.scrollHeight, 136) + 'px';
-    const sk = activeSlot || 'default-chat';
+    const sk = getActiveDraftSlotKey();
     slotDrafts[sk] = msgInput.value;
-    try { localStorage.setItem('stayy_slot_drafts_v1', JSON.stringify(slotDrafts)); } catch (_) {}
+    if (!pendingNewConvReqId) {
+      try { localStorage.setItem('stayy_slot_drafts_v1', JSON.stringify(slotDrafts)); } catch (_) {}
+    }
     const vTrim = msgInput.value.trim();
     if (vTrim.startsWith('/') && !vTrim.includes(' ') && vTrim.length <= 10) {
       $('slashMenu').classList.add('show');
@@ -6456,6 +7447,16 @@
     else clearInChatSearchHighlights();
   };
   $('inChatSearchInput').addEventListener('input', (e) => runInChatSearch(e.target.value));
+  $('inChatSearchInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      jumpToInChatMatch(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      $('inChatCloseBtn').click();
+    }
+  });
   $('inChatPrevBtn').onclick = () => jumpToInChatMatch(-1);
   $('inChatNextBtn').onclick = () => jumpToInChatMatch(1);
   $('inChatCloseBtn').onclick = () => {
@@ -6578,16 +7579,81 @@
     };
   });
 
+  function clearPendingNewConversation(expectedReqId = '') {
+    if (expectedReqId && pendingNewConvReqId && expectedReqId !== pendingNewConvReqId) return;
+    if (pendingNewConvTimer) {
+      clearTimeout(pendingNewConvTimer);
+      pendingNewConvTimer = null;
+    }
+    if (pendingSwitchDraftSlot) {
+      delete slotDrafts[pendingSwitchDraftSlot];
+      delete slotAttachments[pendingSwitchDraftSlot];
+    }
+    pendingNewConvReqId = '';
+    pendingNewConvTarget = '';
+    pendingNewConvFromModeSwitch = false;
+    pendingSwitchDraftSlot = '';
+    pendingSwitchDispatch = null;
+  }
+
+  function beginPendingNewConversation(targetStore, fromModeSwitch = false) {
+    const wasPending = Boolean(pendingNewConvReqId);
+    let carriedDraft = '';
+    let carriedAtts = [...pendingAttachments];
+    if (wasPending) {
+      carriedDraft = msgInput.value || '';
+      if (pendingSwitchDraftSlot && Array.isArray(slotAttachments[pendingSwitchDraftSlot]) && !carriedAtts.length) {
+        carriedAtts = [...slotAttachments[pendingSwitchDraftSlot]];
+      }
+    } else {
+      saveCurrentSlotState();
+    }
+    clearPendingNewConversation();
+    const reqId = 'nc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    const draftKey = 'pending:' + reqId;
+    pendingNewConvReqId = reqId;
+    pendingNewConvTarget = targetStore;
+    pendingNewConvFromModeSwitch = fromModeSwitch;
+    pendingSwitchDraftSlot = draftKey;
+    pendingSwitchDispatch = null;
+    activeConvId = '';
+    activeConvStore = targetStore;
+    if (wasPending) {
+      slotDrafts[draftKey] = carriedDraft;
+      slotAttachments[draftKey] = carriedAtts;
+      pendingAttachments = carriedAtts;
+    } else {
+      msgInput.value = '';
+      msgInput.style.height = 'auto';
+      pendingAttachments = [];
+      slotDrafts[draftKey] = '';
+      slotAttachments[draftKey] = [];
+    }
+    renderPendingAttachments();
+    pendingNewConvTimer = setTimeout(() => {
+      if (pendingNewConvReqId !== reqId) return;
+      clearPendingNewConversation(reqId);
+      refreshHeaderSubtitle();
+      refreshSendBtnVisual();
+      showToast('切换会话超时，草稿已保留，请重试', 3200);
+    }, 8000);
+    refreshHeaderSubtitle();
+    refreshSendBtnVisual();
+    return reqId;
+  }
+
   function startNewConversation(workspacePath = '', targetEngine = null, openPcWindow = true) {
     if (!ws || ws.readyState !== 1) return showToast('尚未连接服务器');
-    saveCurrentSlotState();
+    const target = targetEngine || newChatTarget || 'ide';
+    const reqId = beginPendingNewConversation(target, false);
     closeDrawer();
     setMainView('home');
     $('wsPickerModal').classList.remove('show');
     ws.send(JSON.stringify({
       type: 'new_conversation',
       workspace: workspacePath,
-      target: targetEngine || newChatTarget || 'ide',
+      target,
+      req_id: reqId,
       open_pc_window: Boolean(openPcWindow),
     }));
   }
@@ -6611,9 +7677,7 @@
         activeConvId = '';
         activeConvStore = '';
         chatScroll.innerHTML = buildHeroHtml();
-        renderedIds.clear();
-        streamBuffers.clear();
-        rawMessageTexts.clear();
+        resetRenderedHistoryState();
         renderHeroDeck();
         syncAppChromeState();
       }
@@ -6804,21 +7868,23 @@
     newChatTarget = targetMode;
     document.querySelectorAll('.new-target-tab').forEach((x) => x.classList.toggle('active', x.dataset.t === targetMode));
     if (ws && ws.readyState === 1) {
-      saveCurrentSlotState();
+      const reqId = beginPendingNewConversation(targetMode, true);
       ws.send(JSON.stringify({
         type: 'new_conversation',
         workspace: '',
         target: targetMode,
+        req_id: reqId,
         open_pc_window: false,
         silent_keep_view: true,
       }));
+      showToast(`正在切换至 ${storeDisplayName(targetMode)}...`, 1800);
+    } else {
+      clearPendingNewConversation();
+      showToast('尚未连接电脑网关，请连接后再切换');
     }
-    activeConvId = '';
-    activeConvStore = targetMode;
     refreshHeaderSubtitle();
     renderAssistantHub();
     renderHeroDeck();
-    showToast(`✦ 已切换至 ${storeDisplayName(targetMode)}`);
   }
 
   function launchDesktopAiApp(appSpec) {
@@ -7068,6 +8134,7 @@
     };
     saveBtn.onclick = commitAdd;
     addInp.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         commitAdd();
@@ -7252,6 +8319,7 @@
             b.appendChild(right);
             b.onclick = () => {
               if (!ws || ws.readyState !== 1) return;
+              markConversationLoading(it.conversation_id);
               setMainView('home');
               saveCurrentSlotState();
               ws.send(JSON.stringify({
@@ -7503,6 +8571,7 @@
 
       const btn = document.createElement('div');
       btn.className = 'conv-item' + (it.conversation_id === activeConvId ? ' active' : '');
+      btn.dataset.cid = it.conversation_id || '';
 
       const slotCand = `${it.store}:${it.conversation_id}`;
       const isUnread = slotsOverview.unread.some((u) => u.slot === slotCand || u.conversation_id === it.conversation_id);
@@ -7567,6 +8636,7 @@
 
       btn.onclick = () => {
         if (!ws || ws.readyState !== 1) return;
+        markConversationLoading(it.conversation_id);
         saveCurrentSlotState();
         ws.send(JSON.stringify({
           type: 'select_conversation',
@@ -7874,15 +8944,18 @@
     bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap';
     if (data.media_id && data.media_ticket) rememberMediaTicket(data.media_id, data.media_ticket);
     const dlUrl = data.media_id ? mediaUrl(data.media_id, data.media_ticket || '') : '';
-    const dlHtml = dlUrl ? `<a class="pill-btn" href="${dlUrl}" download="${escapeHtml(data.name || '')}" style="text-decoration:none">下载</a>` : '';
+    const dlHtml = dlUrl ? `<a class="pill-btn file-dl-link" data-media-id="${escapeHtml(String(data.media_id || ''))}" href="${dlUrl}" download="${escapeHtml(data.name || '')}" style="text-decoration:none">下载</a>` : '';
     bar.innerHTML = `<button id="backFromFile" class="pill-btn">⬅ 返回</button><div style="display:flex;gap:6px;flex-wrap:wrap">${canvasBtnHtml}${dlHtml}<button id="quoteFileBtn" class="pill-btn" style="background:#fff;color:#0d0d0d">引用到对话</button></div>`;
     body.appendChild(bar);
+    const dlEl = bar.querySelector('.file-dl-link[data-media-id]');
+    if (dlEl) dlEl.addEventListener('click', (ev) => handleMediaLinkClick(dlEl, ev));
 
     if (data.is_image && data.media_id) {
       const img = document.createElement('img');
       img.className = 'screen-frame';
       img.src = mediaUrl(data.media_id, data.media_ticket || '');
-      img.onclick = () => openLightbox(img.src);
+      attachImgTicketRetry(img, data.media_id);
+      img.onclick = () => openLightbox(mediaUrl(data.media_id, ''), data.media_id);
       body.appendChild(img);
     } else {
       const viewer = document.createElement('div');
@@ -7919,17 +8992,79 @@
   let deskActiveLoupeRatio = null;
   let deskLastFrameTs = 0;
   let deskMoveThrottleTs = 0;
+  let deskMonitors = [];
+  let deskActiveMonitorId = 'all';
+  let deskActiveMonitorDevice = '';
+  let deskActiveMonitorRectSig = '';
+  let deskTopologySig = '';
+  let deskFrameReady = false;
+  let deskSwitchEpoch = 0;
+  let deskAwaitingSwitch = false;
+
+  function deskTopoPayload() {
+    return {
+      monitor_id: deskActiveMonitorId || 'all',
+      expected_device: deskActiveMonitorDevice || '',
+      expected_rect_sig: deskActiveMonitorRectSig || '',
+      expected_topology_sig: deskTopologySig || '',
+    };
+  }
+
+  function renderDeskMonitorBar() {
+    const bar = $('deskMonitorBar');
+    if (!bar) return;
+    if (!Array.isArray(deskMonitors) || deskMonitors.length <= 1) {
+      bar.style.display = 'none';
+      bar.innerHTML = '';
+      return;
+    }
+    bar.style.display = 'flex';
+    bar.innerHTML = deskMonitors.map((m) => {
+      const mid = String(m.id ?? 'all');
+      const act = mid === String(deskActiveMonitorId || 'all') ? ' active' : '';
+      return `<button type="button" class="desk-mon-chip${act}" data-mid="${escapeHtml(mid)}">${escapeHtml(m.label || mid)}</button>`;
+    }).join('');
+    bar.querySelectorAll('.desk-mon-chip').forEach((btn) => {
+      btn.onclick = () => selectDeskMonitor(btn.dataset.mid || 'all');
+    });
+  }
+
+  function selectDeskMonitor(mid) {
+    const targetId = String(mid || 'all');
+    if (targetId === String(deskActiveMonitorId || 'all') && deskFrameReady) return;
+    deskActiveMonitorId = targetId;
+    deskActiveMonitorDevice = '';
+    deskActiveMonitorRectSig = '';
+    deskFrameReady = false;
+    deskSwitchEpoch += 1;
+    deskAwaitingSwitch = true;
+    hideDeskLoupe();
+    renderDeskMonitorBar();
+    updateDeskStatusHint();
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'desktop_frame', monitor_id: targetId }));
+      if (liveScreenOn) {
+        ws.send(JSON.stringify({ type: 'live_screen', enable: true, interval_ms: 750, monitor_id: targetId }));
+      }
+    }
+  }
 
   function updateDeskStatusHint(frameTs = 0) {
     if (frameTs) deskLastFrameTs = frameTs;
     const tPart = deskLastFrameTs ? ('更新于 ' + new Date(deskLastFrameTs).toLocaleTimeString() + ' · ') : '';
+    const monObj = Array.isArray(deskMonitors) ? deskMonitors.find((m) => String(m.id) === String(deskActiveMonitorId)) : null;
+    const monPart = (Array.isArray(deskMonitors) && deskMonitors.length > 1 && monObj) ? (`[${monObj.label}] `) : '';
+    if (!deskFrameReady || deskAwaitingSwitch) {
+      if ($('deskTs')) $('deskTs').textContent = `${monPart}正在同步目标屏幕画面，请稍候...`;
+      return;
+    }
     let hint = '🔍 按住微调放大镜准星，松手精准点击（拖出边界取消）';
     if (deskControlMode === 'trackpad') {
       hint = '🖱 单指滑动移指针 · 轻点左键 · 双指轻点右键 · 双指上下滚轮';
     } else if (deskControlMode === 'view') {
       hint = '👁 纯预览缩放：单指平移 · 双指捏合放大 · 双击切换 2.5×';
     }
-    if ($('deskTs')) $('deskTs').textContent = tPart + hint;
+    if ($('deskTs')) $('deskTs').textContent = tPart + monPart + hint;
   }
 
   function getDeskFitMetrics() {
@@ -8167,6 +9302,9 @@
 
   function dispatchDeskActionAt(xr, yr, explicitAct = null, quiet = false) {
     if (!ws || ws.readyState !== 1) return showToast('尚未连接电脑网关');
+    if (!deskFrameReady || deskAwaitingSwitch) {
+      return showToast('屏幕正在切换或等待新画面就绪，请稍候再操作');
+    }
     const act = explicitAct || deskClickAction || 'click';
     const clampedX = Math.max(0, Math.min(1, xr));
     const clampedY = Math.max(0, Math.min(1, yr));
@@ -8186,6 +9324,7 @@
       x_ratio: Number(clampedX.toFixed(5)),
       y_ratio: Number(clampedY.toFixed(5)),
       quiet: Boolean(quiet),
+      ...deskTopoPayload(),
     }));
 
     // Auto-reset one-shot Right Click / Double Click back to Left Click for ergonomic safety (like RustDesk/noVNC)
@@ -8271,6 +9410,7 @@
   $('deskSendTextBtn').onclick = () => submitDeskDirectText(false);
   $('deskSendTextEnterBtn').onclick = () => submitDeskDirectText(true);
   $('deskTypeInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       submitDeskDirectText(true);
@@ -8279,32 +9419,45 @@
 
   function openDesktopModal() {
     $('deskModal').classList.add('show');
+    deskFrameReady = false;
     $('deskTs').textContent = '正在抓取电脑高清画面...';
     requestAnimationFrame(() => applyDeskStageTransform());
     if (ws && ws.readyState === 1) {
-      ws.send(JSON.stringify({ type: 'desktop_frame' }));
+      ws.send(JSON.stringify({ type: 'desktop_monitors' }));
+      ws.send(JSON.stringify({ type: 'desktop_frame', monitor_id: deskActiveMonitorId || 'all' }));
       ws.send(JSON.stringify({ type: 'ide_actions_inspect', conversation_id: activeConvId || '' }));
     }
   }
   function closeDesktopModal() {
+    deskFrameReady = false;
+    deskAwaitingSwitch = false;
     hideDeskLoupe();
     $('deskModal').classList.remove('show', 'immersive');
     $('toggleImmersiveBtn').textContent = '⛶ 全屏';
     if (liveScreenOn) {
       liveScreenOn = false;
       $('toggleLiveBtn').textContent = '实时跟随';
+      $('toggleLiveBtn').classList.remove('active-act');
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'live_screen', enable: false }));
     }
   }
   $('closeDeskBtn').onclick = closeDesktopModal;
   $('refreshDeskBtn').onclick = () => {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'desktop_frame' }));
+    deskFrameReady = false;
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'desktop_frame', monitor_id: deskActiveMonitorId || 'all' }));
   };
   $('toggleLiveBtn').onclick = () => {
     liveScreenOn = !liveScreenOn;
     $('toggleLiveBtn').textContent = liveScreenOn ? '暂停跟随' : '实时跟随';
     $('toggleLiveBtn').classList.toggle('active-act', liveScreenOn);
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'live_screen', enable: liveScreenOn, interval_ms: 750 }));
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({
+        type: 'live_screen',
+        enable: liveScreenOn,
+        interval_ms: 750,
+        monitor_id: deskActiveMonitorId || 'all',
+      }));
+    }
   };
   $('deskDetectBtn').onclick = () => {
     if (ws && ws.readyState === 1) {
@@ -8522,7 +9675,7 @@
           }
           // Throttled live hover sync when live_screen is active so PC hover menus react smoothly
           const now = Date.now();
-          if (liveScreenOn && now - deskMoveThrottleTs > 180 && ws && ws.readyState === 1) {
+          if (liveScreenOn && deskFrameReady && !deskAwaitingSwitch && now - deskMoveThrottleTs > 180 && ws && ws.readyState === 1) {
             deskMoveThrottleTs = now;
             ws.send(JSON.stringify({
               type: 'desktop_input',
@@ -8530,6 +9683,7 @@
               x_ratio: Number(deskCursorRatioX.toFixed(5)),
               y_ratio: Number(deskCursorRatioY.toFixed(5)),
               quiet: true,
+              ...deskTopoPayload(),
             }));
           }
         } else if (deskControlMode === 'view' && deskZoom > 1.001) {
@@ -8683,6 +9837,45 @@
       $('modelModal').classList.remove('show');
       sendChat('/model ' + opt.dataset.m);
     };
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+    if ($('lightbox') && $('lightbox').classList.contains('show')) {
+      $('lightbox').classList.remove('show');
+      return;
+    }
+    if ($('canvasModal') && $('canvasModal').classList.contains('show')) {
+      $('canvasModal').classList.remove('show');
+      if ($('canvasFrame')) $('canvasFrame').srcdoc = '';
+      return;
+    }
+    if ($('deskModal') && $('deskModal').classList.contains('show')) {
+      closeDesktopModal();
+      return;
+    }
+    for (const mid of ['settingsModal', 'modelModal', 'wsModal', 'wsPickerModal']) {
+      const mEl = $(mid);
+      if (mEl && mEl.classList.contains('show')) {
+        mEl.classList.remove('show');
+        return;
+      }
+    }
+    if ($('inChatSearchBar') && $('inChatSearchBar').classList.contains('show')) {
+      $('inChatCloseBtn').click();
+      return;
+    }
+    if ($('sidebarDrawer') && $('sidebarDrawer').classList.contains('open')) {
+      closeDrawer();
+      return;
+    }
+    if ($('plusPopover') && $('plusPopover').classList.contains('show')) {
+      setPlusOpen(false);
+      return;
+    }
+    if ($('slashMenu') && $('slashMenu').classList.contains('show')) {
+      $('slashMenu').classList.remove('show');
+    }
   });
 
   renderAssistantHub();

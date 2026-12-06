@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 from ctypes import wintypes
 import io
@@ -40,6 +41,7 @@ from typing import Any, Callable
 from dotenv import dotenv_values
 
 from .auth import atomic_update_env_vars, load_or_create_host_id
+from .win_tray import WindowsTrayController
 from .beacon import (
     detect_candidate_beacon_remote,
     load_beacon_state,
@@ -50,15 +52,30 @@ from .beacon import (
 )
 from .conversations import list_local_conversations
 from .maintenance import discover_default_cache_targets, run_safe_cache_cleanup
+from .tunnel_utils import (
+    build_cloudflared_launch,
+    format_http_host,
+    resolve_local_probe_host,
+    sanitized_subprocess_env,
+    scrub_secrets_from_text,
+    validate_named_tunnel_config,
+)
 from .web_pwa import ensure_web_access_token, get_lan_ipv4
 
 APP_TITLE = "Stayy"
 LEGACY_TITLES: tuple[str, ...] = ()
 MUTEX_NAME = "Local\\StayyLauncherSingleton_v1"
 
-PROJECT_DIR = Path(__file__).resolve().parents[2]
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+PROJECT_DIR = (
+    Path(sys.executable).resolve().parent
+    if IS_FROZEN
+    else Path(__file__).resolve().parents[2]
+)
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", PROJECT_DIR)) if IS_FROZEN else PROJECT_DIR
 RUNTIME_DIR = PROJECT_DIR / ".runtime"
-ICON_PATH = PROJECT_DIR / "assets" / "app.ico"
+_BUNDLE_ICON = BUNDLE_DIR / "assets" / "app.ico"
+ICON_PATH = _BUNDLE_ICON if _BUNDLE_ICON.is_file() else (PROJECT_DIR / "assets" / "app.ico")
 UI_PREFS_PATH = PROJECT_DIR / ".launcher_ui.json"
 STARTUP_SHORTCUT_NAME = "Stayy.lnk"
 LEGACY_STARTUP_SHORTCUTS: tuple[str, ...] = ()
@@ -209,19 +226,25 @@ def render_glow_orb_b64(size: int, core_hex: str, bg_hex: str) -> str:
 # Win32 / DWM helpers (64-bit HANDLE/HWND safe)
 # ---------------------------------------------------------------------------
 
+_KERNEL32_LAST_ERR: Any = None
+
+
 def _setup_win32_prototypes() -> None:
+    global _KERNEL32_LAST_ERR
     if sys.platform != "win32":
         return
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32_LAST_ERR = k32
+    k32_exec = ctypes.windll.kernel32
     u32 = ctypes.windll.user32
     k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     k32.CreateMutexW.restype = wintypes.HANDLE
-    k32.GetLastError.argtypes = []
-    k32.GetLastError.restype = wintypes.DWORD
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
     k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
     k32.SetThreadExecutionState.restype = wintypes.DWORD
+    k32_exec.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    k32_exec.SetThreadExecutionState.restype = wintypes.DWORD
 
     u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     u32.FindWindowW.restype = wintypes.HWND
@@ -236,28 +259,41 @@ def _setup_win32_prototypes() -> None:
 _setup_win32_prototypes()
 
 
-def acquire_single_instance_mutex() -> int | None:
+def acquire_single_instance_mutex(mutex_name: str = MUTEX_NAME) -> int | None:
     if sys.platform != "win32":
         return 1
-    k32 = ctypes.windll.kernel32
+    k32 = _KERNEL32_LAST_ERR
+    if k32 is None:
+        _setup_win32_prototypes()
+        k32 = _KERNEL32_LAST_ERR
     u32 = ctypes.windll.user32
-    handle = k32.CreateMutexW(None, False, MUTEX_NAME)
-    last_err = k32.GetLastError()
-    if last_err == 183:  # ERROR_ALREADY_EXISTS
-        hwnd = u32.FindWindowW(None, APP_TITLE)
-        if hwnd:
-            u32.ShowWindow(hwnd, 9)
-            u32.SetForegroundWindow(hwnd)
-        if handle:
-            k32.CloseHandle(handle)
+    ctypes.set_last_error(0)
+    handle = k32.CreateMutexW(None, False, mutex_name)
+    last_err = int(ctypes.get_last_error())
+    if not handle:
+        print(
+            f"[Launcher] 创建单实例互斥锁失败 (winerr={last_err})，已拒绝启动以保护运行时隔离。",
+            file=sys.stderr,
+        )
         return None
-    return int(handle) if handle else 1
+    if last_err == 183:  # ERROR_ALREADY_EXISTS
+        try:
+            if mutex_name == MUTEX_NAME:
+                hwnd = u32.FindWindowW(None, APP_TITLE)
+                if hwnd:
+                    u32.ShowWindow(hwnd, 9)
+                    u32.SetForegroundWindow(hwnd)
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(handle))
+        return None
+    return int(handle)
 
 
 def close_mutex_handle(handle: int | None) -> None:
     if sys.platform == "win32" and handle and handle != 1:
         try:
-            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+            k32 = _KERNEL32_LAST_ERR or ctypes.windll.kernel32
+            k32.CloseHandle(wintypes.HANDLE(handle))
         except Exception:
             pass
 
@@ -283,13 +319,115 @@ def set_windows_app_id() -> None:
         pass
 
 
-def set_prevent_system_sleep(prevent: bool) -> None:
-    """Keep Windows CPU/network awake while assistant is running (still lets monitor turn off)."""
+def _call_win32_set_thread_execution_state(flags: int) -> int:
     if sys.platform != "win32":
-        return
+        return 0
+    return int(ctypes.windll.kernel32.SetThreadExecutionState(wintypes.DWORD(flags)))
+
+
+class _KeepAwakeController:
+    """Own Win32 `SetThreadExecutionState` on a single persistent worker thread (#18)."""
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __init__(
+        self,
+        apply_fn: Callable[[int], int] | None = None,
+        *,
+        force_enable: bool | None = None,
+    ) -> None:
+        self._enabled = (sys.platform == "win32") if force_enable is None else bool(force_enable)
+        self._apply_fn = apply_fn or _call_win32_set_thread_execution_state
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._desired = False
+        self._active_state = False
+        self._stop = False
+        self._req_seq = 0
+        self._done_seq = 0
+        self._thread: threading.Thread | None = None
+        self._thread_id: int | None = None
+
+    def _worker_loop(self) -> None:
+        with self._cond:
+            self._thread_id = threading.get_ident()
+            while True:
+                while not self._stop and self._done_seq >= self._req_seq:
+                    self._cond.wait()
+                target_seq = self._req_seq
+                want = self._desired and not self._stop
+                stopping = self._stop
+                if stopping and target_seq == self._done_seq and not self._active_state:
+                    break
+                flags = (
+                    (self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+                    if want
+                    else self.ES_CONTINUOUS
+                )
+                self._lock.release()
+                try:
+                    self._apply_fn(flags)
+                except Exception:
+                    pass
+                finally:
+                    self._lock.acquire()
+                self._active_state = want
+                self._done_seq = max(self._done_seq, target_seq)
+                self._cond.notify_all()
+                if self._stop and self._done_seq >= self._req_seq and not self._active_state:
+                    break
+
+    def set_prevent(self, prevent: bool, *, wait_timeout: float = 2.0) -> None:
+        if not self._enabled:
+            return
+        with self._cond:
+            if self._stop:
+                return
+            want = bool(prevent)
+            if not want and (self._thread is None or not self._thread.is_alive()) and not self._active_state:
+                return
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._worker_loop,
+                    name="Stayy-KeepAwake",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._desired = want
+            self._req_seq += 1
+            target_seq = self._req_seq
+            self._cond.notify_all()
+            deadline = time.monotonic() + max(0.1, float(wait_timeout))
+            while self._done_seq < target_seq and not self._stop:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=rem)
+
+    def shutdown(self, wait_timeout: float = 2.0) -> None:
+        thread_ref: threading.Thread | None = None
+        with self._cond:
+            self._stop = True
+            self._desired = False
+            if self._thread is not None and self._thread.is_alive():
+                self._req_seq += 1
+                self._cond.notify_all()
+                thread_ref = self._thread
+        if thread_ref is not None and threading.current_thread() is not thread_ref:
+            thread_ref.join(timeout=max(0.1, float(wait_timeout)))
+        with self._cond:
+            if thread_ref is not None and not thread_ref.is_alive():
+                self._thread = None
+
+
+_KEEP_AWAKE_CONTROLLER = _KeepAwakeController()
+
+
+def set_prevent_system_sleep(prevent: bool) -> None:
+    """Keep Windows CPU/network awake on one persistent thread (still lets monitor turn off)."""
     try:
-        flags = 0x80000001 if prevent else 0x80000000
-        ctypes.windll.kernel32.SetThreadExecutionState(wintypes.DWORD(flags))
+        _KEEP_AWAKE_CONTROLLER.set_prevent(prevent)
     except Exception:
         pass
 
@@ -352,6 +490,11 @@ class LauncherSettings:
     public_base_url: str
     project_dir: Path
     beacon_allow_upstream: bool = False
+    cloudflare_tunnel_token: str = ""
+    tailscale_https_url: str = ""
+    host_label: str = ""
+    stayy_frontend_v2: bool = False
+    web_pwa_host: str = "0.0.0.0"
 
 
 def _bool_env(val: object, default: bool = True) -> bool:
@@ -366,6 +509,7 @@ def load_settings() -> LauncherSettings:
     active_model = str(env_data.get("AGY_MODEL") or "claude-sonnet-5-5-medium").strip() or "默认模型"
     workspace = str(env_data.get("AGY_WORKSPACE") or PROJECT_DIR).strip()
     web_pwa_enabled = _bool_env(env_data.get("WEB_PWA_ENABLED"), True)
+    web_pwa_host = str(env_data.get("WEB_PWA_HOST") or "0.0.0.0").strip() or "0.0.0.0"
     web_pwa_port = int(str(env_data.get("WEB_PWA_PORT") or "8766").strip() or 8766)
     raw_web_tok = str(env_data.get("WEB_ACCESS_TOKEN") or "").strip()
     web_tok = ensure_web_access_token(env_file, raw_web_tok) if web_pwa_enabled else raw_web_tok
@@ -377,6 +521,10 @@ def load_settings() -> LauncherSettings:
     beacon_branch = str(env_data.get("BEACON_BRANCH") or "gh-pages").strip() or "gh-pages"
     beacon_allow_upstream = _bool_env(env_data.get("BEACON_ALLOW_UPSTREAM"), False)
     public_base_url = str(env_data.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    cloudflare_tunnel_token = str(env_data.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+    tailscale_https_url = str(env_data.get("TAILSCALE_HTTPS_URL") or "").strip().rstrip("/")
+    host_label = str(env_data.get("HOST_LABEL") or "").strip()
+    stayy_frontend_v2 = _bool_env(env_data.get("STAYY_FRONTEND_V2"), False)
 
     return LauncherSettings(
         active_model=active_model,
@@ -393,6 +541,11 @@ def load_settings() -> LauncherSettings:
         public_base_url=public_base_url,
         project_dir=PROJECT_DIR,
         beacon_allow_upstream=beacon_allow_upstream,
+        cloudflare_tunnel_token=cloudflare_tunnel_token,
+        tailscale_https_url=tailscale_https_url,
+        host_label=host_label,
+        stayy_frontend_v2=stayy_frontend_v2,
+        web_pwa_host=web_pwa_host,
     )
 
 
@@ -443,15 +596,22 @@ def set_autostart_enabled(enable: bool) -> bool:
         except OSError:
             return False
 
-    target = PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe"
-    icon = PROJECT_DIR / "assets" / "app.ico"
+    icon = ICON_PATH if ICON_PATH.is_file() else (PROJECT_DIR / "assets" / "app.ico")
+    if IS_FROZEN:
+        target = Path(sys.executable).resolve()
+        sc_args = "--minimized"
+        icon_loc = str(icon if icon.is_file() else target)
+    else:
+        target = PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        sc_args = "-X utf8 -m stayy.launcher --minimized"
+        icon_loc = str(icon)
     ps = f"""
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut('{str(sc_path).replace("'", "''")}')
 $sc.TargetPath = '{str(target).replace("'", "''")}'
-$sc.Arguments = '-X utf8 -m stayy.launcher --minimized'
+$sc.Arguments = '{sc_args}'
 $sc.WorkingDirectory = '{str(PROJECT_DIR).replace("'", "''")}'
-$sc.IconLocation = '{str(icon).replace("'", "''")},0'
+$sc.IconLocation = '{icon_loc.replace("'", "''")},0'
 $sc.Description = '开机静默启动 Stayy'
 $sc.Save()
 """
@@ -459,6 +619,7 @@ $sc.Save()
     try:
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded_ps],
+            env=sanitized_subprocess_env(),
             check=True,
             capture_output=True,
             timeout=8,
@@ -477,17 +638,29 @@ def is_tcp_port_open(host: str, port: int, timeout: float = 0.35) -> bool:
         return False
 
 
-def probe_stayy_gateway_identity(host: str, port: int, timeout: float = 0.6) -> str:
-    """Verify whether `host:port` is genuinely our Stayy gateway (`'stayy'`), `'foreign'`, or `'closed'`."""
-    if not is_tcp_port_open(host, port, timeout=min(0.35, timeout)):
+def probe_stayy_gateway_identity(
+    host: str,
+    port: int,
+    timeout: float = 0.6,
+    *,
+    expected_host_id: str = "",
+) -> str:
+    """Verify whether `host:port` is our Stayy gateway (`'stayy'`), `'foreign_stayy'`, `'foreign'`, or `'closed'`."""
+    probe_host = resolve_local_probe_host(host)
+    if not is_tcp_port_open(probe_host, port, timeout=min(0.35, timeout)):
         return "closed"
+    url_host = format_http_host(probe_host)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"http://{host}:{port}/ping", timeout=timeout) as resp:
+        with opener.open(f"http://{url_host}:{port}/ping", timeout=timeout) as resp:
             if resp.status != 200:
                 return "foreign"
             data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
             if isinstance(data, dict) and data.get("ok") is True and data.get("service") == "stayy":
+                actual_host_id = str(data.get("host_id") or "").strip()
+                exp_clean = str(expected_host_id or "").strip()
+                if exp_clean and actual_host_id and actual_host_id != exp_clean:
+                    return "foreign_stayy"
                 return "stayy"
             return "foreign"
     except Exception:
@@ -569,24 +742,118 @@ def probe_tunnel_e2e_ping(tunnel_url: str, expected_service: str, timeout: float
     return False
 
 
-def find_external_server_processes(exclude_pids: set[int]) -> list[int]:
-    """Return running Stayy backend server PIDs outside this launcher (NEVER matches qq_agy_bridge!)."""
-    ps_script = r"""
-$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+def _build_external_server_query_ps(
+    *,
+    target_port: int | None = None,
+    project_dir: Path | None = None,
+) -> str:
+    port_val = int(target_port) if (target_port is not None and int(target_port) > 0) else 0
+    proj_norm = str(project_dir.resolve()).rstrip("\\/") if project_dir is not None else ""
+    proj_ps = proj_norm.replace("'", "''")
+    return f"""
+$targetPort = {port_val}
+$projDir = '{proj_ps}'
+$projPrefix = if ($projDir) {{ $projDir + '\\' }} else {{ '' }}
+$projRegex = if ($projDir) {{ '(?i)' + [regex]::Escape($projDir) + '(?:[\\\\/"''\\s]|$)' }} else {{ '' }}
+$pidPorts = @{{}}
+$targetListeners = 0
+if ($targetPort -gt 0) {{
+    try {{
+        Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object {{
+            $opid = [int]$_.OwningProcess
+            $lp = [int]$_.LocalPort
+            if (-not $pidPorts.ContainsKey($opid)) {{
+                $pidPorts[$opid] = New-Object 'System.Collections.Generic.HashSet[int]'
+            }}
+            [void]$pidPorts[$opid].Add($lp)
+            if ($lp -eq $targetPort) {{ $targetListeners += 1 }}
+        }}
+    }} catch {{}}
+}}
+$procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+$procByPid = @{{}}
+$childPortsByParent = @{{}}
+foreach ($p in $procs) {{
+    $pId = [int]$p.ProcessId
+    $procByPid[$pId] = $p
+    $ppid = [int]$p.ParentProcessId
+    if ($targetPort -gt 0 -and $pidPorts.ContainsKey($pId)) {{
+        if (-not $childPortsByParent.ContainsKey($ppid)) {{
+            $childPortsByParent[$ppid] = New-Object 'System.Collections.Generic.HashSet[int]'
+        }}
+        foreach ($lp in $pidPorts[$pId]) {{
+            [void]$childPortsByParent[$ppid].Add($lp)
+        }}
+    }}
+}}
 $srv = @(
-    $procs | Where-Object {
-        ($_.Name -ieq 'stayy.exe') -or (
-            $_.Name -like 'python*' -and
-            ($_.CommandLine -like '*-m stayy.main*') -and
-            ($_.CommandLine -notlike '*stayy.launcher*')
+    $procs | Where-Object {{
+        $pId = [int]$_.ProcessId
+        $ppid = [int]$_.ParentProcessId
+        $cmd = [string]$_.CommandLine
+        $exe = [string]$_.ExecutablePath
+        $parentExe = if ($procByPid.ContainsKey($ppid)) {{ [string]$procByPid[$ppid].ExecutablePath }} else {{ '' }}
+        $isStayySrv = (
+            ($_.Name -ieq 'stayy.exe' -and $cmd -like '*--run-server*') -or (
+                $_.Name -like 'python*' -and
+                ($cmd -like '*-m stayy.main*') -and
+                ($cmd -notlike '*stayy.launcher*')
+            )
         )
-    } | ForEach-Object { [int]$_.ProcessId }
+        if (-not $isStayySrv) {{ return $false }}
+        if ($targetPort -le 0 -and -not $projDir) {{ return $true }}
+        $matchesProj = $false
+        if ($projDir) {{
+            foreach ($candExe in @($exe, $parentExe)) {{
+                if ($candExe -and (
+                    $candExe.StartsWith($projPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $candExe.Equals($projDir, [System.StringComparison]::OrdinalIgnoreCase)
+                )) {{
+                    $matchesProj = $true
+                    break
+                }}
+            }}
+            if (-not $matchesProj -and $cmd -and $projRegex -and ($cmd -match $projRegex)) {{
+                $matchesProj = $true
+            }}
+            if (-not $matchesProj) {{ return $false }}
+        }}
+        if ($targetPort -gt 0) {{
+            if ($pidPorts.ContainsKey($pId)) {{
+                return $pidPorts[$pId].Contains($targetPort)
+            }}
+            if ($childPortsByParent.ContainsKey($pId) -and $childPortsByParent[$pId].Count -gt 0) {{
+                return $childPortsByParent[$pId].Contains($targetPort)
+            }}
+            if ($cmd -match '(?:^|\\s)--port(?:=|\\s+)(\\d+)(?:\\s|$)') {{
+                return ([int]$Matches[1] -eq $targetPort)
+            }}
+        }}
+        if ($projDir) {{
+            return $matchesProj
+        }}
+        return ($targetListeners -eq 0)
+    }} | ForEach-Object {{ [int]$_.ProcessId }}
 )
 ConvertTo-Json -InputObject $srv -Compress
 """
+
+
+def find_external_server_processes(
+    exclude_pids: set[int],
+    *,
+    target_port: int | None = None,
+    project_dir: Path | None = None,
+) -> list[int]:
+    """Return running Stayy backend server PIDs for this target port/project (NEVER matches qq_agy_bridge or foreign ports!)."""
+    ps_script = _build_external_server_query_ps(
+        target_port=target_port,
+        project_dir=project_dir,
+    )
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+            env=sanitized_subprocess_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -655,6 +922,29 @@ def request_lan_firewall_allow(port: int) -> bool:
 # Glassmorphic Desktop Hub Application
 # ---------------------------------------------------------------------------
 
+def format_ecosystem_status_summary(eco_health: dict[str, Any] | None) -> str:
+    """Format sanitized `/admin/health` ecosystem telemetry into a concise single-line native label."""
+    if not isinstance(eco_health, dict) or not eco_health:
+        return ""
+    parts: list[str] = []
+    st = eco_health.get("super_teams")
+    if isinstance(st, dict) and st.get("configured"):
+        if st.get("online"):
+            busy = int(st.get("busy_count") or 0)
+            parts.append(f"Super Teams {'协作中' if busy > 0 else '在线'}")
+        else:
+            parts.append("Super Teams 待机")
+    aic = eco_health.get("ai_cleaner")
+    if isinstance(aic, dict) and aic.get("configured"):
+        if aic.get("scanning"):
+            parts.append("AI 清理体检中")
+        else:
+            parts.append("AI 清理就绪")
+    if not parts:
+        return ""
+    return "内置：" + " · ".join(parts)
+
+
 class LauncherApp:
     # Authentic ChatGPT Desktop Dark Monochrome Palette
     BG = "#171717"
@@ -692,6 +982,7 @@ class LauncherApp:
         self._server_proc: subprocess.Popen[str] | None = None
         self._tunnel_proc: subprocess.Popen[str] | None = None
         self._tunnel_url: str = ""
+        self._pending_named_tunnel_url: str = ""
         self._tunnel_gen: int = 0
         self._tunnel_metrics_port: int = 0
         self._tunnel_started_mono: float = 0.0
@@ -702,6 +993,7 @@ class LauncherApp:
         self._tunnel_consecutive_restarts: int = 0
         self._tunnel_last_restart_mono: float = 0.0
         self._tunnel_last_warn_mono: float = 0.0
+        self._tunnel_config_error: str = ""
         self._server_external = False
         self._port_conflict = False
         self._desired_running = True
@@ -709,18 +1001,36 @@ class LauncherApp:
         self._tunnel_restart_timestamps: list[float] = []
         self._busy = False
         self._closing = False
+        self._tray: WindowsTrayController | None = None
 
         self._ios_pages_url: str = ""
         self._beacon_synced: bool = False
+        self._host_id: str = load_or_create_host_id(RUNTIME_DIR)
+        self._beacon_state_lock = threading.Lock()
+        self._beacon_gen: int = 0
+        self._beacon_active_poll_gen: int = 0
+        self._beacon_active_poll_key: tuple[int, str] | None = None
         self._poll_state_lock = threading.Lock()
         self._poll_running: bool = False
         self._poll_rerun_pending: bool = False
         self._refresh_beacon_target_from_settings()
         saved_bstate = load_beacon_state(RUNTIME_DIR)
-        self._beacon_state: str = str(saved_bstate.get("state") or ("waiting_pages" if self._ios_pages_url else "disabled"))
-        self._beacon_pending_nonce: str = str(saved_bstate.get("pending_nonce") or "")
+        saved_matches_target = bool(
+            saved_bstate
+            and self._ios_pages_url
+            and saved_bstate.get("host_id") == self._host_id
+            and saved_bstate.get("pages_url") == self._ios_pages_url
+        )
+        if saved_matches_target:
+            self._beacon_state: str = str(saved_bstate.get("state") or "waiting_pages")
+            self._beacon_pending_nonce: str = str(saved_bstate.get("pending_nonce") or "")
+        else:
+            self._beacon_state = "waiting_pages" if self._ios_pages_url else "disabled"
+            self._beacon_pending_nonce = ""
         self._beacon_enabling: bool = False
-        self._beacon_candidate = detect_candidate_beacon_remote(settings.project_dir)
+        self._beacon_candidate = (
+            None if settings.beacon_git_remote else detect_candidate_beacon_remote(settings.project_dir)
+        )
         default_cand_remote = (
             settings.beacon_git_remote
             or (self._beacon_candidate[0] if self._beacon_candidate else "")
@@ -728,14 +1038,16 @@ class LauncherApp:
         self._beacon_remote_var = tk.StringVar(value=default_cand_remote)
         self._active_pair_code: str = ""
         self._active_pair_issued_mono: float = 0.0
+        self._auth_state_corrupted: bool = False
         self._shutdown_done: bool = True
         self._beacon_target_cache: dict[tuple[str, str], Any] = {}
-        self._host_id: str = load_or_create_host_id(RUNTIME_DIR)
         self._qr_mode = tk.StringVar(
             value="tunnel" if (settings.public_base_url or settings.tunnel_enabled) else "lan"
         )
         self._qr_photo_ref: list[tk.PhotoImage] = []
         self._conv_stats_str = "正在扫描电脑端会话..."
+        self._ecosystem_health: dict[str, Any] = {}
+        self._active_model_override: str = ""
 
         self._op_lock = threading.Lock()
         self._log_queue: queue.Queue[tuple[str, str, str]] = queue.Queue()
@@ -750,6 +1062,7 @@ class LauncherApp:
         self._img_cache: dict[tuple, tk.PhotoImage] = {}
         self._orbs: dict[str, tk.PhotoImage] = {}
 
+        self._init_tray()
         self._configure_window(start_minimized=start_minimized)
         self._configure_dark_styles()
         self._prepare_orb_icons()
@@ -763,24 +1076,33 @@ class LauncherApp:
         if (
             self.settings.beacon_enabled
             and self._ios_pages_url
+            and saved_matches_target
             and self._beacon_pending_nonce
-            and self._beacon_state in {"pages_not_ready", "waiting_pages"}
+            and (
+                self._beacon_state in {"pages_not_ready", "waiting_pages", "pushing", "pages_timeout"}
+                or (self._beacon_state == "decrypt_failed" and bool(saved_bstate.get("pushed")))
+            )
         ):
-            threading.Thread(
-                target=self._poll_pending_beacon_verification,
-                args=(self._ios_pages_url, self._beacon_pending_nonce),
-                daemon=True,
-            ).start()
+            with self._beacon_state_lock:
+                self._start_beacon_poll_locked(
+                    self._beacon_gen,
+                    self._ios_pages_url,
+                    self._beacon_pending_nonce,
+                    self.settings.web_access_token,
+                    enforce_freshness=False,
+                )
         elif (
             self.settings.beacon_enabled
             and self._ios_pages_url
+            and saved_matches_target
             and saved_bstate.get("state") == "verified"
-            and saved_bstate.get("host_id") == self._host_id
-            and saved_bstate.get("pages_url") == self._ios_pages_url
         ):
+            with self._beacon_state_lock:
+                chk_gen = self._beacon_gen
+                chk_tok = self.settings.web_access_token
             threading.Thread(
                 target=self._verify_persisted_beacon_bg,
-                args=(self._ios_pages_url,),
+                args=(self._ios_pages_url, chk_gen, chk_tok),
                 daemon=True,
             ).start()
         self.root.after(160, lambda: self._run_async(self._start_all_worker, False))
@@ -806,7 +1128,7 @@ class LauncherApp:
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
         if start_minimized:
-            self.root.iconify()
+            self._minimize_to_tray()
 
     def _configure_dark_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -1331,6 +1653,20 @@ class LauncherApp:
             font_size=8,
         ).pack(side=tk.RIGHT)
 
+        self.btn_audit = self._make_button(
+            log_hdr,
+            text="🛡 设备与审计",
+            command=self._open_devices_audit_dialog,
+            bg="#162133",
+            hover="#22334D",
+            highlight="#2D4263",
+            fg="#93C5FD",
+            padx=10,
+            pady=2,
+            font_size=8,
+        )
+        self.btn_audit.pack(side=tk.RIGHT, padx=(0, 8))
+
         tk.Checkbutton(
             log_hdr,
             text="显示底层隧道帧",
@@ -1567,7 +1903,7 @@ class LauncherApp:
         )
         try:
             with opener.open(req, timeout=timeout) as resp:
-                return json.loads(resp.read(16384).decode("utf-8", errors="replace"))
+                return json.loads(resp.read(262144).decode("utf-8", errors="replace"))
         except Exception:
             return None
 
@@ -1585,8 +1921,15 @@ class LauncherApp:
     def _refresh_pair_code_worker(self) -> None:
         res = self._admin_request("POST", "/admin/pair")
         if res and res.get("ok") and res.get("code"):
+            self._auth_state_corrupted = False
             self._active_pair_code = str(res["code"])
             self._active_pair_issued_mono = time.monotonic()
+            self._post_ui(self._render_inline_qr)
+        elif res and res.get("error") == "auth_state_corrupted":
+            self._active_pair_code = ""
+            if not bool(getattr(self, "_auth_state_corrupted", False)):
+                self._auth_state_corrupted = True
+                self._enqueue_log("安全", "认证状态处于隔离保护（auth_state 异常），请点击「撤销」轮换密钥或重启服务恢复。", "err")
             self._post_ui(self._render_inline_qr)
 
     def _revoke_tokens_worker(self) -> None:
@@ -1595,29 +1938,33 @@ class LauncherApp:
         if not res or not res.get("ok"):
             self._enqueue_log("安全", "撤销失败：Stayy 服务未就绪或写入 .env 失败。", "err")
             return
+        self._auth_state_corrupted = False
         self.settings = load_settings()
         self._refresh_beacon_target_from_settings()
         closed_n = int(res.get("closed_clients") or 0)
         new_ep = int(res.get("auth_epoch") or 0)
         self._active_pair_code = ""
-        self._beacon_synced = False
-        self._beacon_pending_nonce = ""
-        if self._ios_pages_url:
-            self._beacon_state = "pushing"
-            try:
-                save_beacon_state(
-                    RUNTIME_DIR,
-                    {
-                        "state": "pushing",
-                        "pages_url": self._ios_pages_url,
-                        "host_id": self._host_id,
-                        "pending_nonce": "",
-                        "pushed": False,
-                        "updated_ms": int(time.time() * 1000),
-                    },
-                )
-            except Exception:
-                pass
+        with self._get_beacon_lock():
+            self._beacon_gen += 1
+            self._beacon_synced = False
+            self._beacon_pending_nonce = ""
+            if self._ios_pages_url:
+                self._beacon_state = "pushing"
+                try:
+                    cur_b = load_beacon_state(RUNTIME_DIR)
+                    cur_b.update(
+                        {
+                            "state": "pushing",
+                            "pages_url": self._ios_pages_url,
+                            "host_id": self._host_id,
+                            "pending_nonce": "",
+                            "pushed": False,
+                            "updated_ms": int(time.time() * 1000),
+                        }
+                    )
+                    save_beacon_state(RUNTIME_DIR, cur_b)
+                except Exception:
+                    pass
         pair_res = self._admin_request("POST", "/admin/pair")
         if pair_res and pair_res.get("ok"):
             self._active_pair_code = str(pair_res.get("code") or "")
@@ -1635,6 +1982,183 @@ class LauncherApp:
                 args=(sync_url, self._tunnel_gen),
                 daemon=True,
             ).start()
+
+    def _open_devices_audit_dialog(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Stayy · 已连接设备与安全审计日志")
+        dlg.configure(bg=self.BG)
+        dlg.geometry("760x540")
+        dlg.minsize(640, 440)
+        dlg.transient(self.root)
+
+        hdr = tk.Frame(dlg, bg=self.BG)
+        hdr.pack(fill=tk.X, padx=14, pady=(12, 8))
+        tk.Label(
+            hdr,
+            text="已配对手机设备（支持单设备精确撤销）与脱敏安全审计",
+            bg=self.BG,
+            fg=self.TEXT_PRIMARY,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        status_lbl = tk.Label(
+            dlg,
+            text="正在读取本机设备会话与审计记录...",
+            bg=self.BG,
+            fg=self.TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 8.5),
+            anchor="w",
+        )
+        status_lbl.pack(fill=tk.X, padx=14, pady=(0, 6))
+
+        dev_box = tk.Frame(dlg, bg=self.LOG_BG, highlightbackground="#333333", highlightthickness=1)
+        dev_box.pack(fill=tk.X, padx=14, pady=(0, 10))
+        dev_inner = tk.Frame(dev_box, bg=self.LOG_BG)
+        dev_inner.pack(fill=tk.X, padx=8, pady=6)
+
+        tk.Label(
+            dlg,
+            text="最近高风险操作审计流（已脱敏，不含指令正文/密钥/剪贴板内容）",
+            bg=self.BG,
+            fg=self.TEXT_SECONDARY,
+            font=("Microsoft YaHei UI", 8.5, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, padx=14, pady=(0, 4))
+
+        audit_txt = tk.Text(
+            dlg,
+            height=13,
+            bg=self.LOG_BG,
+            fg=self.TEXT_PRIMARY,
+            font=("Consolas", 9),
+            bd=0,
+            highlightbackground="#333333",
+            highlightthickness=1,
+            wrap=tk.NONE,
+        )
+        audit_txt.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 12))
+        audit_txt.configure(state=tk.DISABLED)
+
+        def _render_data(d_res: dict[str, Any] | None, a_res: dict[str, Any] | None) -> None:
+            if not dlg.winfo_exists():
+                return
+            for child in dev_inner.winfo_children():
+                child.destroy()
+
+            if not d_res or not d_res.get("ok"):
+                status_lbl.configure(text="无法读取管理面：请先启动 Stayy 核心网关服务。", fg=self.AMBER)
+                tk.Label(
+                    dev_inner,
+                    text="暂无设备数据",
+                    bg=self.LOG_BG,
+                    fg=self.TEXT_MUTED,
+                    font=("Microsoft YaHei UI", 9),
+                ).pack(anchor="w")
+            else:
+                ep = int(d_res.get("auth_epoch") or 1)
+                corrupted = bool(d_res.get("state_corrupted"))
+                sessions = list(d_res.get("sessions") or [])
+                if corrupted:
+                    status_lbl.configure(
+                        text="⚠ 检测到 auth_state.json 状态损坏，已启用闭锁拒绝，请点右上角「踢出并换密」恢复。",
+                        fg=self.ROSE,
+                    )
+                else:
+                    status_lbl.configure(
+                        text=f"当前第 {ep} 代密钥 · 已记录设备会话 {len(sessions)} 台",
+                        fg=self.EMERALD,
+                    )
+                if not sessions:
+                    tk.Label(
+                        dev_inner,
+                        text="暂无已记录的 s2 独立设备会话（新扫码配对的手机会显示在此处）",
+                        bg=self.LOG_BG,
+                        fg=self.TEXT_MUTED,
+                        font=("Microsoft YaHei UI", 8.5),
+                    ).pack(anchor="w", pady=2)
+                for row in sessions[:8]:
+                    sid = str(row.get("session_id") or "")
+                    lbl = str(row.get("device_label") or "Unknown")
+                    ip_s = str(row.get("ip") or "-")
+                    n_conn = int(row.get("online_connections") or 0)
+                    online_tag = f"在线({n_conn})" if n_conn > 0 else "离线"
+                    r_frm = tk.Frame(dev_inner, bg=self.LOG_BG)
+                    r_frm.pack(fill=tk.X, pady=2)
+                    tk.Label(
+                        r_frm,
+                        text=f"• {lbl}  |  {ip_s}  |  {sid}  |  {online_tag}",
+                        bg=self.LOG_BG,
+                        fg=self.TEXT_PRIMARY if n_conn > 0 else self.TEXT_SECONDARY,
+                        font=("Consolas", 9),
+                        anchor="w",
+                    ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                    def _do_revoke_one(target_sid: str = sid) -> None:
+                        def _w() -> None:
+                            res = self._admin_request(
+                                "POST",
+                                "/admin/devices/revoke",
+                                timeout=3.0,
+                                payload={"session_id": target_sid},
+                            )
+                            if res and res.get("ok"):
+                                self._enqueue_log(
+                                    "安全",
+                                    f"已单独撤销设备 {target_sid}（断开 {res.get('closed_clients', 0)} 个连接）。",
+                                    "warn",
+                                )
+                            else:
+                                err_s = (res or {}).get("error", "请求失败")
+                                self._enqueue_log("安全", f"单设备撤销失败：{err_s}", "err")
+                            _load_bg()
+
+                        threading.Thread(target=_w, daemon=True).start()
+
+                    self._make_button(
+                        r_frm,
+                        text="撤销此设备",
+                        command=_do_revoke_one,
+                        bg="#3B1D24",
+                        hover="#5C2532",
+                        fg="#FCA5A5",
+                        padx=8,
+                        pady=2,
+                        font_size=8,
+                    ).pack(side=tk.RIGHT)
+
+            entries = list((a_res or {}).get("entries") or [])
+            audit_txt.configure(state=tk.NORMAL)
+            audit_txt.delete("1.0", tk.END)
+            if not entries:
+                audit_txt.insert(tk.END, "（暂无审计记录）\n")
+            else:
+                for ent in entries:
+                    ts_s = str(ent.get("ts_iso") or ent.get("ts") or "")
+                    ev = str(ent.get("event") or "")
+                    dlbl = str(ent.get("device_label") or "-")
+                    aip = str(ent.get("actor_ip") or "-")
+                    sid_s = str(ent.get("session_id") or "-")
+                    det = json.dumps(ent.get("details") or {}, ensure_ascii=False)
+                    audit_txt.insert(tk.END, f"{ts_s}  [{ev}]  {dlbl} ({aip}, {sid_s})  {det}\n")
+            audit_txt.configure(state=tk.DISABLED)
+
+        def _load_bg() -> None:
+            d_res = self._admin_request("GET", "/admin/devices", timeout=2.5)
+            a_res = self._admin_request("GET", "/admin/audit?limit=60", timeout=2.5)
+            self._post_ui(lambda: _render_data(d_res, a_res))
+
+        self._make_button(
+            hdr,
+            text="↻ 刷新",
+            command=lambda: threading.Thread(target=_load_bg, daemon=True).start(),
+            bg=self.PILL_SLATE,
+            hover=self.PILL_SLATE_HOVER,
+            padx=9,
+            pady=2,
+            font_size=8,
+        ).pack(side=tk.RIGHT)
+
+        threading.Thread(target=_load_bg, daemon=True).start()
 
     def _current_qr_url(self) -> str:
         tok = self.settings.web_access_token
@@ -1692,26 +2216,105 @@ class LauncherApp:
             self._render_inline_qr()
             return
 
-        self._beacon_enabling = True
-        self._beacon_synced = False
-        self._beacon_pending_nonce = ""
-        self._beacon_state = "pushing"
+        lock = self._get_beacon_lock()
+        with lock:
+            self._beacon_gen += 1
+            beacon_gen = self._beacon_gen
+            self._beacon_enabling = True
+            self._beacon_synced = False
+            self._beacon_pending_nonce = ""
+            self._beacon_state = "pushing"
         self._render_inline_qr()
         threading.Thread(
             target=self._enable_permanent_app_worker,
-            args=(cand_rem, target),
+            args=(cand_rem, target, beacon_gen),
             daemon=True,
         ).start()
 
-    def _enable_permanent_app_worker(self, explicit_remote: str, target: tuple[str, str, str, str]) -> None:
+    def _get_beacon_lock(self) -> threading.Lock:
+        lock = getattr(self, "_beacon_state_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._beacon_state_lock = lock
+        if not hasattr(self, "_beacon_gen"):
+            self._beacon_gen = 0
+        if not hasattr(self, "_beacon_active_poll_gen"):
+            self._beacon_active_poll_gen = 0
+        if not hasattr(self, "_beacon_active_poll_key"):
+            self._beacon_active_poll_key = None
+        if not hasattr(self, "_closing"):
+            self._closing = False
+        return lock
+
+    def _start_beacon_poll_locked(
+        self,
+        gen: int,
+        pages_url: str,
+        expected_nonce: str,
+        token_snap: str,
+        *,
+        enforce_freshness: bool = True,
+    ) -> bool:
+        if (
+            getattr(self, "_closing", False)
+            or not pages_url
+            or not expected_nonce
+            or gen != getattr(self, "_beacon_gen", 0)
+            or token_snap != self.settings.web_access_token
+            or expected_nonce != getattr(self, "_beacon_pending_nonce", "")
+        ):
+            return False
+        poll_key = (gen, expected_nonce)
+        if getattr(self, "_beacon_active_poll_key", None) == poll_key:
+            return False
+        self._beacon_active_poll_gen = gen
+        self._beacon_active_poll_key = poll_key
+        threading.Thread(
+            target=self._poll_pending_beacon_verification,
+            args=(pages_url, expected_nonce),
+            kwargs={
+                "poll_gen": gen,
+                "token_snap": token_snap,
+                "enforce_freshness": enforce_freshness,
+            },
+            daemon=True,
+        ).start()
+        return True
+
+    def _resolve_beacon_static_dir(self) -> Path | None:
+        """若启用 STAYY_FRONTEND_V2 且 static_v2 构建产物就绪，则返回供信标同步的 V2 目录；否则回退默认 V1 目录。"""
+        if bool(getattr(self.settings, "stayy_frontend_v2", False)):
+            candidates = [Path(self.settings.project_dir) / "src" / "stayy" / "static_v2"]
+            if IS_FROZEN:
+                candidates.extend(
+                    [
+                        BUNDLE_DIR / "stayy" / "static_v2",
+                        BUNDLE_DIR / "src" / "stayy" / "static_v2",
+                    ]
+                )
+            for cand in candidates:
+                if (cand / "index.html").is_file():
+                    return cand
+        return None
+
+    def _enable_permanent_app_worker(
+        self,
+        explicit_remote: str,
+        target: tuple[str, str, str, str],
+        beacon_gen: int = 0,
+    ) -> None:
+        lock = self._get_beacon_lock()
         try:
             remote_url, owner, repo, pages_url = target
             lan_url = f"http://{get_lan_ipv4()}:{self.settings.web_pwa_port}"
-            tun_url = self.settings.public_base_url or self._tunnel_url or lan_url
+            pub_url = str(getattr(self.settings, "public_base_url", "") or "").strip()
+            tun_url = pub_url or self._tunnel_url or lan_url
+            snap_tok = self.settings.web_access_token
             meta: dict[str, Any] = {}
+            named_url = pub_url if pub_url.startswith("https://") else ""
             ok, state_code, info = publish_ios_pwa_and_beacon(
                 self.settings.project_dir,
-                access_token=self.settings.web_access_token,
+                access_token=snap_tok,
                 tunnel_url=tun_url,
                 lan_url=lan_url,
                 host_id=self._host_id,
@@ -1722,116 +2325,227 @@ class LauncherApp:
                 verify_live=True,
                 runtime_dir=RUNTIME_DIR,
                 out_meta=meta,
+                tailscale_url=str(getattr(self.settings, "tailscale_https_url", "") or ""),
+                named_tunnel_url=named_url,
+                host_label=str(getattr(self.settings, "host_label", "") or ""),
+                static_dir=self._resolve_beacon_static_dir(),
             )
-            if meta.get("pushed"):
-                try:
-                    atomic_update_env_vars(
-                        PROJECT_DIR / ".env",
-                        {"BEACON_ENABLED": "true", "BEACON_GIT_REMOTE": remote_url},
+            with lock:
+                if (
+                    self._closing
+                    or (beacon_gen and beacon_gen != self._beacon_gen)
+                    or snap_tok != self.settings.web_access_token
+                ):
+                    return
+                if meta.get("pushed"):
+                    try:
+                        atomic_update_env_vars(
+                            PROJECT_DIR / ".env",
+                            {"BEACON_ENABLED": "true", "BEACON_GIT_REMOTE": remote_url},
+                        )
+                        self.settings.beacon_enabled = True
+                        self.settings.beacon_git_remote = remote_url
+                        self._ios_pages_url = pages_url
+                    except Exception as exc:
+                        self._enqueue_log("Tunnel", f"写入永久 App 配置失败：{exc}", "err")
+                self._beacon_pending_nonce = str(meta.get("pending_nonce") or "")
+                self._beacon_state = state_code
+                self._beacon_synced = bool(ok)
+                if ok:
+                    self._enqueue_log("Tunnel", f"✓ 永久手机 App 已验真就绪 -> {pages_url}", "tunnel")
+                elif (
+                    state_code == "pages_not_ready"
+                    or (state_code == "decrypt_failed" and bool(meta.get("pushed")))
+                ) and self._beacon_pending_nonce:
+                    self._enqueue_log(
+                        "Tunnel",
+                        f"已推送到 {owner}/{repo}:{self.settings.beacon_branch}，正在等待 GitHub Pages 构建生效（生效前不出码）...",
+                        "warn",
                     )
-                    self.settings.beacon_enabled = True
-                    self.settings.beacon_git_remote = remote_url
-                    self._ios_pages_url = pages_url
-                except Exception as exc:
-                    self._enqueue_log("Tunnel", f"写入永久 App 配置失败：{exc}", "err")
-            self._beacon_pending_nonce = str(meta.get("pending_nonce") or "")
-            self._beacon_state = state_code
-            self._beacon_synced = bool(ok)
-            if ok:
-                self._enqueue_log("Tunnel", f"✓ 永久手机 App 已验真就绪 -> {pages_url}", "tunnel")
-            elif state_code == "pages_not_ready" and self._beacon_pending_nonce:
-                self._enqueue_log(
-                    "Tunnel",
-                    f"已推送到 {owner}/{repo}:{self.settings.beacon_branch}，正在等待 GitHub Pages 构建生效（生效前不出码）...",
-                    "warn",
-                )
-                threading.Thread(
-                    target=self._poll_pending_beacon_verification,
-                    args=(pages_url, self._beacon_pending_nonce),
-                    daemon=True,
-                ).start()
-            else:
-                self._enqueue_log("Tunnel", f"永久 App 同步未就绪 [{state_code}]：{info}", "warn")
+                    self._start_beacon_poll_locked(
+                        beacon_gen or self._beacon_gen,
+                        pages_url,
+                        self._beacon_pending_nonce,
+                        snap_tok,
+                    )
+                else:
+                    self._enqueue_log("Tunnel", f"永久 App 同步未就绪 [{state_code}]：{info}", "warn")
         finally:
             self._beacon_enabling = False
             self._post_ui(self._render_inline_qr)
 
-    def _poll_pending_beacon_verification(self, pages_url: str, expected_nonce: str) -> None:
-        for _ in range(12):
-            if self._closing or not expected_nonce or expected_nonce != self._beacon_pending_nonce:
-                return
-            time.sleep(8.0)
-            if self._closing or expected_nonce != self._beacon_pending_nonce:
-                return
-            ok, scode, detail = verify_published_beacon(
-                pages_url,
-                self.settings.web_access_token,
-                self._host_id,
-                expected_nonce,
-                timeout=6.0,
-            )
-            if expected_nonce != self._beacon_pending_nonce:
-                return
-            if ok:
-                self._beacon_synced = True
-                self._beacon_state = "verified"
+    def _poll_pending_beacon_verification(
+        self,
+        pages_url: str,
+        expected_nonce: str,
+        *,
+        poll_gen: int = 0,
+        token_snap: str = "",
+        enforce_freshness: bool = True,
+    ) -> None:
+        lock = self._get_beacon_lock()
+        eff_tok = token_snap or self.settings.web_access_token
+        poll_key = (poll_gen, expected_nonce)
+        last_detail = ""
+        try:
+            for _ in range(12):
+                with lock:
+                    if (
+                        self._closing
+                        or not expected_nonce
+                        or poll_gen != self._beacon_gen
+                        or eff_tok != self.settings.web_access_token
+                        or expected_nonce != self._beacon_pending_nonce
+                    ):
+                        return
+                time.sleep(8.0)
+                with lock:
+                    if (
+                        self._closing
+                        or poll_gen != self._beacon_gen
+                        or eff_tok != self.settings.web_access_token
+                        or expected_nonce != self._beacon_pending_nonce
+                    ):
+                        return
+                ok, scode, detail = verify_published_beacon(
+                    pages_url,
+                    eff_tok,
+                    self._host_id,
+                    expected_nonce,
+                    timeout=6.0,
+                    enforce_freshness=enforce_freshness,
+                    allow_post_push_stale_host=True,
+                )
+                if detail:
+                    last_detail = detail
+                if ok:
+                    with lock:
+                        if (
+                            self._closing
+                            or poll_gen != self._beacon_gen
+                            or eff_tok != self.settings.web_access_token
+                            or expected_nonce != self._beacon_pending_nonce
+                        ):
+                            return
+                        self._beacon_synced = True
+                        self._beacon_state = "verified"
+                        try:
+                            cur = load_beacon_state(RUNTIME_DIR)
+                            cur.update(
+                                {
+                                    "state": "verified",
+                                    "pages_url": pages_url,
+                                    "host_id": self._host_id,
+                                    "pending_nonce": expected_nonce,
+                                    "pushed": True,
+                                    "updated_ms": int(time.time() * 1000),
+                                }
+                            )
+                            save_beacon_state(RUNTIME_DIR, cur)
+                        except Exception:
+                            pass
+                    self._enqueue_log("Tunnel", f"✓ GitHub Pages 已正式生效 -> {pages_url}", "tunnel")
+                    self._post_ui(self._render_inline_qr)
+                    return
+                if scode in {"host_conflict", "auth_denied"}:
+                    with lock:
+                        if (
+                            self._closing
+                            or poll_gen != self._beacon_gen
+                            or eff_tok != self.settings.web_access_token
+                            or expected_nonce != self._beacon_pending_nonce
+                        ):
+                            return
+                        self._beacon_state = scode
+                        self._beacon_synced = False
+                        self._beacon_pending_nonce = ""
+                        try:
+                            cur = load_beacon_state(RUNTIME_DIR)
+                            cur.update(
+                                {
+                                    "state": scode,
+                                    "pages_url": pages_url,
+                                    "host_id": self._host_id,
+                                    "pending_nonce": "",
+                                    "updated_ms": int(time.time() * 1000),
+                                }
+                            )
+                            save_beacon_state(RUNTIME_DIR, cur)
+                        except Exception:
+                            pass
+                    self._enqueue_log(
+                        "Tunnel",
+                        detail if scode == "auth_denied" else "目标 GitHub Pages 与本机 host_id 冲突，已停止等待。",
+                        "err",
+                    )
+                    self._post_ui(self._render_inline_qr)
+                    return
+
+            with lock:
+                if (
+                    self._closing
+                    or poll_gen != self._beacon_gen
+                    or eff_tok != self.settings.web_access_token
+                    or expected_nonce != self._beacon_pending_nonce
+                ):
+                    return
+                self._beacon_synced = False
+                self._beacon_state = "pages_timeout"
                 try:
                     cur = load_beacon_state(RUNTIME_DIR)
                     cur.update(
                         {
-                            "state": "verified",
+                            "state": "pages_timeout",
                             "pages_url": pages_url,
                             "host_id": self._host_id,
                             "pending_nonce": expected_nonce,
+                            "pushed": True,
                             "updated_ms": int(time.time() * 1000),
                         }
                     )
                     save_beacon_state(RUNTIME_DIR, cur)
                 except Exception:
                     pass
-                self._enqueue_log("Tunnel", f"✓ GitHub Pages 已正式生效 -> {pages_url}", "tunnel")
-                self._post_ui(self._render_inline_qr)
-                return
-            if scode in {"host_conflict", "auth_denied"}:
-                self._beacon_state = scode
-                self._beacon_synced = False
-                try:
-                    cur = load_beacon_state(RUNTIME_DIR)
-                    cur.update(
-                        {
-                            "state": scode,
-                            "pages_url": pages_url,
-                            "host_id": self._host_id,
-                            "pending_nonce": "",
-                            "updated_ms": int(time.time() * 1000),
-                        }
-                    )
-                    save_beacon_state(RUNTIME_DIR, cur)
-                except Exception:
-                    pass
-                self._enqueue_log("Tunnel", detail if scode == "auth_denied" else "目标 GitHub Pages 与本机 host_id 冲突，已停止等待。", "err")
-                self._post_ui(self._render_inline_qr)
-                return
+            hint = f"（{last_detail}）" if last_detail else ""
+            self._enqueue_log("Tunnel", f"等待 GitHub Pages 生效超时，请确认 Pages 部署状态后重试{hint}", "warn")
+            self._post_ui(self._render_inline_qr)
+        finally:
+            with lock:
+                if getattr(self, "_beacon_active_poll_key", None) == poll_key:
+                    self._beacon_active_poll_key = None
+                    self._beacon_active_poll_gen = 0
 
-    def _verify_persisted_beacon_bg(self, pages_url: str) -> None:
+    def _verify_persisted_beacon_bg(
+        self,
+        pages_url: str,
+        check_gen: int = 0,
+        token_snap: str = "",
+    ) -> None:
+        lock = self._get_beacon_lock()
+        eff_tok = token_snap or self.settings.web_access_token
         ok, scode, detail = verify_published_beacon(
             pages_url,
-            self.settings.web_access_token,
+            eff_tok,
             self._host_id,
             "",
             timeout=6.0,
             ignore_nonce=True,
         )
-        if self._closing:
-            return
-        if ok:
-            self._beacon_synced = True
-            self._beacon_state = "verified"
-            self._enqueue_log("Tunnel", f"✓ 已核验本机历史信标依然归属当前密钥 -> {pages_url}", "tunnel")
-        elif scode in {"host_conflict", "decrypt_failed", "auth_denied"}:
-            self._beacon_synced = False
-            self._beacon_state = scode
-            self._enqueue_log("Tunnel", f"历史信标核验失效 [{scode}]：{detail}", "warn")
+        with lock:
+            if (
+                self._closing
+                or check_gen != self._beacon_gen
+                or eff_tok != self.settings.web_access_token
+            ):
+                return
+            if ok:
+                self._beacon_synced = True
+                self._beacon_state = "verified"
+                self._enqueue_log("Tunnel", f"✓ 已核验本机历史信标依然归属当前密钥 -> {pages_url}", "tunnel")
+            elif scode in {"host_conflict", "decrypt_failed", "auth_denied"}:
+                self._beacon_synced = False
+                self._beacon_state = scode
+                self._enqueue_log("Tunnel", f"历史信标核验失效 [{scode}]：{detail}", "warn")
         self._post_ui(self._render_inline_qr)
 
     def _render_inline_qr(self) -> None:
@@ -1850,6 +2564,19 @@ class LauncherApp:
             fg = "#0D0D0D" if active else "#B4B4B4"
             btn._base_bg = bg  # type: ignore[attr-defined]
             btn.configure(bg=bg, fg=fg)
+
+        if bool(getattr(self, "_auth_state_corrupted", False)):
+            if self._beacon_setup_frame.winfo_ismapped():
+                self._beacon_setup_frame.pack_forget()
+            if not self.qr_img_lbl.winfo_ismapped():
+                self.qr_img_lbl.pack(pady=(6, 2), before=self.qr_url_lbl)
+            self._qr_photo_ref.clear()
+            self.qr_img_lbl.configure(
+                image="",
+                text="\n认证状态隔离保护中（auth_state 异常）\n请点击下方「撤销」轮换密钥以恢复配对\n",
+            )
+            self.qr_url_lbl.configure(text="⚠ 隔离保护中，已暂停签发配对码")
+            return
 
         if m == "ios" and not self.settings.public_base_url and not (self._ios_pages_url and self._beacon_synced):
             self.qr_img_lbl.pack_forget()
@@ -1877,6 +2604,10 @@ class LauncherApp:
                 state_tip = "正在推送静态壳并读回验真，请稍候..."
             elif self._beacon_state in {"pages_not_ready", "waiting_pages"}:
                 state_tip = "已推送，等待 GitHub Pages 部署生效（旧版或 404 期间不出码）。请确保仓库 Pages 源为 gh-pages 分支。"
+            elif self._beacon_state == "pages_timeout":
+                state_tip = "等待 GitHub Pages 生效超时，请检查仓库 Actions/Pages 部署状态后点击「重新检测/同步」。"
+            elif self._beacon_state == "ownership_unverified":
+                state_tip = "无法核实远端信标分支状态（git ls-remote 失败或未授权），已阻止覆盖推送，请检查网络或凭据。"
             elif self._beacon_state == "auth_denied":
                 state_tip = "权限受限（HTTP 401/403）：请将目标仓库设为 Public 公开，或在 GitHub Pages 设置页确认已启用 Pages。"
             elif self._beacon_state == "push_failed":
@@ -1891,9 +2622,9 @@ class LauncherApp:
                 state_tip = "仅发布静态 PWA 壳与加密信标，明文密钥永不入库/不进日志。"
             self._beacon_setup_desc.configure(text=f"{target_line}\n{state_tip}")
             self._beacon_enable_btn.configure(
-                text="同步验真中..." if self._beacon_enabling else ("重新检测/同步" if self._beacon_state in {"pages_not_ready", "auth_denied", "decrypt_failed"} else "一键启用并同步信标")
+                text="同步验真中..." if self._beacon_enabling else ("重新检测/同步" if self._beacon_state in {"pages_not_ready", "pages_timeout", "auth_denied", "decrypt_failed", "ownership_unverified"} else "一键启用并同步信标")
             )
-            if self._beacon_state in {"pages_not_ready", "waiting_pages", "auth_denied"} and cand:
+            if self._beacon_state in {"pages_not_ready", "waiting_pages", "pages_timeout", "auth_denied"} and cand:
                 if not self._beacon_pages_btn.winfo_ismapped():
                     self._beacon_pages_btn.pack(side=tk.LEFT, padx=(6, 0))
             elif self._beacon_pages_btn.winfo_ismapped():
@@ -1965,11 +2696,18 @@ class LauncherApp:
         def _worker() -> None:
             res = self._admin_request("POST", "/admin/pair")
             new_code = str(res["code"]) if (res and res.get("ok") and res.get("code")) else ""
+            err_code = str(res.get("error") or "") if isinstance(res, dict) else ""
 
             def _apply() -> None:
                 if self._closing:
                     return
+                if err_code == "auth_state_corrupted":
+                    self._active_pair_code = ""
+                    self._auth_state_corrupted = True
+                    self._render_inline_qr()
+                    return
                 if new_code:
+                    self._auth_state_corrupted = False
                     self._active_pair_code = new_code
                     self._active_pair_issued_mono = time.monotonic()
                 u = self._current_qr_url()
@@ -1986,13 +2724,18 @@ class LauncherApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _local_probe_host(self) -> str:
+        raw_host = str(getattr(self.settings, "web_pwa_host", "0.0.0.0") or "0.0.0.0")
+        return resolve_local_probe_host(raw_host)
+
     def _open_local_browser(self) -> None:
         def _worker() -> None:
+            url_host = format_http_host(self._local_probe_host())
             res = self._admin_request("POST", "/admin/pair")
             if res and res.get("ok") and res.get("code"):
-                url = f"http://127.0.0.1:{self.settings.web_pwa_port}/#pair={res['code']}"
+                url = f"http://{url_host}:{self.settings.web_pwa_port}/#pair={res['code']}"
             else:
-                url = f"http://127.0.0.1:{self.settings.web_pwa_port}/"
+                url = f"http://{url_host}:{self.settings.web_pwa_port}/"
             self._post_ui(lambda target=url: webbrowser.open(target))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2026,11 +2769,7 @@ class LauncherApp:
             if n_cli + n_other > 0:
                 parts.append(f"其他 {n_cli + n_other}")
             self._conv_stats_str = f"{' · '.join(parts)}（共 {len(items)}）"
-            self._post_ui(
-                lambda: self.engine_detail_lbl.configure(
-                    text=f"模型：{self.settings.active_model}  ·  会话：{self._conv_stats_str}"
-                )
-            )
+            self._post_ui(self._refresh_engine_detail_label)
         except Exception:
             pass
 
@@ -2052,19 +2791,39 @@ class LauncherApp:
         msg = "已开启防自动休眠保活（屏幕仍可正常熄灭省电）。" if want else "已关闭防休眠保活。"
         self._enqueue_log("系统", msg, "sys")
 
+    def _persist_and_apply_capability_toggle(
+        self,
+        env_key: str,
+        payload_key: str,
+        want: bool,
+        label: str,
+    ) -> tuple[bool, bool, str]:
+        env_path = self.settings.project_dir / ".env"
+        try:
+            atomic_update_env_vars(env_path, {env_key: "true" if want else "false"})
+        except Exception as exc:
+            return False, False, f"更新「{label}」配置失败（无法写入 .env：{exc}）。"
+
+        self.settings = load_settings()
+        res = self._admin_request("POST", "/admin/capabilities", payload={payload_key: want})
+        state_txt = "已开启" if want else "已关闭"
+        if res and res.get("ok"):
+            return True, True, f"{state_txt}「{label}」（已实时下发至在线网关）。"
+        return True, False, f"{state_txt}「{label}」（已保存，下次启动生效）。"
+
     def _apply_capability_toggle(self, env_key: str, payload_key: str, want: bool, label: str) -> None:
         def _worker() -> None:
-            env_path = self.settings.project_dir / ".env"
-            ok_env = atomic_update_env_vars(env_path, {env_key: "true" if want else "false"})
-            self.settings = load_settings()
-            res = self._admin_request("POST", "/admin/capabilities", payload={payload_key: want})
-            state_txt = "已开启" if want else "已关闭"
-            if res and res.get("ok"):
-                self._enqueue_log("安全", f"{state_txt}「{label}」（已实时下发至在线网关）。", "sys")
-            elif ok_env:
-                self._enqueue_log("安全", f"{state_txt}「{label}」（已写入 .env，网关启动后生效）。", "sys")
+            ok_env, _applied_live, msg = self._persist_and_apply_capability_toggle(
+                env_key, payload_key, want, label
+            )
+            if ok_env:
+                self._enqueue_log("安全", msg, "sys")
             else:
-                self._enqueue_log("安全", f"更新「{label}」配置失败（无法写入 .env）。", "err")
+                if payload_key == "remote_desktop" and hasattr(self, "_remote_desktop_var"):
+                    self._post_ui(lambda: self._remote_desktop_var.set(not want))
+                elif payload_key == "remote_clipboard" and hasattr(self, "_remote_clipboard_var"):
+                    self._post_ui(lambda: self._remote_clipboard_var.set(not want))
+                self._enqueue_log("安全", msg, "err")
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2091,43 +2850,50 @@ class LauncherApp:
     def _drain_ui_and_logs(self) -> None:
         if self._closing:
             return
-        for _ in range(50):
-            try:
-                fn = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                fn()
-            except tk.TclError:
-                return
+        try:
+            for _ in range(50):
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except tk.TclError:
+                    return
+                except Exception as exc:
+                    self._enqueue_log("系统", f"界面回调异常：{exc}", "warn")
 
-        batch: list[tuple[str, str, str, str]] = []
-        for _ in range(80):
-            try:
-                ts, source, payload = self._log_queue.get_nowait()
-            except queue.Empty:
-                break
-            tag, _, msg = payload.partition("|")
-            batch.append((ts, source, tag, msg))
+            batch: list[tuple[str, str, str, str]] = []
+            for _ in range(80):
+                try:
+                    ts, source, payload = self._log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                tag, _, msg = payload.partition("|")
+                batch.append((ts, source, tag, msg))
 
-        if batch:
-            self.log_text.configure(state=tk.NORMAL)
-            for ts, source, tag, msg in batch:
-                self.log_text.insert(tk.END, f"{ts}  ", "ts")
-                self.log_text.insert(tk.END, f"[{source}] ", tag)
-                self.log_text.insert(
-                    tk.END,
-                    f"{msg}\n",
-                    "err" if tag == "err" else ("warn" if tag == "warn" else ""),
-                )
+            if batch:
+                self.log_text.configure(state=tk.NORMAL)
+                for ts, source, tag, msg in batch:
+                    self.log_text.insert(tk.END, f"{ts}  ", "ts")
+                    self.log_text.insert(tk.END, f"[{source}] ", tag)
+                    self.log_text.insert(
+                        tk.END,
+                        f"{msg}\n",
+                        "err" if tag == "err" else ("warn" if tag == "warn" else ""),
+                    )
 
-            line_count = int(self.log_text.index("end-1c").split(".")[0])
-            if line_count > self.MAX_LOG_LINES:
-                self.log_text.delete("1.0", f"{line_count - self.MAX_LOG_LINES}.0")
-            self.log_text.see(tk.END)
-            self.log_text.configure(state=tk.DISABLED)
-
-        self.root.after(80, self._drain_ui_and_logs)
+                line_count = int(self.log_text.index("end-1c").split(".")[0])
+                if line_count > self.MAX_LOG_LINES:
+                    self.log_text.delete("1.0", f"{line_count - self.MAX_LOG_LINES}.0")
+                self.log_text.see(tk.END)
+                self.log_text.configure(state=tk.DISABLED)
+        except tk.TclError:
+            return
+        finally:
+            if not self._closing:
+                with contextlib.suppress(tk.TclError):
+                    self.root.after(80, self._drain_ui_and_logs)
 
     def _schedule_health_poll(self) -> None:
         if self._closing:
@@ -2165,27 +2931,56 @@ class LauncherApp:
     def _health_poll_once(self, force: bool = False) -> None:
         if self._closing or (self._busy and not force):
             return
-        gw_ident = probe_stayy_gateway_identity("127.0.0.1", self.settings.web_pwa_port, timeout=0.45)
+        probe_host = self._local_probe_host()
+        gw_ident = probe_stayy_gateway_identity(
+            probe_host,
+            self.settings.web_pwa_port,
+            timeout=0.45,
+            expected_host_id=str(getattr(self, "_host_id", "") or ""),
+        )
         pwa_open = gw_ident == "stayy"
         if pwa_open:
-            need_pair_refresh = (
-                not self._active_pair_code
-                or (time.monotonic() - self._active_pair_issued_mono) >= 240.0
+            extra_hdrs = {"X-Check-Pair-Code": self._active_pair_code} if self._active_pair_code else None
+            chk = self._admin_request(
+                "GET",
+                "/admin/health",
+                timeout=1.2,
+                extra_headers=extra_hdrs,
             )
-            if not need_pair_refresh:
-                chk = self._admin_request(
-                    "GET",
-                    "/admin/health",
-                    timeout=1.2,
-                    extra_headers={"X-Check-Pair-Code": self._active_pair_code},
+            if chk and chk.get("ok") and isinstance(chk.get("ecosystem"), dict):
+                self._ecosystem_health = dict(chk["ecosystem"])
+            elif not chk or not chk.get("ok"):
+                self._ecosystem_health = {}
+        else:
+            self._ecosystem_health = {}
+            if chk and chk.get("ok") and chk.get("state_corrupted") is True:
+                self._active_pair_code = ""
+                if not bool(getattr(self, "_auth_state_corrupted", False)):
+                    self._auth_state_corrupted = True
+                    self._enqueue_log("安全", "认证状态处于隔离保护（auth_state 异常），请点击「撤销」轮换密钥或重启服务恢复。", "err")
+                    self._post_ui(self._render_inline_qr)
+            elif chk and chk.get("ok") and not chk.get("state_corrupted"):
+                was_corrupted = bool(getattr(self, "_auth_state_corrupted", False))
+                self._auth_state_corrupted = False
+                need_pair_refresh = (
+                    not self._active_pair_code
+                    or (time.monotonic() - self._active_pair_issued_mono) >= 240.0
+                    or chk.get("pair_code_valid") is False
                 )
-                if chk and chk.get("ok") and chk.get("pair_code_valid") is False:
-                    need_pair_refresh = True
-            if need_pair_refresh:
-                res = self._admin_request("POST", "/admin/pair")
-                if res and res.get("ok") and res.get("code"):
-                    self._active_pair_code = str(res["code"])
-                    self._active_pair_issued_mono = time.monotonic()
+                if need_pair_refresh:
+                    res = self._admin_request("POST", "/admin/pair")
+                    if res and res.get("ok") and res.get("code"):
+                        self._active_pair_code = str(res["code"])
+                        self._active_pair_issued_mono = time.monotonic()
+                        self._post_ui(self._render_inline_qr)
+                    elif res and res.get("error") == "auth_state_corrupted":
+                        self._active_pair_code = ""
+                        self._auth_state_corrupted = True
+                        self._enqueue_log("安全", "认证状态处于隔离保护（auth_state 异常），请点击「撤销」轮换密钥或重启服务恢复。", "err")
+                        self._post_ui(self._render_inline_qr)
+                    elif was_corrupted:
+                        self._post_ui(self._render_inline_qr)
+                elif was_corrupted:
                     self._post_ui(self._render_inline_qr)
         srv_alive = self._server_proc is not None and self._server_proc.poll() is None
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
@@ -2197,6 +2992,42 @@ class LauncherApp:
             self._tunnel_ready_conns = max(0, int(ready_conns))
             if tun_ready:
                 self._tunnel_unready_since_mono = 0.0
+                if (
+                    self._pending_named_tunnel_url
+                    and not self._tunnel_url
+                    and pwa_open
+                    and (srv_alive or self._server_external)
+                ):
+                    cand_url = self._pending_named_tunnel_url
+                    snap_gen = self._tunnel_gen
+                    snap_proc = self._tunnel_proc
+                    ok_pub_e2e = probe_tunnel_e2e_ping(cand_url, "stayy", timeout=4.0)
+                    tun_still_alive = snap_proc is not None and snap_proc.poll() is None
+                    if (
+                        ok_pub_e2e
+                        and not self._closing
+                        and tun_still_alive
+                        and self._tunnel_gen == snap_gen
+                        and self._tunnel_proc is snap_proc
+                        and self._pending_named_tunnel_url == cand_url
+                        and not self._tunnel_url
+                    ):
+                        self._tunnel_url = cand_url
+                        self._pending_named_tunnel_url = ""
+                        self._tunnel_last_e2e_check_mono = time.monotonic()
+                        self._tunnel_e2e_fail_count = 0
+                        self._enqueue_log(
+                            "Tunnel",
+                            f"Cloudflare Named Tunnel 已就绪：{self._tunnel_url}",
+                            "tunnel",
+                        )
+                        self._post_ui(self._render_inline_qr)
+                        if self.settings.beacon_enabled and self._ios_pages_url and not self._closing:
+                            threading.Thread(
+                                target=self._sync_ios_beacon_worker,
+                                args=(self._tunnel_url, self._tunnel_gen),
+                                daemon=True,
+                            ).start()
                 if self._tunnel_started_mono > 0.0 and (now_m - self._tunnel_started_mono) >= 35.0:
                     self._tunnel_consecutive_restarts = 0
                 if (
@@ -2217,6 +3048,8 @@ class LauncherApp:
         else:
             self._tunnel_ready_conns = 0
             self._tunnel_unready_since_mono = 0.0
+            if not tun_alive:
+                self._pending_named_tunnel_url = ""
 
         tun_zombie = tun_alive and (
             (self._tunnel_unready_since_mono > 0.0 and (now_m - self._tunnel_unready_since_mono) >= 30.0)
@@ -2235,6 +3068,7 @@ class LauncherApp:
             self._desired_running
             and not self._busy
             and not self._port_conflict
+            and not self._tunnel_config_error
             and self.settings.web_pwa_enabled
             and self.settings.tunnel_enabled
             and pwa_open
@@ -2289,6 +3123,7 @@ class LauncherApp:
                             kill_pid_tree(tun_proc_cur.pid)
                             self._tunnel_proc = None
                             self._tunnel_url = ""
+                            self._pending_named_tunnel_url = ""
                         else:
                             self._enqueue_log("Tunnel", "检测到外网加密隧道中断，正在自动重连并同步信标...", "warn")
                         self._launch_tunnel()
@@ -2306,6 +3141,13 @@ class LauncherApp:
             return
         lan_ip = get_lan_ipv4()
         port = self.settings.web_pwa_port
+
+        eco_snapshot = dict(self._ecosystem_health) if pwa_open else {}
+        eco_summary = format_ecosystem_status_summary(eco_snapshot if eco_snapshot else None)
+        if self._tray is not None:
+            self._tray.set_service_running(bool(pwa_open and (srv_alive or self._server_external) and not self._port_conflict))
+            self._tray.set_ecosystem_summary(eco_summary)
+        self._refresh_engine_detail_label(eco_summary=eco_summary)
 
         if self._port_conflict:
             self._set_card(
@@ -2358,6 +3200,16 @@ class LauncherApp:
                 self.net_detail_lbl.configure(
                     text=f"局域网：http://{lan_ip}:{port}   ·   正重连 Cloudflare Edge..."
                 )
+            elif self._tunnel_config_error:
+                self._set_card(
+                    self.net_orb_lbl,
+                    self.net_status_lbl,
+                    "red",
+                    "固定隧道配置错误 · 已阻止启动（局域网仍可用）",
+                )
+                self.net_detail_lbl.configure(
+                    text=f"局域网：http://{lan_ip}:{port}   ·   错误：{self._tunnel_config_error[:62]}"
+                )
             elif tun_alive:
                 self._set_card(
                     self.net_orb_lbl,
@@ -2375,6 +3227,19 @@ class LauncherApp:
                 self.net_detail_lbl.configure(text="手机连同一 Wi-Fi（或 Tailscale 私网）扫右侧二维码即可配对")
         else:
             self._set_card(self.net_orb_lbl, self.net_status_lbl, "red", "网络监听未启动")
+
+    def _refresh_engine_detail_label(self, *, eco_summary: str | None = None) -> None:
+        if self._closing or not hasattr(self, "engine_detail_lbl"):
+            return
+        if self._active_model_override:
+            model_part = f"当前模型：{self._active_model_override} (额度自动容灾切换)"
+        else:
+            model_part = f"模型：{self.settings.active_model}"
+        eco_part = eco_summary if eco_summary is not None else format_ecosystem_status_summary(dict(self._ecosystem_health))
+        segs = [model_part, f"会话：{self._conv_stats_str}"]
+        if eco_part:
+            segs.append(eco_part)
+        self.engine_detail_lbl.configure(text="  ·  ".join(segs))
 
     def _set_card(self, orb_lbl: tk.Label, lbl: tk.Label, orb_key: str, text: str) -> None:
         orb_img = self._orbs.get(orb_key)
@@ -2418,7 +3283,26 @@ class LauncherApp:
         self._post_ui(self._render_inline_qr)
         threading.Thread(target=self._refresh_conv_stats_bg, daemon=True).start()
 
+        probe_host = self._local_probe_host()
+        exp_host_id = str(getattr(self, "_host_id", "") or "")
+        self._port_conflict = False
+
         if takeover:
+            pre_ident = probe_stayy_gateway_identity(
+                probe_host,
+                self.settings.web_pwa_port,
+                timeout=0.6,
+                expected_host_id=exp_host_id,
+            )
+            if pre_ident in {"foreign_stayy", "foreign"}:
+                self._port_conflict = True
+                self._enqueue_log(
+                    "系统",
+                    f"端口 {self.settings.web_pwa_port} 已被其他{' Stayy 安装实例' if pre_ident == 'foreign_stayy' else '本地服务'}占用，已拒绝接管以免误杀其他实例。请修改 WEB_PWA_PORT 或先手动停止对应实例。",
+                    "err",
+                )
+                self._post_ui(lambda: self._refresh_status_ui(False, False, False, False))
+                return
             self._enqueue_log("系统", "正在平滑重启并接管 Stayy 全部服务...", "sys")
             self._stop_all_internal(include_external=True)
             time.sleep(0.5)
@@ -2429,20 +3313,48 @@ class LauncherApp:
         if self._server_proc and self._server_proc.poll() is None:
             managed_pids.add(self._server_proc.pid)
 
-        self._port_conflict = False
-        ext_srv = find_external_server_processes(managed_pids)
-        gw_ident = probe_stayy_gateway_identity("127.0.0.1", self.settings.web_pwa_port, timeout=0.6)
+        ext_srv = find_external_server_processes(
+            managed_pids,
+            target_port=self.settings.web_pwa_port,
+            project_dir=self.settings.project_dir,
+        )
+        gw_ident = probe_stayy_gateway_identity(
+            probe_host,
+            self.settings.web_pwa_port,
+            timeout=0.6,
+            expected_host_id=exp_host_id,
+        )
+        if gw_ident not in {"stayy", "foreign", "foreign_stayy"} and ext_srv:
+            for _ in range(8):
+                time.sleep(0.25)
+                gw_ident = probe_stayy_gateway_identity(
+                    probe_host,
+                    self.settings.web_pwa_port,
+                    timeout=0.45,
+                    expected_host_id=exp_host_id,
+                )
+                if gw_ident in {"stayy", "foreign", "foreign_stayy"}:
+                    break
 
         if self._server_proc and self._server_proc.poll() is None:
             self._server_external = False
             self._enqueue_log("系统", "Stayy 核心网关已在本窗口运行中。", "sys")
-        elif gw_ident == "stayy" or (ext_srv and gw_ident != "foreign"):
+        elif gw_ident == "stayy":
             self._server_external = True
             self._enqueue_log(
                 "系统",
                 "检测到后台已有通过身份校验的 Stayy 核心进程，已安全复用（点『↻ 重启接管』可加载最新配置）。",
                 "sys",
             )
+        elif gw_ident == "foreign_stayy":
+            self._server_external = False
+            self._port_conflict = True
+            self._enqueue_log(
+                "系统",
+                f"实例冲突：本地端口 :{self.settings.web_pwa_port} 正由另一份 Stayy 安装运行（host_id 不匹配），已拒绝误接管，请修改 WEB_PWA_PORT。",
+                "err",
+            )
+            return
         elif gw_ident == "foreign":
             self._server_external = False
             self._port_conflict = True
@@ -2457,7 +3369,12 @@ class LauncherApp:
             self._launch_server()
             for _ in range(12):
                 time.sleep(0.25)
-                gw_ident = probe_stayy_gateway_identity("127.0.0.1", self.settings.web_pwa_port, timeout=0.45)
+                gw_ident = probe_stayy_gateway_identity(
+                    probe_host,
+                    self.settings.web_pwa_port,
+                    timeout=0.45,
+                    expected_host_id=exp_host_id,
+                )
                 if gw_ident == "stayy":
                     break
                 if self._server_proc is not None and self._server_proc.poll() is not None:
@@ -2478,7 +3395,7 @@ class LauncherApp:
             if candidate.is_file():
                 py_exe = candidate
 
-        env = os.environ.copy()
+        env = sanitized_subprocess_env()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
@@ -2486,7 +3403,12 @@ class LauncherApp:
         if agy_bin.is_dir():
             env["PATH"] = f"{agy_bin};{env.get('PATH', '')}"
 
-        cmd = [str(py_exe), "-X", "utf8", "-u", "-m", "stayy.main"]
+        env_flag_path = self.settings.project_dir / ".env"
+        cmd = (
+            [str(Path(sys.executable).resolve()), "--run-server", "--env", str(env_flag_path)]
+            if IS_FROZEN
+            else [str(py_exe), "-X", "utf8", "-u", "-m", "stayy.main", "--env", str(env_flag_path)]
+        )
         self._enqueue_log("系统", "正在拉起 Stayy 核心网关服务...", "sys")
         try:
             self._server_proc = subprocess.Popen(
@@ -2511,6 +3433,20 @@ class LauncherApp:
             self._enqueue_log("系统", f"启动核心引擎失败：{exc}", "err")
 
     def _launch_tunnel(self) -> None:
+        ok_cfg, mode_or_err, val_or_err = validate_named_tunnel_config(
+            self.settings.cloudflare_tunnel_token,
+            self.settings.public_base_url,
+        )
+        if not ok_cfg:
+            safe_err = scrub_secrets_from_text(
+                val_or_err,
+                [self.settings.cloudflare_tunnel_token, self.settings.web_access_token],
+            )
+            self._tunnel_config_error = safe_err
+            self._enqueue_log("Tunnel", f"✗ {safe_err}", "err")
+            return
+        self._tunnel_config_error = ""
+
         cf_exe = self.settings.project_dir / "bin" / "cloudflared.exe"
         if not cf_exe.is_file():
             which_cf = shutil.which("cloudflared")
@@ -2530,31 +3466,38 @@ class LauncherApp:
         self._tunnel_last_e2e_check_mono = 0.0
         self._tunnel_e2e_fail_count = 0
         self._tunnel_url = ""
+        self._pending_named_tunnel_url = ""
         self._beacon_synced = False
-        cmd = [
-            str(cf_exe),
-            "tunnel",
-            "--url",
-            f"http://127.0.0.1:{self.settings.web_pwa_port}",
-            "--metrics",
-            f"127.0.0.1:{metrics_port}",
-            "--protocol",
-            "http2",
-            "--edge-ip-version",
-            "4",
-            "--retries",
-            "15",
-            "--proxy-tcp-keepalive",
-            "15s",
-            "--proxy-keepalive-timeout",
-            "2m",
-            "--no-autoupdate",
-        ]
-        self._enqueue_log("系统", "正在建立全球 4G/5G 加密隧道 (HTTP/2 直连)...", "sys")
         try:
-            env = os.environ.copy()
-            env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-            env["no_proxy"] = "127.0.0.1,localhost,::1"
+            cmd, env, pub_hint = build_cloudflared_launch(
+                cf_exe,
+                self.settings.web_pwa_port,
+                metrics_port,
+                local_host=self._local_probe_host(),
+                tunnel_token=self.settings.cloudflare_tunnel_token,
+                public_base_url=self.settings.public_base_url,
+            )
+        except Exception as exc:
+            safe_exc = scrub_secrets_from_text(
+                str(exc),
+                [self.settings.cloudflare_tunnel_token, self.settings.web_access_token],
+            )
+            self._tunnel_config_error = safe_exc
+            self._enqueue_log("Tunnel", f"✗ 隧道参数校验失败：{safe_exc}", "err")
+            self._post_ui(self._render_inline_qr)
+            return
+
+        is_named = mode_or_err == "named"
+        if is_named and pub_hint:
+            self._pending_named_tunnel_url = pub_hint
+            self._enqueue_log(
+                "Tunnel",
+                f"正在建立 Cloudflare Named Tunnel 固定公网隧道 -> {pub_hint}（等待隧道就绪）...",
+                "sys",
+            )
+        else:
+            self._enqueue_log("系统", "正在建立全球 4G/5G 加密隧道 (HTTP/2 直连)...", "sys")
+        try:
             self._tunnel_proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.settings.project_dir),
@@ -2573,8 +3516,18 @@ class LauncherApp:
                 args=(self._tunnel_proc, "Tunnel", "tunnel", cur_gen),
                 daemon=True,
             ).start()
+            if is_named and pub_hint:
+                threading.Thread(target=self._health_poll_worker, daemon=True).start()
         except Exception as exc:
-            self._enqueue_log("系统", f"启动加密隧道失败：{exc}", "warn")
+            self._pending_named_tunnel_url = ""
+            self._tunnel_url = ""
+            safe_exc = scrub_secrets_from_text(
+                str(exc),
+                [self.settings.cloudflare_tunnel_token, self.settings.web_access_token],
+            )
+            self._tunnel_config_error = f"启动加密隧道失败：{safe_exc}"
+            self._enqueue_log("系统", self._tunnel_config_error, "warn")
+            self._post_ui(self._render_inline_qr)
 
     def _stream_process_output(
         self,
@@ -2589,6 +3542,7 @@ class LauncherApp:
                 if self._closing:
                     break
                 line = ANSI_RE.sub("", raw_line).rstrip("\r\n")
+                line = scrub_secrets_from_text(line, self._collect_log_secrets())
                 if not line.strip():
                     continue
 
@@ -2628,11 +3582,8 @@ class LauncherApp:
                 if source == "Engine" and "auto-switching to " in line:
                     new_m = line.split("auto-switching to ", 1)[1].split()[0].strip()
                     if new_m:
-                        self._post_ui(
-                            lambda m=new_m: self.engine_detail_lbl.configure(
-                                text=f"当前模型：{m} (额度自动容灾切换)  ·  {self._conv_stats_str}"
-                            )
-                        )
+                        self._active_model_override = new_m
+                        self._post_ui(self._refresh_engine_detail_label)
 
                 tag = default_tag
                 if "[ERROR]" in line or "未找到 agy" in line:
@@ -2652,10 +3603,18 @@ class LauncherApp:
     def _sync_ios_beacon_worker(self, tunnel_url: str, tun_gen: int = 0) -> None:
         if not self._ios_pages_url or (tun_gen and tun_gen != self._tunnel_gen):
             return
+        lock = self._get_beacon_lock()
+        with lock:
+            if self._closing:
+                return
+            self._beacon_gen += 1
+            my_gen = self._beacon_gen
+            snap_token = self.settings.web_access_token
         lan_url = f"http://{get_lan_ipv4()}:{self.settings.web_pwa_port}"
         eff_tunnel = (tunnel_url or "").strip() or lan_url
-        snap_token = self.settings.web_access_token
         meta: dict[str, Any] = {}
+        pub_url = str(getattr(self.settings, "public_base_url", "") or "").strip()
+        named_url = pub_url if pub_url.startswith("https://") else ""
         ok, state_code, info = publish_ios_pwa_and_beacon(
             self.settings.project_dir,
             access_token=snap_token,
@@ -2669,29 +3628,42 @@ class LauncherApp:
             verify_live=True,
             runtime_dir=RUNTIME_DIR,
             out_meta=meta,
+            tailscale_url=str(getattr(self.settings, "tailscale_https_url", "") or ""),
+            named_tunnel_url=named_url,
+            host_label=str(getattr(self.settings, "host_label", "") or ""),
+            static_dir=self._resolve_beacon_static_dir(),
         )
-        if (tun_gen and tun_gen != self._tunnel_gen) or snap_token != self.settings.web_access_token:
-            return
-        self._beacon_state = state_code
-        self._beacon_pending_nonce = str(meta.get("pending_nonce") or self._beacon_pending_nonce)
-        if ok:
-            self._beacon_synced = True
-            self._enqueue_log(
-                "Tunnel",
-                f"✓ 已推送并读回验真用户自建信标 -> {info}",
-                "tunnel",
-            )
-            self._post_ui(self._render_inline_qr)
-        else:
-            self._beacon_synced = False
-            self._enqueue_log("Tunnel", f"信标未就绪 [{state_code}]：{info}", "warn")
-            self._post_ui(self._render_inline_qr)
-            if state_code == "pages_not_ready" and self._beacon_pending_nonce:
-                threading.Thread(
-                    target=self._poll_pending_beacon_verification,
-                    args=(self._ios_pages_url, self._beacon_pending_nonce),
-                    daemon=True,
-                ).start()
+        with lock:
+            if (
+                self._closing
+                or my_gen != self._beacon_gen
+                or (tun_gen and tun_gen != self._tunnel_gen)
+                or snap_token != self.settings.web_access_token
+            ):
+                return
+            self._beacon_state = state_code
+            self._beacon_pending_nonce = str(meta.get("pending_nonce") or "")
+            if ok:
+                self._beacon_synced = True
+                self._enqueue_log(
+                    "Tunnel",
+                    f"✓ 已推送并读回验真用户自建信标 -> {info}",
+                    "tunnel",
+                )
+            else:
+                self._beacon_synced = False
+                self._enqueue_log("Tunnel", f"信标未就绪 [{state_code}]：{info}", "warn")
+                if (
+                    state_code == "pages_not_ready"
+                    or (state_code == "decrypt_failed" and bool(meta.get("pushed")))
+                ) and self._beacon_pending_nonce:
+                    self._start_beacon_poll_locked(
+                        my_gen,
+                        self._ios_pages_url,
+                        self._beacon_pending_nonce,
+                        snap_token,
+                    )
+        self._post_ui(self._render_inline_qr)
 
     def _stop_all_worker(self, include_external: bool) -> None:
         self._desired_running = False
@@ -2702,12 +3674,43 @@ class LauncherApp:
         self._post_ui(self._render_inline_qr)
         self._enqueue_log("系统", "所有 Stayy 服务已安全停止。", "sys")
 
+    def _collect_log_secrets(self) -> list[str]:
+        secrets_out: list[str] = [
+            str(getattr(self.settings, "cloudflare_tunnel_token", "") or ""),
+            str(getattr(self.settings, "web_access_token", "") or ""),
+        ]
+        try:
+            env_vals = dotenv_values(ENV_FILE) if ENV_FILE.is_file() else {}
+            for k in (
+                "WEB_ACCESS_TOKEN",
+                "CLOUDFLARE_TUNNEL_TOKEN",
+                "DEEPSEEK_API_KEY",
+                "DOUBAO_ARK_API_KEY",
+                "BARK_PUSH_URL",
+                "NTFY_PUSH_URL",
+                "TELEGRAM_BOT_TOKEN",
+                "FEISHU_WEBHOOK_URL",
+                "WECOM_WEBHOOK_URL",
+            ):
+                val = str(env_vals.get(k) or "").strip()
+                if val:
+                    secrets_out.append(val)
+        except Exception:
+            pass
+        return secrets_out
+
     def _stop_all_internal(self, include_external: bool) -> None:
+        self._ecosystem_health = {}
         self._tunnel_gen += 1
+        with self._get_beacon_lock():
+            self._beacon_gen += 1
+            self._beacon_synced = False
         if self._tunnel_proc and self._tunnel_proc.poll() is None:
             kill_pid_tree(self._tunnel_proc.pid)
         self._tunnel_proc = None
         self._tunnel_url = ""
+        self._pending_named_tunnel_url = ""
+        self._tunnel_config_error = ""
         self._tunnel_metrics_port = 0
         self._tunnel_started_mono = 0.0
         self._tunnel_ready_conns = 0
@@ -2722,7 +3725,11 @@ class LauncherApp:
         self._port_conflict = False
 
         if include_external:
-            for pid in find_external_server_processes({os.getpid()}):
+            for pid in find_external_server_processes(
+                {os.getpid()},
+                target_port=self.settings.web_pwa_port,
+                project_dir=self.settings.project_dir,
+            ):
                 kill_pid_tree(pid)
 
     def _open_config_folder(self) -> None:
@@ -2749,53 +3756,110 @@ class LauncherApp:
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
         return srv_alive or tun_alive
 
+    def _init_tray(self) -> None:
+        if self._tray is not None or not WindowsTrayController.is_supported():
+            return
+        host_lbl = str(getattr(self.settings, "host_label", "") or "").strip() or "Stayy"
+        try:
+            ctrl = WindowsTrayController(
+                host_label=host_lbl,
+                tooltip=f"{APP_TITLE} ({host_lbl}) — 桌面控制中心",
+                on_show=lambda: self._post_ui(self._restore_from_tray),
+                on_exit=lambda: self._post_ui(self._exit_from_tray),
+                icon_path=ICON_PATH if ICON_PATH.is_file() else None,
+            )
+            if ctrl.start():
+                self._tray = ctrl
+        except Exception:
+            self._tray = None
+
+    def _minimize_to_tray(self) -> None:
+        if self._tray is not None and getattr(self._tray, "_active", False):
+            self.root.withdraw()
+        else:
+            self.root.iconify()
+
+    def _restore_from_tray(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.deiconify()
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _begin_shutdown(self) -> None:
+        self._desired_running = False
+        self._closing = True
+        self._shutdown_done = False
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        shutdown_deadline = time.monotonic() + 6.0
+
+        def _shutdown_bg() -> None:
+            try:
+                if self._tray is not None:
+                    self._tray.stop()
+                self._stop_all_internal(include_external=False)
+            finally:
+                self._shutdown_done = True
+
+        def _poll_shutdown() -> None:
+            if self._shutdown_done or time.monotonic() >= shutdown_deadline:
+                try:
+                    self.root.quit()
+                except Exception:
+                    pass
+                return
+            self.root.after(60, _poll_shutdown)
+
+        threading.Thread(target=_shutdown_bg, daemon=True).start()
+        self.root.after(60, _poll_shutdown)
+
+    def _exit_from_tray(self) -> None:
+        if self._closing:
+            return
+        self._begin_shutdown()
+
     def _on_close_requested(self) -> None:
         if self._has_running_managed_services():
             choice = messagebox.askyesnocancel(
                 "关闭 Stayy",
                 "Stayy 当前正在运行中。\n\n"
                 "• 点击「是」：停止后台服务并彻底退出\n"
-                "• 点击「否」：最小化到任务栏，继续安静值守\n"
+                "• 点击「否」：最小化到系统托盘，继续安静值守\n"
                 "• 点击「取消」：返回窗口",
                 parent=self.root,
             )
             if choice is None:
                 return
             if choice is False:
-                self.root.iconify()
+                self._minimize_to_tray()
                 return
 
-            self._desired_running = False
-            self._closing = True
-            self._shutdown_done = False
-            self.root.withdraw()
-            shutdown_deadline = time.monotonic() + 6.0
-
-            def _shutdown_bg() -> None:
-                try:
-                    self._stop_all_internal(include_external=False)
-                finally:
-                    self._shutdown_done = True
-
-            def _poll_shutdown() -> None:
-                if self._shutdown_done or time.monotonic() >= shutdown_deadline:
-                    try:
-                        self.root.quit()
-                    except Exception:
-                        pass
-                    return
-                self.root.after(60, _poll_shutdown)
-
-            threading.Thread(target=_shutdown_bg, daemon=True).start()
-            self.root.after(60, _poll_shutdown)
+            self._begin_shutdown()
             return
 
         self._closing = True
+        if self._tray is not None:
+            self._tray.stop()
         self._stop_all_internal(include_external=False)
         self.root.destroy()
 
 
 def main() -> None:
+    if "--run-server" in sys.argv[1:]:
+        server_argv = [arg for arg in sys.argv[1:] if arg != "--run-server"]
+        from .main import main as server_main
+
+        server_main(server_argv)
+        return
+
     enable_high_dpi()
     set_windows_app_id()
 
@@ -2803,20 +3867,25 @@ def main() -> None:
     if mutex_handle is None:
         return
 
-    start_minimized = "--minimized" in sys.argv
-    root: tk.Tk | None = None
     try:
-        settings = load_settings()
-        root = tk.Tk()
-        LauncherApp(root, settings, start_minimized=start_minimized)
-        root.mainloop()
-    finally:
-        set_prevent_system_sleep(False)
-        if root is not None:
+        start_minimized = "--minimized" in sys.argv
+        root: tk.Tk | None = None
+        try:
+            settings = load_settings()
+            root = tk.Tk()
+            LauncherApp(root, settings, start_minimized=start_minimized)
+            root.mainloop()
+        finally:
             try:
-                root.destroy()
+                _KEEP_AWAKE_CONTROLLER.shutdown()
             except Exception:
                 pass
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+    finally:
         close_mutex_handle(mutex_handle)
 
 

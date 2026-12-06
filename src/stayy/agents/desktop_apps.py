@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import CREATE_NO_WINDOW, is_path_safe_no_reparse, is_process_elevated
+from ..tunnel_utils import sanitized_subprocess_env
 
 APP_ID_RE = re.compile(r"^[a-z0-9_]{2,32}$")
 
@@ -37,8 +38,21 @@ def _default_desktop_app_specs(local_app_data: Path | None = None) -> list[dict[
     grok_cands = [local_app / "Programs" / "Grok Bot" / "Grok Bot.exe"]
     if not isolated:
         grok_cands.insert(0, Path(r"F:\grok\Grok Bot\Grok Bot.exe"))
+    ai_cleaner_cands = [local_app / "Programs" / "AICleaner" / "AICleaner.exe"]
+    if not isolated:
+        ai_cleaner_cands.insert(0, Path(r"F:\Codex\Tools\AICleaner\app-v32\AICleaner.exe"))
 
     return [
+        {
+            "id": "ai_cleaner",
+            "name": "AI 清理助手",
+            "vendor": "本地运维",
+            "accent": "#10b981",
+            "badge": "CL",
+            "description": "唤起 AI 清理助手 v3.5.0 桌面控制台，在放大镜下审核安全释放空间",
+            "candidates": ai_cleaner_cands,
+            "process_names": ("aicleaner.exe",),
+        },
         {
             "id": "doubao",
             "name": "豆包桌面版",
@@ -402,6 +416,7 @@ def launch_desktop_ai_app(
             subprocess.Popen(
                 [str(exe_path)],
                 cwd=str(exe_path.parent),
+                env=sanitized_subprocess_env(),
                 close_fds=True,
             )
             for _ in range(4):
@@ -416,6 +431,7 @@ def launch_desktop_ai_app(
         subprocess.Popen(
             [str(exe_path)],
             cwd=str(exe_path.parent),
+            env=sanitized_subprocess_env(),
             close_fds=True,
         )
     except Exception as exc:

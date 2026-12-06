@@ -13,6 +13,7 @@ from typing import Awaitable, Callable
 
 from .config import BridgeConfig
 from .maintenance import ModelFailoverPool, is_quota_or_capacity_error
+from .tunnel_utils import sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +155,7 @@ class AgySession:
             " ".join(shlex.quote(part) for part in cmd),
         )
 
-        env = os.environ.copy()
+        env = sanitized_subprocess_env()
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         if self.model:
@@ -696,6 +697,9 @@ class AgySession:
                 _read_until_result(),
                 timeout=float(self.config.agy_timeout_seconds),
             )
+        except asyncio.CancelledError:
+            await self.stop(force_tree=True)
+            raise
         except asyncio.TimeoutError:
             logger.error(
                 "agy turn timed out after %ss for user=%s; killing process tree",

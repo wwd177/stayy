@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import http.client
 import ipaddress
 import json
@@ -18,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..auth import restrict_directory_to_current_user, restrict_file_to_current_user
+from ..desktop_tools import ALLOWED_IMAGE_EXTS, is_safe_outbound_file, is_sensitive_path
 from .base import AgentRunResult, AgentTurnCallbacks
 
 logger = logging.getLogger(__name__)
@@ -218,6 +220,7 @@ def save_api_session_record(
 
 MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
 MAX_HTTP_ERROR_BODY_BYTES = 65536
+MAX_NON_SSE_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 def _extract_non_sse_json_response(
@@ -260,6 +263,99 @@ def _extract_non_sse_json_response(
     return False
 
 
+_MAX_API_INLINE_TEXT_BYTES = 32 * 1024
+_MAX_API_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024
+_MAX_API_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024
+_EXT_TO_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+
+def _build_openai_user_content(
+    prompt: str,
+    attachments: list[dict[str, Any]] | None = None,
+) -> tuple[str | list[dict[str, Any]], str]:
+    """Encode safe image/text attachments into OpenAI Vision/text payload without leaking host paths or saving base64 to disk."""
+    base_text = (prompt or "").strip()
+    if not attachments:
+        return base_text, base_text
+
+    text_notes: list[str] = []
+    history_tags: list[str] = []
+    image_parts: list[dict[str, Any]] = []
+    total_img_bytes = 0
+
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        raw_p = att.get("path")
+        disp_name = str(att.get("name") or (Path(str(raw_p)).name if raw_p else "") or "attachment").strip()
+        if not raw_p:
+            history_tags.append(f"[附件: {disp_name}]")
+            text_notes.append(f"[附件 {disp_name}：本地文件不可用]")
+            continue
+        p = Path(str(raw_p))
+        is_img = bool(att.get("is_image")) or (p.suffix.lower() in ALLOWED_IMAGE_EXTS)
+        if not p.is_file() or is_sensitive_path(p) or not is_safe_outbound_file(p, image_only=is_img):
+            history_tags.append(f"[附件: {disp_name}]")
+            text_notes.append(f"[附件 {disp_name}：未通过安全校验，已跳过上传]")
+            continue
+
+        ext = p.suffix.lower()
+        if ext in ALLOWED_IMAGE_EXTS:
+            history_tags.append(f"[图片: {p.name}]")
+            try:
+                sz = p.stat().st_size
+                if sz <= 0 or sz > _MAX_API_SINGLE_IMAGE_BYTES or (total_img_bytes + sz) > _MAX_API_TOTAL_IMAGE_BYTES:
+                    text_notes.append(f"[图片 {p.name}：体积超过云端多模态传输上限，请压缩后再试]")
+                    continue
+                raw_bytes = p.read_bytes()
+            except OSError:
+                text_notes.append(f"[图片 {p.name}：读取失败]")
+                continue
+            total_img_bytes += len(raw_bytes)
+            mime = _EXT_TO_MIME.get(ext, "image/png")
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            continue
+
+        history_tags.append(f"[附件: {p.name}]")
+        try:
+            with p.open("rb") as fh:
+                chunk = fh.read(_MAX_API_INLINE_TEXT_BYTES + 1)
+            total_sz = p.stat().st_size
+        except OSError:
+            text_notes.append(f"[附件 {p.name}：读取失败]")
+            continue
+        if b"\x00" in chunk[:2048]:
+            text_notes.append(f"[附件 {p.name}：二进制文件，云端 API 无法直接读取内容]")
+            continue
+        try:
+            decoded = chunk[:_MAX_API_INLINE_TEXT_BYTES].decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            decoded = chunk[:_MAX_API_INLINE_TEXT_BYTES].decode("utf-8", errors="replace")
+            # Reject high-entropy non-UTF8 files where replacement ratio indicates binary data
+            if decoded.count("\ufffd") > max(8, len(decoded) // 20):
+                text_notes.append(f"[附件 {p.name}：非文本文件，云端 API 无法直接读取内容]")
+                continue
+        trunc_note = "（内容较长，已截断前 32KB）" if total_sz > _MAX_API_INLINE_TEXT_BYTES else ""
+        text_notes.append(f"[附件 {p.name} 内容{trunc_note}]\n{decoded}")
+
+    combined_text = "\n\n".join(part for part in [base_text, *text_notes] if part).strip()
+    summary_text = "\n".join(part for part in [base_text, " ".join(history_tags)] if part).strip() or "(附件)"
+    if image_parts:
+        parts: list[dict[str, Any]] = []
+        parts.append({"type": "text", "text": combined_text or "请查看附带图片并回答。"})
+        parts.extend(image_parts)
+        return parts, summary_text
+    return combined_text, summary_text
+
+
 async def run_openai_compat_turn(
     *,
     store: str,
@@ -270,6 +366,7 @@ async def run_openai_compat_turn(
     workspace: str,
     session_id: str = "",
     system_prompt: str = "",
+    attachments: list[dict[str, Any]] | None = None,
     runtime_dir: Path | None = None,
     allow_local_ports: tuple[int, ...] = (11434, 1234),
     chunk_timeout_sec: float = 30.0,
@@ -295,7 +392,7 @@ async def run_openai_compat_turn(
     if runtime_dir is not None and session_id:
         history = load_api_session_history(runtime_dir, store, sid)
 
-    api_messages: list[dict[str, str]] = []
+    api_messages: list[dict[str, Any]] = []
     if system_prompt.strip():
         api_messages.append({"role": "system", "content": system_prompt.strip()})
     for m in history[-20:]:
@@ -303,7 +400,8 @@ async def run_openai_compat_turn(
         t = str(m.get("text") or "")
         if r in {"user", "assistant"} and t:
             api_messages.append({"role": r, "content": t})
-    api_messages.append({"role": "user", "content": prompt})
+    user_api_content, user_history_summary = _build_openai_user_content(prompt, attachments)
+    api_messages.append({"role": "user", "content": user_api_content})
 
     parsed = urlparse(base_url.rstrip("/"))
     scheme = parsed.scheme.lower()
@@ -393,7 +491,15 @@ async def run_openai_compat_turn(
 
             ctype = (resp.getheader("Content-Type") or "").lower()
             if "application/json" in ctype and "text/event-stream" not in ctype:
-                raw_json = resp.read(MAX_HTTP_ERROR_BODY_BYTES).decode("utf-8", errors="replace").strip()
+                raw_bytes = resp.read(MAX_NON_SSE_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_NON_SSE_RESPONSE_BYTES:
+                    limit_mb = MAX_NON_SSE_RESPONSE_BYTES // (1024 * 1024)
+                    loop.call_soon_threadsafe(
+                        out_q.put_nowait,
+                        ("error", f"API 非流式响应超过 {limit_mb}MB 大小上限，已拒绝读取"),
+                    )
+                    return
+                raw_json = raw_bytes.decode("utf-8", errors="replace").strip()
                 if _extract_non_sse_json_response(raw_json, api_key=api_key, loop=loop, out_q=out_q):
                     return
                 masked = raw_json.replace(api_key, "***") if api_key else raw_json
@@ -404,6 +510,7 @@ async def run_openai_compat_turn(
                 return
 
             def _emit_sse_chunk(chunk: dict[str, Any]) -> str:
+                nonlocal saw_finish_reason
                 if chunk.get("error"):
                     err_obj = chunk["error"]
                     msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)) or str(chunk)
@@ -411,9 +518,17 @@ async def run_openai_compat_turn(
                         msg = str(msg).replace(api_key, "***")
                     loop.call_soon_threadsafe(out_q.put_nowait, ("error", f"API 流返回错误：{msg}"))
                     return "error"
+                if chunk.get("type") == "message_stop":
+                    saw_finish_reason = True
+                candidates = chunk.get("candidates")
+                if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                    if candidates[0].get("finishReason"):
+                        saw_finish_reason = True
                 choices = chunk.get("choices") or []
                 if not choices:
                     return "emitted"
+                if isinstance(choices[0], dict) and choices[0].get("finish_reason") not in (None, ""):
+                    saw_finish_reason = True
                 delta = choices[0].get("delta")
                 if not isinstance(delta, dict):
                     msg_obj = choices[0].get("message")
@@ -443,7 +558,10 @@ async def run_openai_compat_turn(
 
             data_buf: list[str] = []
             saw_sse_frame = False
+            saw_done_marker = False
+            saw_finish_reason = False
             raw_fallback = bytearray()
+            raw_fallback_overflow = False
 
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -468,6 +586,7 @@ async def run_openai_compat_turn(
                 if not line:
                     res_state = _flush_sse_data(data_buf)
                     if res_state == "done":
+                        saw_done_marker = True
                         break
                     if res_state == "error":
                         return
@@ -484,6 +603,7 @@ async def run_openai_compat_turn(
                     if not data_buf:
                         stripped_item = item.strip()
                         if stripped_item == "[DONE]":
+                            saw_done_marker = True
                             break
                         if stripped_item.startswith("{"):
                             try:
@@ -500,6 +620,7 @@ async def run_openai_compat_turn(
                         joined = "\n".join(data_buf).strip()
                         if joined == "[DONE]":
                             data_buf.clear()
+                            saw_done_marker = True
                             break
                         if joined.startswith("{") and joined.endswith("}"):
                             try:
@@ -516,13 +637,30 @@ async def run_openai_compat_turn(
                     saw_sse_frame = True
                     continue
 
-                if not saw_sse_frame and len(raw_fallback) < MAX_HTTP_ERROR_BODY_BYTES:
-                    take = min(len(raw_line), MAX_HTTP_ERROR_BODY_BYTES - len(raw_fallback))
-                    raw_fallback.extend(raw_line[:take])
+                if not saw_sse_frame:
+                    rem = MAX_NON_SSE_RESPONSE_BYTES - len(raw_fallback)
+                    if rem > 0:
+                        take = min(len(raw_line), rem)
+                        raw_fallback.extend(raw_line[:take])
+                        if len(raw_line) > rem:
+                            raw_fallback_overflow = True
+                    else:
+                        raw_fallback_overflow = True
 
             if data_buf:
-                if _flush_sse_data(data_buf) == "error":
+                end_state = _flush_sse_data(data_buf)
+                if end_state == "done":
+                    saw_done_marker = True
+                elif end_state == "error":
                     return
+
+            if not saw_sse_frame and raw_fallback_overflow:
+                limit_mb = MAX_NON_SSE_RESPONSE_BYTES // (1024 * 1024)
+                loop.call_soon_threadsafe(
+                    out_q.put_nowait,
+                    ("error", f"API 非流式响应超过 {limit_mb}MB 大小上限，已拒绝读取"),
+                )
+                return
 
             if not saw_sse_frame and raw_fallback:
                 fallback_txt = bytes(raw_fallback).decode("utf-8", errors="replace").strip()
@@ -535,6 +673,20 @@ async def run_openai_compat_turn(
                         ("error", f"API 返回非 SSE 响应：{masked[:300]}"),
                     )
                     return
+
+            if saw_sse_frame and not (saw_done_marker or saw_finish_reason):
+                loop.call_soon_threadsafe(
+                    out_q.put_nowait,
+                    ("error", "API 流式响应意外中断（未收到结束标记）"),
+                )
+                return
+
+            if not saw_sse_frame and not raw_fallback:
+                loop.call_soon_threadsafe(
+                    out_q.put_nowait,
+                    ("error", "API 响应为空且连接提前关闭"),
+                )
+                return
 
             loop.call_soon_threadsafe(out_q.put_nowait, ("done", ""))
         except Exception as exc:
@@ -560,37 +712,45 @@ async def run_openai_compat_turn(
     final_err = ""
     was_aborted = False
 
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            was_aborted = True
-            _close_active_conn()
-            break
-        try:
-            kind, val = await asyncio.wait_for(out_q.get(), timeout=0.25)
-        except asyncio.TimeoutError:
+    try:
+        while True:
             if cancel_event is not None and cancel_event.is_set():
                 was_aborted = True
                 _close_active_conn()
                 break
-            if worker_task.done():
+            try:
+                kind, val = await asyncio.wait_for(out_q.get(), timeout=0.25)
+            except asyncio.TimeoutError:
+                if cancel_event is not None and cancel_event.is_set():
+                    was_aborted = True
+                    _close_active_conn()
+                    break
+                if worker_task.done():
+                    break
+                continue
+            if kind == "delta":
+                collected_text.append(val)
+                if cb.on_delta:
+                    await cb.on_delta(val)
+            elif kind == "thought":
+                collected_thought.append(val)
+                if cb.on_thought:
+                    await cb.on_thought(val)
+            elif kind == "error":
+                final_err = val
                 break
-            continue
-        if kind == "delta":
-            collected_text.append(val)
-            if cb.on_delta:
-                await cb.on_delta(val)
-        elif kind == "thought":
-            collected_thought.append(val)
-            if cb.on_thought:
-                await cb.on_thought(val)
-        elif kind == "error":
-            final_err = val
-            break
-        elif kind == "aborted":
-            was_aborted = True
-            break
-        elif kind == "done":
-            break
+            elif kind == "aborted":
+                was_aborted = True
+                break
+            elif kind == "done":
+                break
+    except asyncio.CancelledError:
+        _close_active_conn()
+        try:
+            await asyncio.wait_for(asyncio.shield(worker_task), timeout=0.5)
+        except Exception:
+            pass
+        raise
 
     if cancel_event is not None and cancel_event.is_set():
         was_aborted = True
@@ -620,7 +780,7 @@ async def run_openai_compat_turn(
     if runtime_dir is not None:
         now_ms = int(time.time() * 1000)
         new_hist = list(history)
-        new_hist.append({"role": "user", "text": prompt, "ts": now_ms})
+        new_hist.append({"role": "user", "text": user_history_summary, "ts": now_ms})
         new_hist.append({"role": "assistant", "text": full_text, "thought": full_thought, "ts": now_ms})
         try:
             title = str(new_hist[0]["text"]).splitlines()[0][:40] if new_hist else model

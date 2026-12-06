@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    """Return True if path is a symlink or Windows directory junction/reparse point (Python 3.11+ safe)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +216,16 @@ def run_safe_cache_cleanup(
 
     for directory, max_age_hours, max_keep_files in targets:
         try:
-            if not directory.is_dir():
+            abs_dir = Path(os.path.abspath(str(directory)))
+            if _is_reparse_or_link(abs_dir):
+                logger.warning("Refusing to clean symlink/junction directory: %s", abs_dir)
                 continue
-            resolved_dir = directory.resolve()
+            if any(_is_reparse_or_link(parent) for parent in abs_dir.parents):
+                logger.warning("Refusing to clean directory under symlink/junction ancestor: %s", abs_dir)
+                continue
+            if not abs_dir.is_dir():
+                continue
+            resolved_dir = abs_dir.resolve()
             if resolved_dir.name.lower() in PROTECTED_DIR_NAMES:
                 logger.warning("Refusing to clean protected directory: %s", resolved_dir)
                 continue
@@ -211,32 +234,56 @@ def run_safe_cache_cleanup(
             age_cutoff = now if force_all_expired_zero else (now - max_age_hours * 3600.0)
 
             all_files: list[tuple[float, int, Path]] = []
-            for item in resolved_dir.rglob("*"):
-                if not item.is_file():
-                    continue
-                rel_parts = {p.lower() for p in item.relative_to(resolved_dir).parts[:-1]}
-                if rel_parts & PROTECTED_DIR_NAMES:
-                    continue
-                st = item.stat()
-                all_files.append((st.st_mtime, st.st_size, item))
+            visited_subdirs: list[Path] = []
+            for cur_root, dirnames, filenames in os.walk(abs_dir, followlinks=False):
+                cur_root_p = Path(cur_root)
+                safe_dirs: list[str] = []
+                for dname in dirnames:
+                    if dname.lower() in PROTECTED_DIR_NAMES:
+                        continue
+                    sub_p = cur_root_p / dname
+                    if _is_reparse_or_link(sub_p):
+                        continue
+                    safe_dirs.append(dname)
+                    visited_subdirs.append(sub_p)
+                dirnames[:] = safe_dirs
+
+                for fname in filenames:
+                    item = cur_root_p / fname
+                    if _is_reparse_or_link(item):
+                        continue
+                    try:
+                        st = os.lstat(item)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    try:
+                        if not item.resolve().is_relative_to(resolved_dir):
+                            continue
+                    except OSError:
+                        continue
+                    all_files.append((st.st_mtime, st.st_size, item))
 
             all_files.sort(key=lambda t: t[0], reverse=True)
 
             for idx, (mtime, size, fpath) in enumerate(all_files):
                 should_delete = (mtime < age_cutoff) or (max_keep_files > 0 and idx >= max_keep_files)
                 if should_delete:
+                    if _is_reparse_or_link(fpath):
+                        continue
                     try:
+                        if not fpath.resolve().is_relative_to(resolved_dir):
+                            continue
                         fpath.unlink()
                         report.deleted_files += 1
                         report.freed_bytes += size
                     except OSError:
                         pass
 
-            for sub in sorted(
-                (p for p in resolved_dir.rglob("*") if p.is_dir()),
-                key=lambda p: len(p.parts),
-                reverse=True,
-            ):
+            for sub in sorted(visited_subdirs, key=lambda p: len(p.parts), reverse=True):
+                if _is_reparse_or_link(sub):
+                    continue
                 try:
                     if not any(sub.iterdir()):
                         sub.rmdir()
