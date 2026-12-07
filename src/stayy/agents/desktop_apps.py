@@ -39,21 +39,8 @@ def _default_desktop_app_specs(local_app_data: Path | None = None) -> list[dict[
     grok_cands = [local_app / "Programs" / "Grok Bot" / "Grok Bot.exe"]
     if not isolated:
         grok_cands.insert(0, Path(r"F:\grok\Grok Bot\Grok Bot.exe"))
-    ai_cleaner_cands = [local_app / "Programs" / "AICleaner" / "AICleaner.exe"]
-    if not isolated:
-        ai_cleaner_cands.insert(0, Path(r"F:\Codex\Tools\AICleaner\app-v32\AICleaner.exe"))
 
     return [
-        {
-            "id": "ai_cleaner",
-            "name": "AI 清理助手",
-            "vendor": "本地运维",
-            "accent": "#10b981",
-            "badge": "CL",
-            "description": "唤起 AI 清理助手 v3.5.0 桌面控制台，在放大镜下审核安全释放空间",
-            "candidates": ai_cleaner_cands,
-            "process_names": ("aicleaner.exe",),
-        },
         {
             "id": "doubao",
             "name": "豆包桌面版",

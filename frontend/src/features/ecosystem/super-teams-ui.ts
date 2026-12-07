@@ -104,6 +104,22 @@ export function openSuperTeamsModal(): void {
   }
 }
 
+export function openSuperTeamsChat(chatId?: string, openCreate = false): void {
+  const cleanId = String(chatId || '').trim();
+  if (cleanId) {
+    state.superTeamsActiveChatId = cleanId;
+    state.superTeamsActiveChat = null;
+    state.superTeamsActiveTab = 'chat';
+  }
+  if (openCreate) {
+    state.superTeamsActiveSubModal = 'create_chat';
+  }
+  openSuperTeamsModal();
+  if (cleanId) {
+    requestSuperTeamsChatDetail(cleanId);
+  }
+}
+
 export function openSuperTeamsWithDraft(draftText = ''): void {
   stPendingPrefillDraft = String(draftText || '').trim();
   state.superTeamsActiveTab = 'chat';
@@ -255,6 +271,15 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
       if (isModalOpen && state.superTeamsActiveChatId) {
         requestSuperTeamsChatDetail(state.superTeamsActiveChatId);
       }
+    }
+    const teamsCntEl = $('drawerTeamsCnt');
+    if (teamsCntEl) {
+      const cnt = Array.isArray(st.chats) ? st.chats.length : 0;
+      teamsCntEl.textContent = cnt > 0 ? String(cnt) : '';
+      teamsCntEl.style.display = cnt > 0 ? 'inline-block' : 'none';
+    }
+    if (state.drawerMode === 'teams') {
+      actions.renderConvList();
     }
     const editingFormOpen =
       state.superTeamsActiveSubModal === 'create_chat' ||
@@ -1497,6 +1522,7 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
     badges.className = 'st-member-badges';
     badges.innerHTML = `
       <span class="st-msg-tag">${ag.isBuiltin ? '内置' : '自定义'} · ${escapeHtml(ag.adapter)}</span>
+      ${ag.sharedFromStayy ? `<span class="st-msg-tag st-shared-badge">共享配置</span>` : ''}
       ${ag.model ? `<span class="st-msg-tag">${escapeHtml(ag.model)}</span>` : ''}
       ${ag.isApiAdapter ? `<span class="st-msg-tag eco-inline-meta">${ag.hasApiKey ? `${svgIcon('key', 11)}<span>Key 已托管</span>` : '未设 Key'}</span>` : ''}
       ${ag.baseUrl ? `<span class="st-msg-tag">${escapeHtml(ag.baseUrl)}</span>` : ''}
@@ -1603,8 +1629,6 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
 export function renderSuperTeamsModal(): void {
   const body = $('superTeamsBody');
   const statusPill = $('stConnBadge');
-  const wakeBtn = $('stWakeBtn') as HTMLButtonElement | null;
-  const fgBtn = $('stFocusBtn') as HTMLButtonElement | null;
   if (!body) return;
 
   if (!isSuperTeamsSupportedByGateway()) {
@@ -1612,10 +1636,8 @@ export function renderSuperTeamsModal(): void {
       statusPill.className = 'eco-status-pill err';
       statusPill.textContent = '网关版本过旧';
     }
-    if (wakeBtn) wakeBtn.style.display = 'none';
-    if (fgBtn) fgBtn.style.display = 'none';
     body.innerHTML =
-      '<div class="ws-banner error">当前电脑端网关版本不支持 Super Teams 协作协议。请将电脑端 Stayy 升级至 V2.3+ 后重试。</div>';
+      '<div class="ws-banner error">当前连接的电脑端网关版本不支持团队群聊协议。请升级 Stayy 电脑端后重试。</div>';
     return;
   }
 
@@ -1624,12 +1646,12 @@ export function renderSuperTeamsModal(): void {
     if (state.superTeamsLoadTimedOut) {
       if (statusPill) {
         statusPill.className = 'eco-status-pill offline';
-        statusPill.textContent = '连接超时';
+        statusPill.textContent = '加载超时';
       }
       body.innerHTML = '';
       const box = document.createElement('div');
       box.className = 'ws-banner error';
-      box.textContent = '连接 Super Teams 团队工作台超时，请确认电脑端网关已升级至 V2.3+ 或点击重试。';
+      box.textContent = '读取内置团队群聊状态超时，请确认网关连接正常后点击重试。';
       const retry = document.createElement('button');
       retry.type = 'button';
       retry.className = 'pill-btn is-primary';
@@ -1642,19 +1664,19 @@ export function renderSuperTeamsModal(): void {
     }
     if (statusPill) {
       statusPill.className = 'eco-status-pill';
-      statusPill.textContent = '连接中...';
+      statusPill.textContent = '就绪中...';
     }
-    body.innerHTML = '<div class="eco-empty">正在连接 Super Teams 多 Agent 协作工作台...</div>';
+    body.innerHTML = '<div class="eco-empty">正在加载 Stayy 内置团队群聊工作台...</div>';
     return;
   }
 
   if (statusPill) {
-    if (stState.online && stState.embedded) {
+    if (stState.online && (stState.native || stState.embedded)) {
       statusPill.className = 'eco-status-pill online';
-      statusPill.textContent = '内置本地引擎 · 在线';
+      statusPill.textContent = '原生内置 · 在线';
     } else if (stState.online) {
       statusPill.className = 'eco-status-pill online';
-      statusPill.textContent = '实时联动';
+      statusPill.textContent = '实时在线';
     } else if (stState.error_code === 'bridge_auth_failed') {
       statusPill.className = 'eco-status-pill err';
       statusPill.textContent = '鉴权异常';
@@ -1663,34 +1685,25 @@ export function renderSuperTeamsModal(): void {
       statusPill.textContent = '未配置';
     } else {
       statusPill.className = 'eco-status-pill offline';
-      statusPill.textContent = '离线只读';
+      statusPill.textContent = '只读模式';
     }
-  }
-  const showExternalDesktopControls = !stState.embedded && stState.configured !== false;
-  if (wakeBtn) {
-    wakeBtn.style.display = showExternalDesktopControls ? 'inline-flex' : 'none';
-    wakeBtn.textContent = stState.online ? '桥接在线' : '静默唤醒桥接';
-    wakeBtn.disabled = Boolean(stState.online);
-  }
-  if (fgBtn) {
-    fgBtn.style.display = showExternalDesktopControls ? 'inline-flex' : 'none';
   }
 
   if (!stState.ok) {
     body.innerHTML = '';
     const errBox = document.createElement('div');
     errBox.className = 'ws-banner error';
-    errBox.textContent = stState.message || 'Super Teams 状态暂不可用';
-    if (stState.embedded && !stState.online) {
+    errBox.textContent = stState.message || '团队群聊引擎暂不可用';
+    if ((stState.native || stState.embedded) && !stState.online) {
       const bootBtn = document.createElement('button');
       bootBtn.type = 'button';
       bootBtn.id = 'stStartEmbeddedBtn';
       bootBtn.className = 'pill-btn is-primary';
       bootBtn.style.marginTop = '10px';
-      bootBtn.textContent = '启动内置引擎';
+      bootBtn.textContent = '重新就绪引擎';
       bootBtn.onclick = () => {
         safeWsSend({ type: 'st_wake', background: true });
-        showToast('正在启动 Super Teams 内置本地引擎...');
+        showToast('正在初始化 Stayy 内置团队群聊引擎...');
       };
       errBox.appendChild(bootBtn);
     }
@@ -2233,14 +2246,6 @@ export function initEcosystemBindings(): void {
     requestSuperTeamsState();
     requestSuperTeamsWorkspaces();
     if (state.superTeamsActiveChatId) requestSuperTeamsChatDetail(state.superTeamsActiveChatId);
-  });
-  $('stWakeBtn')?.addEventListener('click', () => {
-    safeWsSend({ type: 'st_wake', background: true });
-    showToast('正在静默拉起 Super Teams 后台桥接...');
-  });
-  $('stFocusBtn')?.addEventListener('click', () => {
-    safeWsSend({ type: 'st_wake', background: false });
-    showToast('正在唤醒 Super Teams 桌面端窗口...');
   });
   $('superTeamsBody')?.addEventListener('click', (e) => {
     handleCodeCardClick(e.target as HTMLElement | null);

@@ -66,7 +66,6 @@ $PyInstallerArgs = @(
     "--distpath", $DistOut,
     "--workpath", $WorkOut,
     "--add-data", "src\stayy\static;stayy\static",
-    "--add-data", "src\stayy\embedded;stayy\embedded",
     "--add-data", "prompts;prompts",
     "--hidden-import", "stayy.main",
     "--hidden-import", "stayy.win_tray",

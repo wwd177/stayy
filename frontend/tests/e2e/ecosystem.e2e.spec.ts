@@ -369,14 +369,16 @@ test.describe('Stayy V2.2 Ecosystem Modals (Desktop + 390x844 Mobile)', () => {
         await page.goto(`${srv.baseUrl}/?token=${srv.info.token}`, { waitUntil: 'domcontentloaded' });
         await expect(page.locator('#connDot.online')).toBeVisible({ timeout: 15000 });
 
-        // 1. Verify More page keeps pure 2x4 (8-card) main Bento grid while Super Teams & AI Cleaner sit in quiet secondary #moreEcoSection
+        // 1. Verify More page keeps pure 2x4 (8-card) main Bento grid while Built-in Teams & Space Cleaner sit in quiet #moreEcoSection
         await page.locator('#tabMore').click();
         await expect(page.locator('#moreGrid .more-card')).toHaveCount(8);
-        await expect(page.locator('#moreEcoSection')).toContainText('Super Teams');
-        await expect(page.locator('#moreEcoSection')).toContainText('AI 清理助手');
+        await expect(page.locator('#moreEcoSection')).toContainText('团队群聊');
+        await expect(page.locator('#moreEcoSection')).toContainText('空间清理');
         await page.locator('#moreOpenSuperTeamsBtn').click();
         await expect(page.locator('#superTeamsModal.show')).toBeVisible();
-        await expect(page.locator('#stConnBadge')).toContainText('内置本地引擎');
+        await expect(page.locator('#stConnBadge')).toContainText('原生内置 · 在线');
+        await expect(page.locator('#stWakeBtn')).toHaveCount(0);
+        await expect(page.locator('#stFocusBtn')).toHaveCount(0);
         await expect(page.locator('#superTeamsBody')).toContainText('生态联动评审群');
         await expect(page.locator('#superTeamsBody')).toContainText('红队核验通过');
 
@@ -476,6 +478,17 @@ test.describe('Stayy V2.2 Ecosystem Modals (Desktop + 390x844 Mobile)', () => {
         await page.locator('#sendBtn').click();
         await expect(page.locator('#aiCleanerModal.show')).toBeVisible();
         await page.locator('#closeAiCleanerBtn').click();
+
+        // 4. Sidebar native drawer mode toggle (#drawerModeSeg: 单人对话 | 团队群聊) + direct cleaner nav
+        await page.locator('#menuBtn').click();
+        await expect(page.locator('#sidebarDrawer.show')).toBeVisible();
+        await expect(page.locator('#drawerModeSeg')).toHaveAttribute('data-no-drawer-pan', '1');
+        await page.locator('#drawerModeTeamsBtn').click();
+        await expect(page.locator('#drawerModeTeamsBtn.active')).toBeVisible();
+        await expect(page.locator('#convList')).toContainText('生态联动评审群');
+        await page.locator('#convList .conv-item').first().click();
+        await expect(page.locator('#superTeamsModal.show')).toBeVisible();
+        await page.locator('#closeSuperTeamsBtn').click();
 
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);

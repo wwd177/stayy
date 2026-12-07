@@ -26,12 +26,10 @@ from dotenv import dotenv_values
 
 from .agents import AgentRegistry
 from .agents.base import is_path_safe_no_reparse
-from .agents.desktop_apps import is_pe_executable_file
 from .auth import atomic_write_env_token, restrict_file_to_current_user
 from .config import BridgeConfig, resolve_agy_executable
 from .conversations import _default_codex_dir, _default_ide_dir, list_local_conversations
 from .desktop_tools import find_codex_cli_executable
-from .ecosystem.super_teams import EMBEDDED_REQUIRED_FILES, _discover_trusted_node_exe
 from .notifier import redact_url
 from .platform_adapter import get_platform_adapter
 from .tunnel_utils import (
@@ -681,49 +679,60 @@ def run_doctor(
         eco_detail = _scrub_secret_text(f"扫描生态插件异常：{exc}", secret_list)
     checks.append({"name": "ecosystem", "ok": True, **ecosystem_summary, "detail": eco_detail})
 
-    # Embedded native modules readiness check (Super Teams daemon + bundled AI Cleaner + vault hygiene)
-    emb_st_dir = project_dir / "src" / "stayy" / "embedded" / "super_teams"
-    emb_st_safe = True
-    emb_st_files_ok = False
-    if emb_st_dir.is_dir():
-        emb_st_safe = is_path_safe_no_reparse(emb_st_dir)
-        if emb_st_safe:
-            emb_st_files_ok = all(
-                (emb_st_dir / fname).is_file() and is_path_safe_no_reparse(emb_st_dir / fname)
-                for fname in EMBEDDED_REQUIRED_FILES
-            )
-    node_exe = _discover_trusted_node_exe()
+    # Native pure-Python built-in engines readiness check (Teams + Space Cleaner + data/runtime hygiene)
+    eco_pkg_dir = Path(__file__).resolve().parent / "ecosystem"
+    native_py_modules = (
+        "cleaner_catalog.py",
+        "cleaner_scanner.py",
+        "cleaner_executor.py",
+        "ai_cleaner.py",
+        "teams_crypto.py",
+        "teams_store.py",
+        "teams_workspace.py",
+        "teams_snapshot.py",
+        "teams_adapters.py",
+        "teams_orchestrator.py",
+        "super_teams.py",
+    )
+    eco_dir_safe = eco_pkg_dir.is_dir() and is_path_safe_no_reparse(eco_pkg_dir)
+    native_py_ok = bool(
+        eco_dir_safe
+        and all(
+            (eco_pkg_dir / fname).is_file() and is_path_safe_no_reparse(eco_pkg_dir / fname)
+            for fname in native_py_modules
+        )
+    )
     st_vault_dir = project_dir / "data" / "super_teams"
     st_vault_safe = (not st_vault_dir.exists()) or is_path_safe_no_reparse(st_vault_dir)
-    st_embedded_ready = bool(emb_st_files_ok and node_exe is not None and st_vault_safe)
+    st_native_ready = bool(native_py_ok and st_vault_safe)
 
-    bundled_aic = project_dir / "bin" / "aicleaner" / "AICleaner.exe"
-    aic_exists = bundled_aic.exists()
-    aic_safe = (not aic_exists) or is_path_safe_no_reparse(bundled_aic)
-    aic_bundled_ready = bool(aic_exists and aic_safe and is_pe_executable_file(bundled_aic))
+    rt_dir = project_dir / ".runtime"
+    rt_safe = (not rt_dir.exists()) or is_path_safe_no_reparse(rt_dir)
+    aic_native_ready = bool(native_py_ok and rt_safe)
 
-    emb_security_ok = bool(emb_st_safe and st_vault_safe and aic_safe)
+    emb_security_ok = bool(eco_dir_safe and st_vault_safe and rt_safe)
     embedded_modules_summary: dict[str, Any] = {
         "super_teams": {
-            "ready": st_embedded_ready,
-            "embedded_files_ok": emb_st_files_ok,
-            "node_available": node_exe is not None,
+            "ready": st_native_ready,
+            "native": True,
+            "embedded_files_ok": native_py_ok,
             "vault_safe": st_vault_safe,
         },
         "ai_cleaner": {
-            "ready": aic_bundled_ready,
-            "bundled": aic_bundled_ready,
-            "path_safe": aic_safe,
+            "ready": aic_native_ready,
+            "native": True,
+            "bundled": native_py_ok,
+            "path_safe": rt_safe,
         },
     }
-    st_lbl = "内置就绪" if st_embedded_ready else ("安全校验异常" if not (emb_st_safe and st_vault_safe) else "未打包或缺少 Node.js")
-    aic_lbl = "内置就绪" if aic_bundled_ready else ("安全校验异常" if not aic_safe else "未内置（可回落系统受信安装）")
+    st_lbl = "内置就绪" if st_native_ready else ("安全校验异常" if not (eco_dir_safe and st_vault_safe) else "模块缺失")
+    aic_lbl = "内置就绪" if aic_native_ready else ("安全校验异常" if not rt_safe else "模块缺失")
     checks.append(
         {
             "name": "embedded_modules",
             "ok": emb_security_ok,
             **embedded_modules_summary,
-            "detail": f"内置本地程序：Super Teams {st_lbl} · AI 清理助手 {aic_lbl}",
+            "detail": f"原生内置引擎：团队群聊 {st_lbl} · 空间清理 {aic_lbl}",
         }
     )
 

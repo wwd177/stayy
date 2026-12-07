@@ -51,12 +51,31 @@
         </span>
         <span class="drawer-nav-lbl">AI 助手</span>
       </button>
+      <button id="drawerNavTeams" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico brand-teams">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">团队群聊</span>
+        <span id="drawerTeamsCnt" class="drawer-nav-cnt" style="display:none"></span>
+      </button>
+      <button id="drawerNavCleaner" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico brand-cleaner">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m13 11 9-9"/><path d="M9.6 14.4 13 11"/><path d="M4.2 14.8c2.2-1.8 4.8-2.2 7.2-.8l.6.4c1.4 2.4 1 5-.8 7.2-.5.6-1.4.7-2 .2l-5.2-4.2c-.6-.5-.5-1.5.2-2.8z"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">空间清理</span>
+        <span id="drawerCleanerBadge" class="drawer-nav-cnt" style="display:none"></span>
+      </button>
       <button id="drawerNavMore" type="button" class="drawer-nav-row">
         <span class="drawer-nav-ico">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="7" r="3"/><circle cx="7" cy="17" r="3"/><circle cx="17" cy="17" r="3"/></svg>
         </span>
         <span class="drawer-nav-lbl">更多</span>
       </button>
+    </div>
+
+    <div id="drawerModeSeg" class="drawer-mode-seg" data-no-drawer-pan="1" role="tablist" aria-label="会话模式切换">
+      <button id="drawerModeSingleBtn" type="button" class="drawer-mode-btn active" role="tab" aria-selected="true">单人对话</button>
+      <button id="drawerModeTeamsBtn" type="button" class="drawer-mode-btn" role="tab" aria-selected="false">团队群聊</button>
     </div>
 
     <div id="drawerFilterBox" class="drawer-filter-collapse">
@@ -269,8 +288,8 @@
       <button type="button" class="slash-item" data-sfill="/model "><span class="slash-cmd">/model</span><span class="slash-desc">切换模型 (balanced / fast / smart / gemini)</span></button>
       <button type="button" class="slash-item" data-scmd="/new"><span class="slash-cmd">/new</span><span class="slash-desc">开启全新对话上下文</span></button>
       <button type="button" class="slash-item" data-scmd="/clean"><span class="slash-cmd">/clean</span><span class="slash-desc">清理 Stayy 临时截图缓存</span></button>
-      <button type="button" class="slash-item" data-scmd="/teams"><span class="slash-cmd">/teams</span><span class="slash-desc">扩展 · Super Teams 多 Agent 群聊</span></button>
-      <button type="button" class="slash-item" data-scmd="/cleaner"><span class="slash-cmd">/cleaner</span><span class="slash-desc">扩展 · AI 清理助手全区空间体检</span></button>
+      <button type="button" class="slash-item" data-scmd="/teams"><span class="slash-cmd">/teams</span><span class="slash-desc">打开内置团队群聊（多智能体协作）</span></button>
+      <button type="button" class="slash-item" data-scmd="/cleaner"><span class="slash-cmd">/cleaner</span><span class="slash-desc">打开内置空间清理与 8 区体检</span></button>
     </div>
 
     <!-- Search Pill Shown on "More" Tab -->
@@ -433,8 +452,8 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m13 11 9-9"/><path d="M9.6 14.4 13 11"/><path d="M4.2 14.8c2.2-1.8 4.8-2.2 7.2-.8l.6.4c1.4 2.4 1 5-.8 7.2-.5.6-1.4.7-2 .2l-5.2-4.2c-.6-.5-.5-1.5.2-2.8z"/></svg>
           </span>
           <span class="ai-tool-meta">
-            <span class="ai-tool-title">AI 清理助手</span>
-            <span class="ai-tool-sub">扩展工具 · 8 大 AI 专区只读体检与日常安全清理</span>
+            <span class="ai-tool-title">空间清理</span>
+            <span class="ai-tool-sub">8 大 AI 专区只读体检与两阶段安全清理</span>
           </span>
           <span class="ai-tool-chev">›</span>
         </button>
@@ -697,14 +716,14 @@
     </div>
   </div>
 
-  <!-- AI Cleaner v3.5.0 Read-Only Space Radar & Audit Sheet -->
+  <!-- Built-in Space Cleaner Read-Only Radar & Two-Phase Safe Clean Sheet -->
   <div id="aiCleanerModal" class="overlay" role="dialog" aria-modal="true" aria-labelledby="aiCleanerTitle">
     <div class="sheet eco-sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-hdr">
         <div style="min-width:0">
-          <h3 id="aiCleanerTitle">AI 清理助手</h3>
-          <div id="aiCleanerSub" style="font-size:11.5px;color:var(--text-muted);margin-top:2px">空间体检与只读雷达</div>
+          <h3 id="aiCleanerTitle">空间清理</h3>
+          <div id="aiCleanerSub" style="font-size:11.5px;color:var(--text-muted);margin-top:2px">8 大 AI 专区体检与安全回收</div>
         </div>
         <div style="display:flex;gap:7px;flex-shrink:0">
           <button id="refreshAiCleanerBtn" type="button" class="pill-btn">刷新</button>
@@ -715,18 +734,16 @@
     </div>
   </div>
 
-  <!-- Super Teams Multi-Agent Collaboration Workbench Sheet -->
+  <!-- Built-in Multi-Agent Group Chat Workbench Sheet -->
   <div id="superTeamsModal" class="overlay" role="dialog" aria-modal="true" aria-labelledby="superTeamsTitle">
     <div class="sheet eco-sheet st-sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-hdr">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
-          <h3 id="superTeamsTitle">Super Teams</h3>
-          <span id="stConnBadge" class="eco-status-pill">连接中...</span>
+          <h3 id="superTeamsTitle">团队群聊</h3>
+          <span id="stConnBadge" class="eco-status-pill">就绪中...</span>
         </div>
         <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
-          <button id="stWakeBtn" type="button" class="pill-btn" style="display:none">静默唤醒</button>
-          <button id="stFocusBtn" type="button" class="pill-btn" style="display:none">看屏</button>
           <button id="refreshSuperTeamsBtn" type="button" class="pill-btn">刷新</button>
           <button id="closeSuperTeamsBtn" type="button" class="pill-btn">关闭</button>
         </div>

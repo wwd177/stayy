@@ -928,9 +928,9 @@ async def test_super_teams_dpapi_fail_closed_and_embedded_daemon_lifecycle(tmp_p
     assert st_svc.is_embedded_enabled() is True
 
     start_res = await st_svc.start_embedded_daemon()
-    assert start_res.get("ok") is True, f"Failed to start embedded daemon: {start_res}"
-    daemon_pid = int(start_res["pid"])
-    assert daemon_pid > 0
+    assert start_res.get("ok") is True, f"Failed to start embedded native engine: {start_res}"
+    assert start_res.get("native") is True
+    assert int(start_res["pid"]) == 0
     assert not (emb_data / "bridge.runtime.json").exists(), "Must NEVER emit bridge.runtime.json"
 
     sessions = SessionManager(cfg)
@@ -1114,9 +1114,10 @@ async def test_super_teams_dpapi_fail_closed_and_embedded_daemon_lifecycle(tmp_p
         await asyncio.wait_for(srv_task, timeout=6.0)
         await sessions.shutdown_all()
 
-    # Win32JobObject / daemon teardown MUST leave ZERO surviving daemon process
-    await asyncio.sleep(0.15)
-    assert not _is_pid_running_os(daemon_pid), f"Embedded daemon PID {daemon_pid} survived shutdown!"
+    # Pure-Python in-process native engine teardown MUST leave clean stopped runtime
+    await asyncio.sleep(0.05)
+    assert st_svc._embedded_runtime is None
+    assert st_svc._store is None
 
     audit_files = list(tmp_path.rglob("audit*.jsonl"))
     assert audit_files

@@ -298,6 +298,7 @@ export interface AiCleanerZoneMeta {
 }
 
 export interface AiCleanerCandidate {
+  candidateId?: string;
   title: string;
   category: string;
   pathLabel: string;
@@ -305,6 +306,7 @@ export interface AiCleanerCandidate {
   tierBadge: string;
   actionType: string;
   canSelect: boolean;
+  isRecommended?: boolean;
   isReadOnlyDiagnostic: boolean;
   isCautionAlert: boolean;
   sizeBytes: number | null;
@@ -381,6 +383,7 @@ export interface AiCleanerOverview {
   ok: boolean;
   installed: boolean;
   bundled?: boolean;
+  native?: boolean;
   planActive?: boolean;
   appVersion: string;
   scanning: boolean;
@@ -455,6 +458,7 @@ export interface SuperTeamsAgent {
   systemPrompt?: string;
   isApiAdapter?: boolean;
   isBuiltin?: boolean;
+  sharedFromStayy?: boolean;
   hasApiKey: boolean;
   ready: boolean;
 }
@@ -599,6 +603,7 @@ export interface SuperTeamsStatePayload {
   ok: boolean;
   configured?: boolean;
   embedded?: boolean;
+  native?: boolean;
   online: boolean;
   mode: string;
   stayy_write_allowed: boolean;

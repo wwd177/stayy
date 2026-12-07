@@ -1511,6 +1511,13 @@ class WsProtocolMixin:
             if not _is_ws_valid():
                 return
             mode_arg = str(amsg.get("mode") or "DailySafe").strip()
+            raw_cids = amsg.get("candidate_ids")
+            candidate_ids_arg = (
+                [str(x).strip() for x in raw_cids if isinstance(x, str) and x.strip()][:200]
+                if isinstance(raw_cids, list)
+                else None
+            )
+            zone_arg = str(amsg.get("zone") or "").strip()
             owner_sid = conn_sid or f"ws-{id(ws)}"
             self.audit_logger.record(
                 "ai_cleaner_daily_plan",
@@ -1519,12 +1526,15 @@ class WsProtocolMixin:
                 device_label=ua_label,
                 details={"mode": mode_arg},
             )
-            res = await self.ai_cleaner_service.create_daily_safe_plan(
-                owner_sid,
-                conn_epoch,
-                mode=mode_arg,
-                owner_ws=ws,
-            )
+            plan_fn = self.ai_cleaner_service.create_daily_safe_plan
+            plan_kwargs: dict[str, Any] = {"mode": mode_arg, "owner_ws": ws}
+            _, accepts_cids = self._callable_accepts_param(plan_fn, "candidate_ids", 4)
+            if accepts_cids and candidate_ids_arg is not None:
+                plan_kwargs["candidate_ids"] = candidate_ids_arg
+            _, accepts_zone = self._callable_accepts_param(plan_fn, "zone", 5)
+            if accepts_zone and zone_arg:
+                plan_kwargs["zone"] = zone_arg
+            res = await plan_fn(owner_sid, conn_epoch, **plan_kwargs)
             if not _is_ws_valid():
                 return
             await self._safe_send(ws, {"type": "ai_cleaner_daily_plan_result", **res})
@@ -1548,6 +1558,7 @@ class WsProtocolMixin:
             owner_sid = conn_sid or f"ws-{id(ws)}"
             plan_id_arg = str(amsg.get("plan_id") or "").strip()
             selected_arg = amsg.get("selected_ids")
+            confirm_large_arg = bool(amsg.get("confirm_large", False))
             self.audit_logger.record(
                 "ai_cleaner_daily_apply",
                 actor_ip=ip,
@@ -1555,13 +1566,16 @@ class WsProtocolMixin:
                 device_label=ua_label,
                 details={"key": plan_id_arg[:24]},
             )
-            res = await self.ai_cleaner_service.apply_daily_safe_plan(
-                plan_id_arg,
-                selected_arg,
-                owner_sid=owner_sid,
-                owner_epoch=conn_epoch,
-                authorize_fn=_auth_commit_check,
-            )
+            apply_fn = self.ai_cleaner_service.apply_daily_safe_plan
+            apply_kwargs: dict[str, Any] = {
+                "owner_sid": owner_sid,
+                "owner_epoch": conn_epoch,
+                "authorize_fn": _auth_commit_check,
+            }
+            _, accepts_confirm_large = self._callable_accepts_param(apply_fn, "confirm_large", 5)
+            if accepts_confirm_large:
+                apply_kwargs["confirm_large"] = confirm_large_arg
+            res = await apply_fn(plan_id_arg, selected_arg, **apply_kwargs)
             if res.get("error_code") == "unauthorized":
                 try:
                     await ws.close(code=4001, reason="Revoked")

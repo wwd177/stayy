@@ -29,8 +29,6 @@ function buildEcosystemDomFixture(): void {
     <div id="superTeamsModal" class="modal-backdrop">
       <div class="modal-sheet">
         <span id="stConnBadge"></span>
-        <button id="stWakeBtn"></button>
-        <button id="stFocusBtn"></button>
         <button id="refreshSuperTeamsBtn"></button>
         <button id="closeSuperTeamsBtn"></button>
         <div id="superTeamsBody"></div>
@@ -419,7 +417,8 @@ describe('Stayy V2.2 Ecosystem Workbenches (AI Cleaner & Super Teams)', () => {
       history: [],
     });
 
-    expect(document.getElementById('aiCleanerSub')!.textContent).toContain('Stayy 内置程序');
+    expect(document.getElementById('aiCleanerSub')!.textContent).toContain('Stayy 原生内置引擎');
+    expect(document.getElementById('aiCleanerLaunchGuiBtn')).toBeNull();
     const dailyBtn = document.getElementById('aiCleanerDailyPlanBtn') as HTMLButtonElement;
     dailyBtn.click();
     expect(sentFrames.some((f) => f.type === 'ai_cleaner_daily_plan' && f.mode === 'DailySafe')).toBe(true);
@@ -561,9 +560,10 @@ describe('Stayy V2.2 Ecosystem Workbenches (AI Cleaner & Super Teams)', () => {
       ],
     });
 
-    // Embedded badge hides external wake/focus controls
-    expect(document.getElementById('stConnBadge')!.textContent).toContain('内置本地引擎');
-    expect((document.getElementById('stWakeBtn') as HTMLElement).style.display).toBe('none');
+    // Native built-in badge without external wake/focus controls
+    expect(document.getElementById('stConnBadge')!.textContent).toContain('原生内置 · 在线');
+    expect(document.getElementById('stWakeBtn')).toBeNull();
+    expect(document.getElementById('stFocusBtn')).toBeNull();
 
     // Create-group drawer uses ONLY whitelisted workspaceId select
     (document.getElementById('stNewGroupBtn') as HTMLButtonElement).click();
@@ -620,5 +620,164 @@ describe('Stayy V2.2 Ecosystem Workbenches (AI Cleaner & Super Teams)', () => {
     expect(diffDrawer.querySelector('img')).toBeNull();
     expect(document.getElementById('stStartRevertBtn')).toBeNull();
     expect(diffDrawer.textContent).toContain('只读审阅');
+  });
+
+  it('supports V3.0 native CustomSelection candidate checkboxes and inline large-cleanup second confirmation', () => {
+    openAiCleanerModal();
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_overview',
+      ok: true,
+      installed: true,
+      bundled: true,
+      native: true,
+      appVersion: '3.0.0-native',
+      scanning: false,
+      activeScanId: '',
+      activeZone: null,
+      cumulativeFreedBytes: 0,
+      cumulativeRecycledBytes: 0,
+      zones: [],
+      zoneScans: {},
+      history: [],
+      lastFullScan: {
+        scan_id: 'scan-v30',
+        scope: 'full',
+        zone: null,
+        schemaVersion: '1.0',
+        appVersion: '3.0.0-native',
+        generatedAt: '2026-12-07T12:00:00Z',
+        readOnly: true,
+        status: 'ok',
+        exitCode: 0,
+        recycleBin: { available: true, bytes: 0, items: 0, formatted: '0 B' },
+        summary: {
+          safeOnlineBytes: 1024,
+          recycleCandidateBytes: 600 * 1024 * 1024,
+          offlineCacheBytes: 0,
+          diagnosticBytes: 2048,
+          reclaimableBytesExclDiagnostic: 1024 + 600 * 1024 * 1024,
+        },
+        zones: [
+          {
+            slug: 'claude-code',
+            id: 'ClaudeCode',
+            displayName: 'Claude Code',
+            isReadOnlyZone: false,
+            detected: true,
+            status: 'ok',
+            accessDeniedCount: 0,
+            ioErrorCount: 0,
+            elapsedMs: 12,
+            running: false,
+            runningProcessCount: 0,
+            safeOnlineBytes: 1024,
+            recycleCandidateBytes: 600 * 1024 * 1024,
+            offlineCacheBytes: 0,
+            diagnosticBytes: 2048,
+            candidates: [
+              {
+                candidateId: 'cand-big-1',
+                title: '大型缓存目录',
+                category: 'Cache',
+                pathLabel: '~\\.claude\\cache',
+                tier: 'RecycleCandidate',
+                tierBadge: '回收',
+                actionType: 'Recycle',
+                canSelect: true,
+                isReadOnlyDiagnostic: false,
+                isCautionAlert: false,
+                sizeBytes: 600 * 1024 * 1024,
+                sizeFormatted: '600 MB',
+                fileCount: 5,
+                junctionCount: 0,
+                recentSkippedCount: 0,
+                officialCommand: '',
+                reason: '可移入系统回收站',
+              },
+              {
+                candidateId: 'cand-ro-1',
+                title: '只读模型雷达',
+                category: 'Models',
+                pathLabel: '~\\models',
+                tier: 'ReadOnlyDiagnostic',
+                tierBadge: '雷达',
+                actionType: 'Diagnostic',
+                canSelect: false,
+                isReadOnlyDiagnostic: true,
+                isCautionAlert: false,
+                sizeBytes: 2048,
+                sizeFormatted: '2.00 KB',
+                fileCount: 1,
+                junctionCount: 0,
+                recentSkippedCount: 0,
+                officialCommand: '',
+                reason: '只读统计',
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    // Only selectable non-diagnostic candidate renders checkbox
+    const chks = document.querySelectorAll<HTMLInputElement>('input.eco-cand-chk');
+    expect(chks.length).toBe(1);
+    expect(chks[0].dataset.candidateId).toBe('cand-big-1');
+
+    chks[0].checked = true;
+    chks[0].dispatchEvent(new Event('change'));
+    (document.getElementById('aiCleanerCustomPlanBtn') as HTMLButtonElement).click();
+
+    const customPlanReq = sentFrames.find(
+      (f) => f.type === 'ai_cleaner_daily_plan' && f.mode === 'CustomSelection'
+    );
+    expect(customPlanReq).toBeDefined();
+    expect(customPlanReq?.candidate_ids).toEqual(['cand-big-1']);
+
+    // Simulate backend returning frozen plan -> first apply triggers largeConfirmRequired -> inline second confirm sends confirm_large: true
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_daily_plan_result',
+      ok: true,
+      empty: false,
+      plan_id: 'plan-large-1',
+      mode: 'CustomSelection',
+      ttlSec: 90,
+      totalBytes: 600 * 1024 * 1024,
+      totalFormatted: '600 MB',
+      rows: [
+        {
+          id: 1,
+          title: '大型缓存目录',
+          pathLabel: '~\\.claude\\cache',
+          sizeBytes: 600 * 1024 * 1024,
+          sizeFormatted: '600 MB',
+          fileCount: 5,
+          action: 'Recycle',
+        },
+      ],
+    });
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_daily_apply_result',
+      ok: false,
+      largeConfirmRequired: true,
+      error_code: 'large_cleanup_requires_desktop_confirm',
+      message: '所选体积超过 500MB，请二次确认',
+    });
+
+    // Plan stays alive and exposes inline second confirmation button
+    const inlineBtn = document.getElementById('aiCleanerLargeInlineConfirmBtn') as HTMLButtonElement;
+    expect(inlineBtn).not.toBeNull();
+    expect(document.getElementById('aiCleanerLargeLaunchBtn')).toBeNull();
+    inlineBtn.click();
+
+    const confirmFrame = sentFrames.find(
+      (f) => f.type === 'ai_cleaner_daily_apply' && f.confirm_large === true
+    );
+    expect(confirmFrame).toEqual({
+      type: 'ai_cleaner_daily_apply',
+      plan_id: 'plan-large-1',
+      selected_ids: [1],
+      confirm_large: true,
+    });
   });
 });

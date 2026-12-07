@@ -141,11 +141,11 @@ export function renderMissionDashboard(container: HTMLElement): void {
       ecoRow.type = 'button';
       ecoRow.className = 'mission-item';
       const parts: string[] = [];
-      if (stBusyCount > 0) parts.push(`Super Teams ${stBusyCount} 个群聊讨论中`);
-      if (cleanerScanning) parts.push('AI 清理助手体检进行中');
+      if (stBusyCount > 0) parts.push(`团队群聊 ${stBusyCount} 个讨论中`);
+      if (cleanerScanning) parts.push('空间清理体检进行中');
       ecoRow.innerHTML = `
         <div style="min-width:0;text-align:left">
-          <div class="mission-item-title">扩展工具运行中</div>
+          <div class="mission-item-title">协同与空间任务进行中</div>
           <div style="font-size:11.5px;color:var(--text-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(parts.join(' · '))}</div>
         </div>
         <span class="mission-item-cta">查看 ›</span>

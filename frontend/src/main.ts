@@ -17,6 +17,7 @@ import {
   handleSuperTeamsEscape,
   handleSuperTeamsMessage,
   initEcosystemBindings,
+  openSuperTeamsChat,
   openSuperTeamsModal,
   openSuperTeamsWithDraft,
   renderSuperTeamsModal,
@@ -257,6 +258,7 @@ function registerAllActions(): void {
   actions.renderAiCleanerModal = renderAiCleanerModal;
   actions.handleAiCleanerMessage = handleAiCleanerMessage;
   actions.openSuperTeamsModal = openSuperTeamsModal;
+  actions.openSuperTeamsChat = openSuperTeamsChat;
   actions.openSuperTeamsWithDraft = openSuperTeamsWithDraft;
   actions.closeSuperTeamsModal = closeSuperTeamsModal;
   actions.renderSuperTeamsModal = renderSuperTeamsModal;

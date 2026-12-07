@@ -9,7 +9,7 @@ export const CMD_RECENTS_STORAGE_KEY = 'stayy_cmd_recents_v1';
 
 export interface CommandPaletteItem {
   id: string;
-  group: '最近使用' | '快捷指令' | '扩展工具' | '切换主机' | '会话跳转';
+  group: '最近使用' | '快捷指令' | '协同与空间' | '切换主机' | '会话跳转';
   title: string;
   subtitle: string;
   shortcut?: string;
@@ -204,27 +204,27 @@ export function buildPaletteCatalog(): CommandPaletteItem[] {
     },
     {
       id: 'act:super-teams',
-      group: '扩展工具',
-      title: 'Super Teams 多 Agent 协作',
-      subtitle: '群聊讨论、共享黑板与协同待办',
+      group: '协同与空间',
+      title: '团队群聊（多智能体协作）',
+      subtitle: '多智能体群聊讨论、共享黑板与协同待办',
       shortcut: '/teams',
       icon: 'users',
-      keywords: 'super teams agent wechat group pinboard 群聊 协同 黑板 扩展',
+      keywords: 'super teams agent wechat group pinboard 群聊 协同 黑板 团队',
       run: () => actions.openSuperTeamsModal(),
     },
     {
       id: 'act:ai-cleaner',
-      group: '扩展工具',
-      title: 'AI 清理助手空间体检',
-      subtitle: '8 大 AI 专区只读雷达与日常安全清理',
+      group: '协同与空间',
+      title: '空间清理与只读体检',
+      subtitle: '8 大 AI 专区体检与两阶段安全回收',
       shortcut: '/cleaner',
       icon: 'broom',
-      keywords: 'ai cleaner clean disk space radar 清理 空间 雷达 回收站 扩展',
+      keywords: 'ai cleaner clean disk space radar 清理 空间 雷达 回收站',
       run: () => actions.openAiCleanerModal(),
     },
   ];
 
-  // Contextual bridge: forward latest assistant conclusion to Super Teams for review
+  // Contextual bridge: forward latest assistant conclusion to built-in group chat for review
   const lastAsstEntry = Array.from(state.rawMessageTexts.entries())
     .reverse()
     .find(([id, txt]) => !id.startsWith('u-') && txt.trim().length > 20);
@@ -232,11 +232,11 @@ export function buildPaletteCatalog(): CommandPaletteItem[] {
     const excerpt = lastAsstEntry[1].trim().slice(0, 1000);
     items.push({
       id: 'act:super-teams-review',
-      group: '扩展工具',
-      title: '把当前回复带到 Super Teams 复核',
+      group: '协同与空间',
+      title: '把当前回复带到团队群聊复核',
       subtitle: '将主会话最新回复填入团队群聊输入框',
       icon: 'users',
-      keywords: 'super teams review redteam 复核 评审 群聊',
+      keywords: 'super teams review redteam 复核 评审 群聊 团队',
       run: () => actions.openSuperTeamsWithDraft(`请对以下主会话结论进行跨模型复核与查漏：\n\n${excerpt}`),
     });
   }

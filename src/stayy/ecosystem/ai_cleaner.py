@@ -1,49 +1,43 @@
-"""Read-only integration service for local AI Cleaner v3.5.0 CLI & audit logs."""
+"""Stayy 100% 纯 Python 原生内置 8 大 AI 专区空间清理服务（零外部 EXE 依赖）。"""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
 import re
-import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ..agents.base import (
-    CREATE_NO_WINDOW,
     is_path_safe_no_reparse,
     is_process_elevated,
     kill_pid_tree_sync,
 )
-from ..agents.desktop_apps import (
-    _focus_window_by_process_win32,
-    _running_process_names_win32,
-    is_pe_executable_file,
-)
 from ..task_runner import Win32JobObject
-from ..tunnel_utils import sanitized_subprocess_env
+from .cleaner_catalog import (
+    ALLOWED_AUTOMATION_MODES,
+    VALID_ZONE_SLUGS,
+    CleanerSandboxRoots,
+    ResolvedCleanerRoots,
+    format_bytes_compact,
+    resolve_cleaner_roots,
+)
+from .cleaner_executor import (
+    FrozenPlanRow,
+    append_cleaner_audit_entry,
+    build_frozen_plan_rows,
+    execute_frozen_rows,
+    read_native_cleaner_audit,
+)
+from .cleaner_scanner import NativeCleanerScanner, ScanCancelledError
 
 logger = logging.getLogger(__name__)
-
-VALID_ZONE_SLUGS: frozenset[str] = frozenset(
-    {
-        "antigravity",
-        "gpt-codex",
-        "deepseek-harness",
-        "claude-code",
-        "ai-toolchains",
-        "ai-ides",
-        "local-ai-ecosystem",
-        "system-drives",
-    }
-)
-ALLOWED_AUTOMATION_MODES: frozenset[str] = frozenset({"DailySafe", "ScheduledTemp"})
 
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_AUTOMATION_LINE_BYTES = 2 * 1024 * 1024
@@ -53,27 +47,10 @@ MAX_LOG_FILE_BYTES = 512 * 1024
 DEFAULT_LIST_TIMEOUT_SEC = 15.0
 DEFAULT_SCAN_TIMEOUT_SEC = 180.0
 DEFAULT_PLAN_TTL_SEC = 90.0
-TRUSTED_DEFAULT_AIC_EXE = Path(r"F:\Codex\Tools\AICleaner\app-v32\AICleaner.exe")
-
-
-def _full_file_sha256_and_size(path: Path) -> tuple[int, str]:
-    """Compute exact full-file `(byte_size, sha256_hex)` for tamper detection before execution."""
-    try:
-        st = path.stat()
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return int(st.st_size), h.hexdigest()
-    except OSError:
-        return -1, ""
 
 
 def _redact_candidate_path(raw_path: str) -> str:
-    """Redact host-identifying path prefixes and usernames while keeping trailing folder structure readable on mobile."""
+    """对候选项路径执行严格前缀与用户名脱敏，仅保留移动端可读的末尾结构。"""
     raw = str(raw_path or "").strip()
     if not raw:
         return ""
@@ -112,7 +89,7 @@ _UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(/[Hh]ome/)[^/\s'\"<>|:,;)]+")
 
 
 def _redact_text_paths(text: str) -> str:
-    """Redact home directory, Windows/Unix usernames, and absolute drive path prefixes from arbitrary free text."""
+    """从任意错误/日志文本中剥离主目录、系统用户名与绝对盘符前缀。"""
     out = str(text or "")
     if not out:
         return ""
@@ -167,6 +144,7 @@ def _project_candidate(raw: Any) -> dict[str, Any] | None:
             if k and iv is not None:
                 reasons[str(k)[:48]] = iv
     return {
+        "candidateId": str(raw.get("candidateId") or "")[:64],
         "title": str(raw.get("title") or "")[:160],
         "category": str(raw.get("category") or "")[:64],
         "pathLabel": _redact_candidate_path(str(raw.get("path") or ""))[:200],
@@ -174,6 +152,7 @@ def _project_candidate(raw: Any) -> dict[str, Any] | None:
         "tierBadge": str(raw.get("tierBadge") or "")[:40],
         "actionType": str(raw.get("actionType") or ""),
         "canSelect": bool(raw.get("canSelect")),
+        "isRecommended": bool(raw.get("isRecommended")),
         "isReadOnlyDiagnostic": bool(raw.get("isReadOnlyDiagnostic")),
         "isCautionAlert": bool(raw.get("isCautionAlert")),
         "sizeBytes": _extract_nonneg_int(raw.get("sizeBytes")),
@@ -206,7 +185,9 @@ def _project_zone_report(raw: Any) -> dict[str, Any] | None:
         "accessDeniedCount": max(0, int(raw.get("accessDeniedCount") or 0)),
         "ioErrorCount": max(0, int(raw.get("ioErrorCount") or 0)),
         "elapsedMs": max(0, int(raw.get("elapsedMs") or 0)),
-        "errorMessage": _redact_text_paths(str(raw.get("errorMessage") or ""))[:240] if raw.get("errorMessage") else "",
+        "errorMessage": _redact_text_paths(str(raw.get("errorMessage") or ""))[:240]
+        if raw.get("errorMessage")
+        else "",
         "running": bool(raw.get("running")),
         "runningProcessCount": max(0, int(raw.get("runningProcessCount") or 0)),
         "safeOnlineBytes": _extract_nonneg_int(raw.get("safeOnlineBytes")),
@@ -229,7 +210,7 @@ def _project_dry_run_scan(
     zones_raw = raw.get("zones") if isinstance(raw.get("zones"), list) else []
     zones = [pz for z in zones_raw if (pz := _project_zone_report(z)) is not None]
 
-    # Strict rule: NEVER fold diagnosticBytes into reclaimable totals!
+    # 严格铁律：绝不将 diagnosticBytes 计入可释放总额
     safe_b = _extract_nonneg_int(sm.get("safeOnlineBytes"))
     recycle_b = _extract_nonneg_int(sm.get("recycleCandidateBytes"))
     offline_b = _extract_nonneg_int(sm.get("offlineCacheBytes"))
@@ -244,8 +225,8 @@ def _project_dry_run_scan(
         "scan_id": scan_id,
         "scope": "zone" if zone else "full",
         "zone": zone,
-        "schemaVersion": str(raw.get("schemaVersion") or ""),
-        "appVersion": str(raw.get("appVersion") or ""),
+        "schemaVersion": str(raw.get("schemaVersion") or "1.0"),
+        "appVersion": str(raw.get("appVersion") or "3.0.0-native"),
         "generatedAt": str(raw.get("generatedAt") or ""),
         "readOnly": bool(raw.get("readOnly", True)),
         "status": str(raw.get("status") or ("partial" if exit_code == 3 else "ok")),
@@ -268,7 +249,7 @@ def _project_dry_run_scan(
 
 
 async def _read_stream_capped(stream: asyncio.StreamReader | None, limit: int) -> tuple[bytes, bool]:
-    """Read `stream` cleanly up to `limit` bytes without buffering unbounded CLI output."""
+    """有界读取 StreamReader，保留供既有回归测试及内部复用。"""
     if stream is None:
         return b"", False
     chunks: list[bytes] = []
@@ -284,7 +265,7 @@ async def _read_stream_capped(stream: asyncio.StreamReader | None, limit: int) -
 
 
 async def _drain_stream_capped(stream: asyncio.StreamReader | None, max_keep: int) -> tuple[bytes, bool]:
-    """Keep up to `max_keep` leading bytes while continuing to drain `stream` to EOF to prevent pipe deadlock."""
+    """保留头部最多 `max_keep` 字节并持续抽干剩余流至 EOF，防止管道死锁。"""
     if stream is None:
         return b"", False
     kept = bytearray()
@@ -301,9 +282,7 @@ async def _drain_stream_capped(stream: asyncio.StreamReader | None, max_keep: in
 
 
 async def _read_capped_line(stream: asyncio.StreamReader | None, limit: int) -> tuple[bytes, bool]:
-    """Read one newline-terminated line cleanly up to `limit` bytes without hitting StreamReader's 64KB readline cap.
-    Preserves any trailing bytes after `\n` back into the StreamReader buffer so subsequent reads never lose data.
-    """
+    """无 64KB 限制地按行读取 StreamReader，并将换行后的余量字节无损放回缓冲区。"""
     if stream is None:
         return b"", False
     chunks: list[bytes] = []
@@ -332,18 +311,11 @@ async def _read_capped_line(stream: asyncio.StreamReader | None, limit: int) -> 
 
 
 def _format_bytes_compact(size_bytes: int) -> str:
-    val = float(max(0, int(size_bytes)))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if val < 1024.0 or unit == "TB":
-            if unit == "B":
-                return f"{int(val)} B"
-            return f"{val:.1f} {unit}" if val >= 10 else f"{val:.2f} {unit}"
-        val /= 1024.0
-    return "0 B"
+    return format_bytes_compact(size_bytes)
 
 
 class AiCleanerService:
-    """Trusted adapter around bundled/local AI Cleaner v3.5.0 CLI, frozen safe cleanup & audit logs."""
+    """Stayy 100% 纯 Python 原生内置空间清理服务（支持 8 专区扫描、自定义勾选冻结清理与系统回收站）。"""
 
     def __init__(
         self,
@@ -351,43 +323,85 @@ class AiCleanerService:
         configured_exe: str = "",
         local_app_data: Path | None = None,
         project_dir: Path | None = None,
+        runtime_dir: Path | None = None,
         isolated_test: bool = False,
         list_timeout_sec: float = DEFAULT_LIST_TIMEOUT_SEC,
         scan_timeout_sec: float = DEFAULT_SCAN_TIMEOUT_SEC,
         command_override: list[str] | None = None,
+        sandbox_roots: CleanerSandboxRoots | None = None,
+        protected_paths_fn: Callable[[], set[Path]] | None = None,
     ) -> None:
         self.configured_exe = (configured_exe or "").strip()
         self.local_app_data = local_app_data
         self._project_dir = Path(project_dir) if project_dir is not None else None
+        self._runtime_dir = (
+            Path(runtime_dir)
+            if runtime_dir is not None
+            else ((self._project_dir / ".runtime") if self._project_dir is not None else None)
+        )
         self.isolated_test = bool(isolated_test)
         self.list_timeout_sec = max(2.0, float(list_timeout_sec))
         self.scan_timeout_sec = max(5.0, float(scan_timeout_sec))
         self._command_override = list(command_override) if command_override else None
+        self._sandbox_roots = sandbox_roots
+        self._protected_paths_fn = protected_paths_fn
 
         self._scan_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._busy_kind: str = ""  # "" | "scan" | "plan"
-        self._active_proc: asyncio.subprocess.Process | None = None
         self._active_scan_id: str = ""
         self._active_zone: str | None = None
+        self._scan_cancel_event: threading.Event | None = None
         self._cancel_requested: bool = False
         self._pending_plan: dict[str, Any] | None = None
 
-        self._cached_snap: dict[str, Any] | None = None  # {exe_path, exe_size, exe_sha256, bundled}
+        # 原生纯 Python 引擎始终内建就绪
+        self._cached_snap: dict[str, Any] = {
+            "native": True,
+            "bundled": True,
+            "override": False,
+        }
         self._last_zones: list[dict[str, Any]] = []
         self._last_zones_at: str = ""
-        self._last_app_version: str = ""
+        self._last_app_version: str = "3.0.0-native"
         self._last_full_scan: dict[str, Any] | None = None
         self._zone_scans: dict[str, dict[str, Any]] = {}
+        # 缓存最近一次扫描的原始候选项（按 candidateId 索引），供 CustomSelection 勾选冻结使用
+        self._raw_candidates_by_id: dict[str, dict[str, Any]] = {}
         self._last_stats: dict[str, Any] = {
             "cumulativeFreedBytes": 0,
             "cumulativeRecycledBytes": 0,
             "history": [],
         }
 
-        self.discover_trusted_binary()
+    def _resolve_roots(self) -> ResolvedCleanerRoots:
+        sb = self._sandbox_roots
+        if sb is None and self.isolated_test:
+            # 隔离测试未传 sandbox_roots 时构造安全空沙盒，绝不扫宿主机真实用户目录
+            base = self._runtime_dir or self._project_dir or Path.cwd()
+            sb = CleanerSandboxRoots(
+                user_home=base / "_isolated_home",
+                roaming=base / "_isolated_roaming",
+                local_app=self.local_app_data or (base / "_isolated_local"),
+                downloads=base / "_isolated_downloads",
+                stayy_inbox_dir=(self._project_dir / "inbox") if self._project_dir else None,
+                check_system_drives=False,
+            )
+        return resolve_cleaner_roots(
+            sandbox=sb,
+            local_app_data=self.local_app_data,
+            project_dir=self._project_dir,
+        )
+
+    def _build_scanner(self) -> NativeCleanerScanner:
+        return NativeCleanerScanner(
+            self._resolve_roots(),
+            protected_paths_fn=self._protected_paths_fn,
+        )
 
     def _effective_local_app_data(self) -> Path | None:
+        if self._sandbox_roots is not None and self._sandbox_roots.local_app is not None:
+            return self._sandbox_roots.local_app
         if self.local_app_data is not None:
             return self.local_app_data
         if self.isolated_test:
@@ -396,246 +410,22 @@ class AiCleanerService:
         return Path(raw)
 
     def _bundled_exe_path(self) -> Path | None:
-        if self._project_dir is None:
-            return None
-        return self._project_dir / "bin" / "aicleaner" / "AICleaner.exe"
+        """向后兼容方法：原生纯 Python 引擎不再依赖外部 EXE，返回模块路径表示内置就绪。"""
+        return Path(__file__).resolve()
 
-    def _candidate_exe_paths(self) -> list[Path]:
-        cands: list[Path] = []
-        if self.configured_exe:
-            p = Path(self.configured_exe).expanduser()
-            # Reject bare command names (PATH lookup bypass): explicit config MUST be a concrete file path
-            if p.is_absolute():
-                cands.append(p)
-            return cands
-        if not self.isolated_test:
-            bundled = self._bundled_exe_path()
-            if bundled is not None:
-                cands.append(bundled)
-            cands.append(TRUSTED_DEFAULT_AIC_EXE)
-        la = self._effective_local_app_data()
-        if la is not None:
-            cands.append(la / "Programs" / "AICleaner" / "AICleaner.exe")
-        return cands
-
-    def discover_trusted_binary(self) -> dict[str, Any] | None:
-        """Locate and hash-snapshot the trusted `AICleaner.exe` binary without searching arbitrary PATH."""
-        if self._command_override:
-            snap = {
-                "exe_path": self._command_override[0],
-                "exe_size": 0,
-                "exe_sha256": "override",
-                "override": True,
-                "bundled": False,
-            }
-            self._cached_snap = snap
-            return snap
-
-        bundled_ref = self._bundled_exe_path()
-        bundled_norm = ""
-        if bundled_ref is not None:
-            try:
-                bundled_norm = os.path.normcase(os.path.abspath(str(bundled_ref)))
-            except Exception:
-                bundled_norm = ""
-
-        for cand in self._candidate_exe_paths():
-            if not is_pe_executable_file(cand):
-                continue
-            resolved = Path(os.path.abspath(str(cand))).resolve()
-            if not is_path_safe_no_reparse(resolved):
-                continue
-            size, digest = _full_file_sha256_and_size(resolved)
-            if size <= 0 or not digest:
-                continue
-            res_str = str(resolved)
-            snap = {
-                "exe_path": res_str,
-                "exe_size": size,
-                "exe_sha256": digest,
-                "override": False,
-                "bundled": bool(bundled_norm and os.path.normcase(res_str) == bundled_norm),
-            }
-            self._cached_snap = snap
-            return snap
-
-        self._cached_snap = None
-        return None
-
-    def _verify_snapshot_before_exec(self) -> tuple[bool, list[str], str]:
-        snap = self.discover_trusted_binary() if self._cached_snap is None else self._cached_snap
-        if snap is None:
-            return False, [], "未在本机受信位置检测到 AI 清理助手（AICleaner.exe）"
-        if snap.get("override"):
-            return True, list(self._command_override or []), ""
-
-        exe_path = Path(snap["exe_path"])
-        if not is_pe_executable_file(exe_path):
-            self._cached_snap = None
-            return False, [], "AI 清理助手程序校验失败（文件缺失或存在重解析点/符号链接）"
-        resolved = Path(os.path.abspath(str(exe_path))).resolve()
-        if str(resolved) != snap["exe_path"]:
-            self._cached_snap = None
-            return False, [], "AI 清理助手路径发生变化，已拒绝执行"
-        cur_size, cur_digest = _full_file_sha256_and_size(resolved)
-        if cur_size != int(snap["exe_size"]) or cur_digest != snap["exe_sha256"]:
-            self._cached_snap = None
-            return False, [], "AI 清理助手程序内容校验和发生变化，已阻止启动"
-        return True, [str(resolved)], ""
-
-    async def _exec_json_cli(
-        self,
-        args: list[str],
-        *,
-        timeout_sec: float,
-        allowed_exit_codes: set[int],
-        track_active: bool = False,
-    ) -> dict[str, Any]:
-        ok_bin, cmd_prefix, err_bin = await asyncio.to_thread(self._verify_snapshot_before_exec)
-        if not ok_bin:
-            return {"ok": False, "error_code": "binary_unavailable", "message": err_bin}
-
-        if track_active and self._cancel_requested:
-            return {"ok": False, "error_code": "cancelled", "message": "已取消本次空间体检扫描"}
-
-        full_cmd = [*cmd_prefix, *args]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *full_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                stdin=asyncio.subprocess.DEVNULL,
-                env=sanitized_subprocess_env(),
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-        except OSError:
-            return {"ok": False, "error_code": "spawn_failed", "message": "无法启动 AI 清理助手，请检查本机安装完整性"}
-
-        if track_active:
-            self._active_proc = proc
-            if self._cancel_requested:
-                if proc.pid:
-                    await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-                try:
-                    await proc.wait()
-                except Exception:
-                    pass
-                return {"ok": False, "error_code": "cancelled", "message": "已取消本次空间体检扫描"}
-
-        out_task = asyncio.create_task(_read_stream_capped(proc.stdout, MAX_STDOUT_BYTES))
-        err_task = asyncio.create_task(_read_stream_capped(proc.stderr, MAX_STDERR_BYTES))
-        try:
-            deadline = asyncio.get_running_loop().time() + float(timeout_sec)
-            pending: set[asyncio.Task[Any]] = {out_task, err_task}
-            overflowed = False
-            while pending:
-                rem = deadline - asyncio.get_running_loop().time()
-                if rem <= 0:
-                    raise asyncio.TimeoutError()
-                done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    raise asyncio.TimeoutError()
-                for dt in done:
-                    _, ov = dt.result()
-                    if ov:
-                        overflowed = True
-                        break
-                if overflowed:
-                    for pt in pending:
-                        pt.cancel()
-                    if proc.pid:
-                        await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    except Exception:
-                        pass
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    return {
-                        "ok": False,
-                        "error_code": "output_overflow",
-                        "message": "AI 清理助手返回输出超过安全大小上限，已中止读取",
-                    }
-            out_bytes, out_overflow = out_task.result()
-            err_bytes, err_overflow = err_task.result()
-            if out_overflow or err_overflow:
-                if proc.pid:
-                    await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-                await proc.wait()
-                return {
-                    "ok": False,
-                    "error_code": "output_overflow",
-                    "message": "AI 清理助手返回输出超过安全大小上限，已中止读取",
-                }
-            exit_code = await proc.wait()
-        except asyncio.TimeoutError:
-            for t in (out_task, err_task):
-                if not t.done():
-                    t.cancel()
-            if proc.pid:
-                await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            return {
-                "ok": False,
-                "error_code": "timeout",
-                "message": f"AI 清理助手只读体检超时（>{int(timeout_sec)}s），已终止扫描进程",
-            }
-        except asyncio.CancelledError:
-            for t in (out_task, err_task):
-                if not t.done():
-                    t.cancel()
-            if proc.pid:
-                await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            raise
-
-        if track_active and self._cancel_requested:
-            return {"ok": False, "error_code": "cancelled", "message": "已取消本次空间体检扫描"}
-
-        if exit_code not in allowed_exit_codes:
-            err_msg = _redact_text_paths(err_bytes.decode("utf-8-sig", errors="replace").strip())[:200]
-            return {
-                "ok": False,
-                "error_code": f"exit_{exit_code}",
-                "exit_code": exit_code,
-                "message": f"AI 清理助手返回非预期退出码 {exit_code}" + (f"：{err_msg}" if err_msg else ""),
-            }
-
-        raw_text = out_bytes.decode("utf-8-sig", errors="replace").strip()
-        if not raw_text:
-            return {"ok": False, "error_code": "empty_output", "message": "AI 清理助手未输出有效的 JSON 结果"}
-        try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError:
-            return {"ok": False, "error_code": "invalid_json", "message": "AI 清理助手 JSON 解析失败"}
-        if not isinstance(parsed, dict) or str(parsed.get("schemaVersion") or "") != "1.0":
-            return {"ok": False, "error_code": "unsupported_schema", "message": "AI 清理助手返回了不兼容的 Schema 版本"}
-
-        return {"ok": True, "exit_code": exit_code, "data": parsed}
+    def discover_trusted_binary(self) -> dict[str, Any]:
+        """向后兼容方法：原生纯 Python 引擎恒返回就绪状态快照。"""
+        return self._cached_snap
 
     async def list_zones(self) -> dict[str, Any]:
-        """Run fast read-only `--list-zones --json` check."""
-        res = await self._exec_json_cli(
-            ["--list-zones", "--json"],
-            timeout_sec=self.list_timeout_sec,
-            allowed_exit_codes={0},
-            track_active=False,
-        )
-        if not res.get("ok"):
-            return res
-        data = res["data"]
+        """快速获取 8 大 AI 专区状态与运行进程快照。"""
+        scanner = self._build_scanner()
+        data = await asyncio.to_thread(scanner.list_zones)
         zones_raw = data.get("zones") if isinstance(data.get("zones"), list) else []
         zones = [pz for z in zones_raw if (pz := _project_zone_meta(z)) is not None]
         self._last_zones = zones
         self._last_zones_at = str(data.get("generatedAt") or "")
-        self._last_app_version = str(data.get("appVersion") or "")
+        self._last_app_version = str(data.get("appVersion") or "3.0.0-native")
         return {
             "ok": True,
             "appVersion": self._last_app_version,
@@ -649,7 +439,7 @@ class AiCleanerService:
         *,
         on_started: Callable[[str, str | None], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Run single-flight read-only `--dry-run --json [--zone <slug>]` without mixing zone/full caches."""
+        """单飞执行全盘或单区只读体检扫描，支持毫秒级协作取消。"""
         clean_zone = str(zone).strip() if zone is not None else ""
         if clean_zone and clean_zone not in VALID_ZONE_SLUGS:
             return {"ok": False, "error_code": "invalid_zone", "message": f"非法专区标识：{clean_zone}"}
@@ -668,29 +458,68 @@ class AiCleanerService:
             await self._scan_lock.acquire()
 
         scan_id = f"scan-{uuid.uuid4().hex[:10]}"
+        cancel_ev = threading.Event()
         self._active_scan_id = scan_id
         self._active_zone = target_zone
+        self._scan_cancel_event = cancel_ev
         self._cancel_requested = False
         try:
             if on_started is not None:
                 await on_started(scan_id, target_zone)
-            args = ["--dry-run", "--json"]
-            if target_zone is not None:
-                args.extend(["--zone", target_zone])
-            res = await self._exec_json_cli(
-                args,
-                timeout_sec=self.scan_timeout_sec,
-                allowed_exit_codes={0, 3},
-                track_active=True,
-            )
-            if not res.get("ok"):
-                return {**res, "scan_id": scan_id, "zone": target_zone}
+            if self._cancel_requested or cancel_ev.is_set():
+                return {
+                    "ok": False,
+                    "error_code": "cancelled",
+                    "scan_id": scan_id,
+                    "zone": target_zone,
+                    "message": "已取消本次空间体检扫描",
+                }
+
+            scanner = self._build_scanner()
+            try:
+                raw_data, exit_code = await asyncio.wait_for(
+                    asyncio.to_thread(scanner.run_scan, target_zone, cancel_event=cancel_ev),
+                    timeout=self.scan_timeout_sec,
+                )
+            except ScanCancelledError:
+                return {
+                    "ok": False,
+                    "error_code": "cancelled",
+                    "scan_id": scan_id,
+                    "zone": target_zone,
+                    "message": "已取消本次空间体检扫描",
+                }
+            except asyncio.TimeoutError:
+                cancel_ev.set()
+                return {
+                    "ok": False,
+                    "error_code": "timeout",
+                    "scan_id": scan_id,
+                    "zone": target_zone,
+                    "message": f"空间体检超时（>{int(self.scan_timeout_sec)}s），已安全停止扫描",
+                }
+
+            if self._cancel_requested or cancel_ev.is_set():
+                return {
+                    "ok": False,
+                    "error_code": "cancelled",
+                    "scan_id": scan_id,
+                    "zone": target_zone,
+                    "message": "已取消本次空间体检扫描",
+                }
+
+            # 索引最新原始候选项（供 CustomSelection 按 candidateId 冻结，绝不信任客户端传路径）
+            for z_rep in raw_data.get("zones") or []:
+                for c in z_rep.get("candidates") or []:
+                    cid = str(c.get("candidateId") or "")
+                    if cid:
+                        self._raw_candidates_by_id[cid] = c
 
             projected = _project_dry_run_scan(
-                res["data"],
+                raw_data,
                 scan_id=scan_id,
                 zone=target_zone,
-                exit_code=int(res["exit_code"]),
+                exit_code=exit_code,
             )
             if projected["appVersion"]:
                 self._last_app_version = projected["appVersion"]
@@ -700,7 +529,7 @@ class AiCleanerService:
                 self._zone_scans[target_zone] = projected
             return {"ok": True, "scan_id": scan_id, "zone": target_zone, "scan": projected}
         finally:
-            self._active_proc = None
+            self._scan_cancel_event = None
             self._active_scan_id = ""
             self._active_zone = None
             self._cancel_requested = False
@@ -709,50 +538,48 @@ class AiCleanerService:
                 self._scan_lock.release()
 
     async def cancel_scan(self, scan_id: str = "") -> dict[str, Any]:
-        """Kill active read-only scan process tree; handles early cancel before subprocess spawn."""
+        """置位扫描线程取消令牌，秒级终止当前体检扫描。"""
         req_id = str(scan_id or "").strip()
-        proc = self._active_proc
         cur_id = self._active_scan_id
         if not cur_id:
             return {"ok": False, "error_code": "no_active_scan", "message": "当前没有进行中的体检扫描"}
         if req_id and req_id != cur_id:
             return {"ok": False, "error_code": "scan_id_mismatch", "message": "扫描编号已变更，无法取消"}
         self._cancel_requested = True
-        if proc is not None and proc.pid:
-            await asyncio.to_thread(kill_pid_tree_sync, proc.pid)
-        return {"ok": True, "scan_id": cur_id, "message": "已终止 AI 清理助手扫描进程"}
+        ev = self._scan_cancel_event
+        if ev is not None:
+            ev.set()
+        return {"ok": True, "scan_id": cur_id, "message": "已终止本次空间体检扫描"}
 
     @staticmethod
     async def _terminate_plan_process(plan: dict[str, Any]) -> None:
+        """取消超时句柄，并向后兼容清理测试中可能手工注入的 mock `proc`/`job`。"""
         th = plan.get("timeout_handle")
         if th is not None:
             try:
                 th.cancel()
             except Exception:
                 pass
-        proc: asyncio.subprocess.Process | None = plan.get("proc")
-        job: Win32JobObject | None = plan.get("job")
+        proc: Any = plan.get("proc")
+        job: Win32JobObject | Any = plan.get("job")
         stderr_task: asyncio.Task[Any] | None = plan.get("stderr_task")
-        if proc is not None and proc.stdin is not None:
+        if proc is not None and getattr(proc, "stdin", None) is not None:
             try:
                 proc.stdin.close()
             except Exception:
                 pass
-        pid = int(proc.pid) if proc and proc.pid else 0
+        pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
         if job is not None:
-            use_fast_job_kill = bool(sys.platform == "win32" and getattr(job, "attached", False))
-            await asyncio.to_thread(job.terminate, pid_fallback=0 if use_fast_job_kill else pid)
-            if use_fast_job_kill and proc is not None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=1.5)
-                except Exception:
-                    if pid:
-                        await asyncio.to_thread(kill_pid_tree_sync, pid)
+            try:
+                use_fast_job_kill = bool(sys.platform == "win32" and getattr(job, "attached", False))
+                await asyncio.to_thread(job.terminate, pid_fallback=0 if use_fast_job_kill else pid)
+            except Exception:
+                pass
         elif pid:
             await asyncio.to_thread(kill_pid_tree_sync, pid)
-        if proc is not None and proc.returncode is None:
+        if proc is not None and getattr(proc, "returncode", 0) is None:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
         if stderr_task is not None and not stderr_task.done():
@@ -770,8 +597,10 @@ class AiCleanerService:
         mode: str = "DailySafe",
         timeout_sec: float = DEFAULT_PLAN_TTL_SEC,
         owner_ws: Any = None,
+        candidate_ids: list[str] | None = None,
+        zone: str = "",
     ) -> dict[str, Any]:
-        """Spawn single-process frozen cleanup preview via `--automation-apply` (zero client path input)."""
+        """创建两阶段 90s TTL 内存冻结清理计划（支持 DailySafe / ScheduledTemp / CustomSelection）。"""
         if is_process_elevated():
             return {
                 "ok": False,
@@ -783,13 +612,41 @@ class AiCleanerService:
             return {
                 "ok": False,
                 "error_code": "forbidden_mode",
-                "message": f"仅允许 DailySafe 或 ScheduledTemp 安全清理模式，已拒绝：{clean_mode}",
+                "message": f"仅允许 DailySafe、ScheduledTemp 或 CustomSelection 清理模式，已拒绝：{clean_mode}",
             }
 
+        selected_raw_cands: list[dict[str, Any]] = []
+        if clean_mode == "CustomSelection":
+            req_cids = [str(x).strip() for x in (candidate_ids or []) if isinstance(x, str) and str(x).strip()]
+            clean_zone = str(zone or "").strip()
+            if req_cids:
+                for cid in req_cids:
+                    cand = self._raw_candidates_by_id.get(cid)
+                    if cand is not None and cand.get("canSelect") and not cand.get("isReadOnlyDiagnostic"):
+                        if not clean_zone or cand.get("zone") == clean_zone:
+                            selected_raw_cands.append(cand)
+            elif clean_zone:
+                for cand in self._raw_candidates_by_id.values():
+                    if (
+                        cand.get("zone") == clean_zone
+                        and cand.get("canSelect")
+                        and not cand.get("isReadOnlyDiagnostic")
+                    ):
+                        selected_raw_cands.append(cand)
+            if not selected_raw_cands:
+                return {
+                    "ok": False,
+                    "error_code": "invalid_selection",
+                    "message": "请先执行空间体检并勾选至少一项允许清理的目标",
+                }
+
         async with self._state_lock:
-            # Auto-reclaim expired un-committed plan if present
             stale = self._pending_plan
-            if stale is not None and stale.get("state") == "READY" and time.monotonic() >= float(stale.get("expires_mono") or 0):
+            if (
+                stale is not None
+                and stale.get("state") == "READY"
+                and time.monotonic() >= float(stale.get("expires_mono") or 0)
+            ):
                 self._pending_plan = None
                 self._busy_kind = ""
             else:
@@ -812,155 +669,51 @@ class AiCleanerService:
                 "owner_epoch": int(owner_epoch),
                 "created_at": time.time(),
                 "expires_mono": time.monotonic() + max(15.0, float(timeout_sec)),
-                "proc": None,
-                "job": None,
-                "stderr_task": None,
                 "timeout_handle": None,
                 "planning_done": planning_done,
                 "rows": [],
+                "frozen_rows": {},
                 "valid_ids": frozenset(),
                 "aborted_by": "",
             }
             self._pending_plan = plan_ref
 
-        proc: asyncio.subprocess.Process | None = None
-        job = Win32JobObject()
-        stderr_task: asyncio.Task[Any] | None = None
         keep_ready_slot = False
         try:
             if stale is not None:
                 await self._terminate_plan_process(stale)
 
-            ok_bin, cmd_prefix, err_bin = await asyncio.to_thread(self._verify_snapshot_before_exec)
-            if not ok_bin:
-                return {"ok": False, "error_code": "binary_unavailable", "message": err_bin}
+            if plan_ref.get("aborted_by") or plan_ref.get("state") == "ABORTING":
+                return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
+
+            roots = self._resolve_roots()
+            scanner = NativeCleanerScanner(roots, protected_paths_fn=self._protected_paths_fn)
+            active_prot = scanner._active_protected_norm()
+
+            frozen_rows, build_err = await asyncio.to_thread(
+                build_frozen_plan_rows,
+                clean_mode,
+                roots=roots,
+                extra_protected_norm=active_prot,
+                custom_candidates=selected_raw_cands,
+                running_procs_fn=scanner._get_process_counts,
+            )
 
             if plan_ref.get("aborted_by") or plan_ref.get("state") == "ABORTING":
                 return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
 
-            full_cmd = [*cmd_prefix, "--automation-apply"]
-            proc = await asyncio.create_subprocess_exec(
-                *full_cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=MAX_AUTOMATION_LINE_BYTES + 1024,
-                env=sanitized_subprocess_env(),
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-            if sys.platform == "win32" and proc.pid and not job.assign_pid(proc.pid):
-                await asyncio.to_thread(job.terminate, pid_fallback=proc.pid)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
+            if build_err == "partial_scan_blocked":
                 return {
                     "ok": False,
-                    "error_code": "job_bind_failed",
-                    "message": "无法为清理子进程绑定安全 Job Object 容器，已中止启动",
-                }
-
-            stderr_task = asyncio.create_task(_drain_stream_capped(proc.stderr, MAX_STDERR_BYTES))
-            async with self._state_lock:
-                if (
-                    self._pending_plan is not plan_ref
-                    or plan_ref.get("aborted_by")
-                    or plan_ref.get("state") == "ABORTING"
-                ):
-                    aborted = True
-                else:
-                    aborted = False
-                    plan_ref["proc"] = proc
-                    plan_ref["job"] = job
-                    plan_ref["stderr_task"] = stderr_task
-            if aborted:
-                await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
-
-            assert proc.stdin is not None
-            proc.stdin.write((json.dumps({"mode": clean_mode}) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
-
-            line_bytes, line_overflow = await asyncio.wait_for(
-                _read_capped_line(proc.stdout, MAX_AUTOMATION_LINE_BYTES),
-                timeout=45.0,
-            )
-            if line_overflow:
-                await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                return {"ok": False, "error_code": "output_overflow", "message": "清理助手输出计划体积超限，已安全终止"}
-
-            line_text = line_bytes.decode("utf-8-sig", errors="replace").strip()
-            if not line_text:
-                try:
-                    err_b, _ = await asyncio.wait_for(stderr_task, timeout=5.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    if asyncio.current_task() and asyncio.current_task().cancelling():
-                        raise
-                    err_b = b""
-                err_msg_raw = err_b.decode("utf-8-sig", errors="replace").strip()
-                err_msg_safe = _redact_text_paths(err_msg_raw)
-                try:
-                    rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                    rc = -1
-                job.close()
-                aborted_reason = str(plan_ref.get("aborted_by") or "")
-                if aborted_reason:
-                    return {"ok": False, "error_code": "cancelled", "message": "清理计划在创建过程中已被取消"}
-                low_err = err_msg_raw.lower()
-                if "incomplete" in low_err and "partial" in low_err:
-                    return {
-                        "ok": False,
-                        "error_code": "partial_scan_blocked",
-                        "mode": clean_mode,
-                        "fallback_mode": "ScheduledTemp" if clean_mode == "DailySafe" else "",
-                        "message": "检测到后台或受保护目录访问受限（Partial），为避免基于不完整扫描执行清理，本次自动计划已中止。可尝试「仅扫过期临时缓存」或打开内置清理助手桌面窗口人工审核。",
-                    }
-                if "settings could not be read" in low_err:
-                    return {
-                        "ok": False,
-                        "error_code": "settings_corrupted",
-                        "mode": clean_mode,
-                        "message": "AI 清理助手设置文件异常，请先打开桌面窗口检查设置后重试",
-                    }
-                return {
-                    "ok": False,
-                    "error_code": f"exit_{rc}",
+                    "error_code": "partial_scan_blocked",
                     "mode": clean_mode,
-                    "message": err_msg_safe[:220] or f"无法生成清理计划（退出码 {rc}）",
+                    "fallback_mode": "ScheduledTemp" if clean_mode == "DailySafe" else "",
+                    "message": "检测到部分目录访问受限（Partial），为避免基于不完整扫描执行清理，本次自动计划已中止。可改试「仅扫过期临时缓存」或在下方专区报告中按项勾选清理。",
                 }
+            if build_err:
+                return {"ok": False, "error_code": build_err, "mode": clean_mode, "message": f"无法生成冻结清理计划：{build_err}"}
 
-            parsed = json.loads(line_text)
-            raw_rows = parsed.get("rows") if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list) else None
-            if raw_rows is None:
-                raise ValueError("Missing rows array in automation preview response")
-
-            redacted_rows: list[dict[str, Any]] = []
-            valid_ids: set[int] = set()
-            total_bytes = 0
-            for idx, r in enumerate(raw_rows, start=1):
-                if not isinstance(r, dict):
-                    continue
-                rid = int(r.get("id") or idx)
-                sz = _extract_nonneg_int(r.get("sizeBytes")) or 0
-                total_bytes += sz
-                valid_ids.add(rid)
-                redacted_rows.append(
-                    {
-                        "id": rid,
-                        "title": str(r.get("title") or "安全清理项")[:160],
-                        "pathLabel": _redact_candidate_path(str(r.get("path") or ""))[:200],
-                        "sizeBytes": sz,
-                        "sizeFormatted": _format_bytes_compact(sz),
-                        "fileCount": _extract_nonneg_int(r.get("fileCount")) or 0,
-                        "action": str(r.get("action") or "SweepExpiredFiles")[:48],
-                    }
-                )
-
-            if not redacted_rows:
-                # Nothing to clean: tear down cleanly immediately with zero deletions
-                await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
+            if not frozen_rows:
                 return {
                     "ok": True,
                     "mode": clean_mode,
@@ -970,6 +723,26 @@ class AiCleanerService:
                     "totalBytes": 0,
                     "message": "当前范围内暂无需要处理的过期安全项",
                 }
+
+            redacted_rows: list[dict[str, Any]] = []
+            frozen_map: dict[int, FrozenPlanRow] = {}
+            valid_ids: set[int] = set()
+            total_bytes = 0
+            for fr in frozen_rows:
+                valid_ids.add(fr.row_id)
+                frozen_map[fr.row_id] = fr
+                total_bytes += fr.size_bytes
+                redacted_rows.append(
+                    {
+                        "id": fr.row_id,
+                        "title": fr.title[:160],
+                        "pathLabel": _redact_candidate_path(fr.path)[:200],
+                        "sizeBytes": fr.size_bytes,
+                        "sizeFormatted": format_bytes_compact(fr.size_bytes),
+                        "fileCount": fr.file_count,
+                        "action": fr.action[:48],
+                    }
+                )
 
             ttl_sec = max(15.0, float(timeout_sec))
             loop = asyncio.get_running_loop()
@@ -988,12 +761,13 @@ class AiCleanerService:
                     aborted_late = False
                     plan_ref["state"] = "READY"
                     plan_ref["rows"] = redacted_rows
+                    plan_ref["frozen_rows"] = frozen_map
                     plan_ref["valid_ids"] = frozenset(valid_ids)
                     plan_ref["expires_mono"] = time.monotonic() + ttl_sec
                     plan_ref["timeout_handle"] = loop.call_later(ttl_sec, _on_ttl_expire)
                     keep_ready_slot = True
+
             if aborted_late:
-                await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
                 return {"ok": False, "error_code": "cancelled", "message": "清理计划在准备完成前已取消"}
 
             return {
@@ -1004,25 +778,19 @@ class AiCleanerService:
                 "ttlSec": int(ttl_sec),
                 "rows": redacted_rows,
                 "totalBytes": total_bytes,
-                "totalFormatted": _format_bytes_compact(total_bytes),
+                "totalFormatted": format_bytes_compact(total_bytes),
             }
         except asyncio.CancelledError:
-            try:
-                await asyncio.shield(
-                    self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-                )
-            except Exception:
-                pass
             raise
-        except asyncio.TimeoutError:
-            await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-            return {"ok": False, "error_code": "timeout", "message": "生成安全清理预览超时，已取消"}
-        except Exception:
-            await self._terminate_plan_process({"proc": proc, "job": job, "stderr_task": stderr_task})
-            return {"ok": False, "error_code": "plan_error", "message": "生成冻结清理计划失败，请稍后重试或打开桌面端核实"}
+        except Exception as exc:
+            logger.debug("create_daily_safe_plan error: %s", exc)
+            return {
+                "ok": False,
+                "error_code": "plan_error",
+                "message": "生成冻结清理计划失败，请刷新空间状态后重试",
+            }
         finally:
             if not keep_ready_slot:
-                job.close()
                 if self._pending_plan is plan_ref:
                     self._pending_plan = None
                     self._busy_kind = ""
@@ -1036,8 +804,9 @@ class AiCleanerService:
         owner_sid: str,
         owner_epoch: int,
         authorize_fn: Callable[[], bool],
+        confirm_large: bool = False,
     ) -> dict[str, Any]:
-        """Commit selected rows on the frozen process with strict single-point atomic validation."""
+        """单点原子校验并提交冻结清理计划（内置支持大清理二次确认，无需外部桌面窗口）。"""
         pid_req = str(plan_id or "").strip()
         if not pid_req:
             return {"ok": False, "error_code": "invalid_plan_id", "message": "缺少清理计划编号"}
@@ -1053,9 +822,11 @@ class AiCleanerService:
             seen_ids.add(raw_id)
             norm_ids.append(raw_id)
 
+        roots = self._resolve_roots()
         plan_to_teardown: dict[str, Any] | None = None
         active_plan: dict[str, Any] | None = None
         reject_res: dict[str, Any] | None = None
+        chosen_rows: list[FrozenPlanRow] = []
 
         async with self._state_lock:
             cur = self._pending_plan
@@ -1073,7 +844,6 @@ class AiCleanerService:
                 self._busy_kind = ""
                 reject_res = {"ok": False, "error_code": "plan_expired", "message": "冻结清理计划已超时失效（90 秒），未执行任何删除"}
             elif not authorize_fn():
-                # Revoked BEFORE commit transition -> tear down immediately, zero bytes written to stdin, ZERO deletions
                 plan_to_teardown = cur
                 self._pending_plan = None
                 self._busy_kind = ""
@@ -1081,14 +851,35 @@ class AiCleanerService:
             elif not seen_ids.issubset(cur.get("valid_ids") or frozenset()):
                 reject_res = {"ok": False, "error_code": "invalid_selection", "message": "所选编号超出冻结计划允许范围"}
             else:
-                th = cur.get("timeout_handle")
-                if th is not None:
-                    try:
-                        th.cancel()
-                    except Exception:
-                        pass
-                cur["state"] = "COMMITTING"
-                active_plan = cur
+                fmap: dict[int, FrozenPlanRow] = cur.get("frozen_rows") or {}
+                chosen_rows = [fmap[rid] for rid in norm_ids if rid in fmap]
+                direct_bytes = sum(r.size_bytes for r in chosen_rows if not r.recycle_mode)
+                direct_files = sum(r.file_count for r in chosen_rows if not r.recycle_mode)
+                if not confirm_large and (
+                    direct_bytes > roots.large_bytes_threshold
+                    or direct_files > roots.large_files_threshold
+                ):
+                    # 保留计划处于 READY 状态，供用户在内置界面直接完成内联二次确认
+                    reject_res = {
+                        "ok": False,
+                        "error_code": "large_confirm_required",
+                        "largeConfirmRequired": True,
+                        "plan_id": pid_req,
+                        "mode": str(cur.get("mode") or "DailySafe"),
+                        "totalBytes": direct_bytes,
+                        "totalFormatted": format_bytes_compact(direct_bytes),
+                        "fileCount": direct_files,
+                        "message": f"本次清理涉及较大体积（{format_bytes_compact(direct_bytes)} / {direct_files} 项），请在下方卡片二次确认后继续执行",
+                    }
+                else:
+                    th = cur.get("timeout_handle")
+                    if th is not None:
+                        try:
+                            th.cancel()
+                        except Exception:
+                            pass
+                    cur["state"] = "COMMITTING"
+                    active_plan = cur
 
         if plan_to_teardown is not None:
             await self._terminate_plan_process(plan_to_teardown)
@@ -1096,37 +887,44 @@ class AiCleanerService:
             return reject_res
         assert active_plan is not None
 
-        proc: asyncio.subprocess.Process = active_plan["proc"]
-        job: Win32JobObject = active_plan["job"]
-        stderr_task: asyncio.Task[Any] = active_plan["stderr_task"]
         clean_mode = str(active_plan.get("mode") or "DailySafe")
-
+        scanner = NativeCleanerScanner(roots, protected_paths_fn=self._protected_paths_fn)
+        active_prot = scanner._active_protected_norm()
         try:
-            assert proc.stdin is not None
-            proc.stdin.write((json.dumps(norm_ids) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-
-            out_bytes, out_overflow = await asyncio.wait_for(
-                _read_stream_capped(proc.stdout, MAX_AUTOMATION_LINE_BYTES),
-                timeout=180.0,
+            exec_res = await asyncio.to_thread(
+                execute_frozen_rows,
+                chosen_rows,
+                roots=roots,
+                abort_check_fn=lambda: str(active_plan.get("aborted_by") or ""),
+                running_procs_fn=scanner._get_process_counts,
+                extra_protected_norm=active_prot,
             )
-            if out_overflow:
-                await self._terminate_plan_process(active_plan)
-                return {"ok": False, "error_code": "output_overflow", "message": "清理审计回执体积超限"}
-            try:
-                err_bytes, _ = await asyncio.wait_for(stderr_task, timeout=10.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                if asyncio.current_task() and asyncio.current_task().cancelling():
-                    raise
-                err_bytes = b""
-            try:
-                exit_code = await asyncio.wait_for(proc.wait(), timeout=10.0)
-            except asyncio.TimeoutError:
-                await self._terminate_plan_process(active_plan)
-                exit_code = -1
+            aborted_by = str(exec_res.get("interruptedBy") or active_plan.get("aborted_by") or "")
+            total_freed = int(exec_res.get("totalFreedBytes") or 0)
+            total_recycled = int(exec_res.get("totalRecycledBytes") or 0)
+            ok_cnt = int(exec_res.get("okCount") or 0)
+            skipped_cnt = int(exec_res.get("skippedCount") or 0)
+            err_cnt = int(exec_res.get("errorCount") or 0)
 
-            aborted_by = str(active_plan.get("aborted_by") or "")
+            # 只要处理过至少 1 字节或 1 项，就写入脱敏审计
+            if total_freed > 0 or ok_cnt > 0 or aborted_by:
+                prev_stats = await asyncio.to_thread(self.read_local_stats_and_history)
+                await asyncio.to_thread(
+                    append_cleaner_audit_entry,
+                    self._runtime_dir,
+                    plan_id=pid_req,
+                    mode=clean_mode,
+                    selected_count=len(norm_ids),
+                    total_freed_bytes=total_freed,
+                    total_recycled_bytes=total_recycled,
+                    ok_count=ok_cnt,
+                    skipped_count=skipped_cnt,
+                    error_count=err_cnt,
+                    prev_cumulative_freed=int(prev_stats.get("cumulativeFreedBytes") or 0),
+                    prev_cumulative_recycled=int(prev_stats.get("cumulativeRecycledBytes") or 0),
+                )
+                await asyncio.to_thread(self.read_local_stats_and_history)
+
             if aborted_by:
                 return {
                     "ok": False,
@@ -1136,97 +934,34 @@ class AiCleanerService:
                     "message": f"清理在执行中因授权撤销或断开被中止（{aborted_by}），不会自动重放；请查看清理历史核实实际状态",
                 }
 
-            err_msg = err_bytes.decode("utf-8-sig", errors="replace").strip()
-            err_msg_safe = _redact_text_paths(err_msg)
-            if "RequiresLargeCleanupConfirmation" in err_msg or "second confirmation in the GUI" in err_msg:
-                return {
-                    "ok": False,
-                    "error_code": "large_confirm_required",
-                    "largeConfirmRequired": True,
-                    "mode": clean_mode,
-                    "message": "所选清理包含较大体积项目，安全准则禁止无弹窗直接执行，请打开内置清理助手桌面窗口重新审核确认",
-                }
-
-            out_text = out_bytes.decode("utf-8-sig", errors="replace").strip()
-            if exit_code not in {0, 3}:
-                return {
-                    "ok": False,
-                    "error_code": f"exit_{exit_code}",
-                    "mode": clean_mode,
-                    "message": err_msg_safe[:220] or f"清理助手异常退出（退出码 {exit_code}）",
-                }
-            if not out_text:
-                return {
-                    "ok": False,
-                    "error_code": f"exit_{exit_code}",
-                    "mode": clean_mode,
-                    "message": err_msg_safe[:220] or f"清理助手未返回回执（退出码 {exit_code}）",
-                }
-
-            audit_obj = json.loads(out_text)
-            if not isinstance(audit_obj, dict):
-                return {
-                    "ok": False,
-                    "error_code": "invalid_audit_json",
-                    "mode": clean_mode,
-                    "message": "清理助手返回了无效的审计回执格式",
-                }
-            outcomes = audit_obj.get("Outcomes") if isinstance(audit_obj.get("Outcomes"), list) else []
-            ok_cnt = 0
-            skipped_cnt = 0
-            err_cnt = 0
-            for o in outcomes:
-                if not isinstance(o, dict):
-                    continue
-                if o.get("Succeeded"):
-                    ok_cnt += 1
-                elif o.get("Blocked") or o.get("SkippedLocked") or o.get("SkippedJunctions"):
-                    skipped_cnt += 1
-                else:
-                    err_cnt += 1
-
-            total_freed = _extract_nonneg_int(audit_obj.get("TotalFreedBytes")) or 0
-            total_recycled = _extract_nonneg_int(audit_obj.get("TotalRecycledBytes")) or 0
-            await asyncio.to_thread(self.read_local_stats_and_history)
-
-            status_txt = "partial" if exit_code == 3 or skipped_cnt > 0 or err_cnt > 0 else "ok"
+            status_txt = "partial" if (skipped_cnt > 0 or err_cnt > 0) else "ok"
+            exit_code = 3 if status_txt == "partial" else 0
             return {
                 "ok": True,
                 "status": status_txt,
-                "exitCode": int(exit_code),
+                "exitCode": exit_code,
                 "mode": clean_mode,
-                "selectedCount": int(audit_obj.get("SelectedCount") or len(norm_ids)),
+                "selectedCount": len(norm_ids),
                 "totalFreedBytes": total_freed,
                 "totalRecycledBytes": total_recycled,
-                "totalFreedFormatted": _format_bytes_compact(total_freed),
+                "totalFreedFormatted": format_bytes_compact(total_freed),
                 "okCount": ok_cnt,
                 "skippedCount": skipped_cnt,
                 "errorCount": err_cnt,
                 "message": f"已完成安全清理：成功 {ok_cnt} 项"
                 + (f"，跳过 {skipped_cnt} 项" if skipped_cnt else "")
-                + f"，释放 {_format_bytes_compact(total_freed)}",
+                + f"，释放 {format_bytes_compact(total_freed)}",
             }
         except asyncio.CancelledError:
-            try:
-                await asyncio.shield(self._terminate_plan_process(active_plan))
-            except Exception:
-                pass
             raise
-        except asyncio.TimeoutError:
-            await self._terminate_plan_process(active_plan)
+        except Exception as exc:
+            logger.debug("apply_daily_safe_plan error: %s", exc)
             return {
                 "ok": False,
-                "error_code": "timeout",
-                "interrupted": True,
-                "message": "执行安全清理回执超时，已强制终止子进程",
+                "error_code": "apply_error",
+                "message": "执行清理时发生异常，请查看清理历史确认状态",
             }
-        except Exception:
-            await self._terminate_plan_process(active_plan)
-            return {"ok": False, "error_code": "apply_error", "message": "执行清理时发生异常，请查看清理历史确认状态"}
         finally:
-            if stderr_task is not None and not stderr_task.done():
-                stderr_task.cancel()
-            job.close()
             if self._pending_plan and self._pending_plan.get("plan_id") == pid_req:
                 self._pending_plan = None
                 self._busy_kind = ""
@@ -1341,32 +1076,20 @@ class AiCleanerService:
         await self.cancel_all_plans(reason="shutdown")
         if self._active_scan_id:
             self._cancel_requested = True
-        if self._active_proc is not None and self._active_proc.pid:
-            self._cancel_requested = True
-            await asyncio.to_thread(kill_pid_tree_sync, self._active_proc.pid)
+        if self._scan_cancel_event is not None:
+            self._scan_cancel_event.set()
 
-    def read_local_stats_and_history(self) -> dict[str, Any]:
-        """Read-only redacted cumulative freed stats and up to 40 bounded audit history entries."""
+    def _read_legacy_local_history(self) -> tuple[int, int, list[dict[str, Any]]]:
+        """只读兼容合并旧版 `%LOCALAPPDATA%/AICleaner` 历史战绩与日志，无外部二进制依赖。"""
         la = self._effective_local_app_data()
+        if la is None:
+            return 0, 0, []
+        data_root = la / "AICleaner"
         cum_freed = 0
         cum_recycled = 0
         history: list[dict[str, Any]] = []
-        if la is None:
-            return {
-                "cumulativeFreedBytes": 0,
-                "cumulativeRecycledBytes": 0,
-                "history": [],
-            }
-
-        data_root = la / "AICleaner"
         settings_file = data_root / "settings.json"
-        prev_stats = self._last_stats or {}
-        cum_freed = int(prev_stats.get("cumulativeFreedBytes") or 0)
-        cum_recycled = int(prev_stats.get("cumulativeRecycledBytes") or 0)
-        if not settings_file.exists():
-            cum_freed = 0
-            cum_recycled = 0
-        elif settings_file.is_file() and is_path_safe_no_reparse(settings_file):
+        if settings_file.is_file() and is_path_safe_no_reparse(settings_file):
             try:
                 with settings_file.open("rb") as fh:
                     f_sz = os.fstat(fh.fileno()).st_size
@@ -1383,7 +1106,6 @@ class AiCleanerService:
                                     cum_recycled = cr
             except Exception:
                 pass
-
         logs_dir = data_root / "logs"
         if logs_dir.is_dir() and is_path_safe_no_reparse(logs_dir):
             cand_pairs: list[tuple[float, Path]] = []
@@ -1396,9 +1118,7 @@ class AiCleanerService:
             except OSError:
                 cand_pairs = []
             cand_pairs.sort(key=lambda pair: pair[0], reverse=True)
-            candidates = [p for _, p in cand_pairs]
-
-            for lf in candidates[:40]:
+            for _, lf in cand_pairs[:40]:
                 if not is_path_safe_no_reparse(lf):
                     continue
                 try:
@@ -1442,19 +1162,30 @@ class AiCleanerService:
                     )
                 except Exception:
                     continue
+        return cum_freed, cum_recycled, history
 
+    def read_local_stats_and_history(self) -> dict[str, Any]:
+        """读取原生 `.runtime/cleaner_audit.jsonl` 并平滑合并旧历史战绩（最多 40 条）。"""
+        nat_freed, nat_rec, nat_hist = read_native_cleaner_audit(self._runtime_dir)
+        leg_freed, leg_rec, leg_hist = self._read_legacy_local_history()
+
+        cum_freed = max(nat_freed, leg_freed)
+        cum_recycled = max(nat_rec, leg_rec)
+        merged = [*nat_hist, *leg_hist]
+        merged.sort(key=lambda r: str(r.get("timestamp") or ""), reverse=True)
         stats_res = {
             "cumulativeFreedBytes": cum_freed,
             "cumulativeRecycledBytes": cum_recycled,
-            "history": history,
+            "history": merged[:40],
         }
         self._last_stats = stats_res
         return stats_res
 
     def cached_telemetry_summary(self) -> dict[str, Any]:
-        """Lightweight cached summary for Mission Control (strictly in-memory; never reads disk)."""
+        """供 Mission Control 使用的纯内存轻量摘要。"""
         return {
-            "configured": self._cached_snap is not None,
+            "configured": True,
+            "native": True,
             "scanning": self._scan_lock.locked(),
             "active_scan_id": self._active_scan_id,
             "cumulative_freed_bytes": int(self._last_stats.get("cumulativeFreedBytes") or 0),
@@ -1462,13 +1193,12 @@ class AiCleanerService:
         }
 
     def health_summary(self) -> dict[str, Any]:
-        """Sanitized in-memory health snapshot for `/admin/health` & desktop Launcher (zero secrets/paths)."""
-        snap = self._cached_snap
-        configured = snap is not None
+        """供 `/admin/health` 与桌面启动器展示的零路径脱敏健康摘要。"""
         return {
-            "configured": configured,
-            "bundled": bool((snap or {}).get("bundled")),
-            "app_version": self._last_app_version or ("3.5.0" if configured else ""),
+            "configured": True,
+            "bundled": True,
+            "native": True,
+            "app_version": self._last_app_version or "3.0.0-native",
             "scanning": bool(self._scan_lock.locked() or self._busy_kind == "scan"),
             "plan_active": self._pending_plan is not None,
             "zones_count": len(self._last_zones),
@@ -1476,26 +1206,24 @@ class AiCleanerService:
         }
 
     async def get_overview(self, *, refresh_zones: bool = True) -> dict[str, Any]:
-        """Collect sanitized AI Cleaner overview: zones status, cached scans, stats & history."""
-        snap = self._cached_snap
-        if snap is None:
-            snap = await asyncio.to_thread(self.discover_trusted_binary)
+        """采集脱敏空间清理总览：8 大专区实时状态、扫描缓存、累计战绩与历史。"""
         zones_res: dict[str, Any] = {"ok": False}
-        if snap is not None and refresh_zones:
+        if refresh_zones:
             zones_res = await self.list_zones()
         stats = await asyncio.to_thread(self.read_local_stats_and_history)
         return {
             "ok": True,
-            "installed": snap is not None,
-            "bundled": bool((snap or {}).get("bundled")),
-            "appVersion": self._last_app_version or ("3.5.0" if snap is not None else ""),
+            "installed": True,
+            "bundled": True,
+            "native": True,
+            "appVersion": self._last_app_version or "3.0.0-native",
             "scanning": self._scan_lock.locked() or (self._busy_kind == "scan"),
             "planActive": self._pending_plan is not None,
             "activeScanId": self._active_scan_id,
             "activeZone": self._active_zone,
             "zones": zones_res.get("zones") if zones_res.get("ok") else self._last_zones,
             "zonesUpdatedAt": zones_res.get("generatedAt") if zones_res.get("ok") else self._last_zones_at,
-            "zonesError": "" if (snap is None or not refresh_zones or zones_res.get("ok")) else str(zones_res.get("message") or ""),
+            "zonesError": "" if (not refresh_zones or zones_res.get("ok")) else str(zones_res.get("message") or ""),
             "cumulativeFreedBytes": stats["cumulativeFreedBytes"],
             "cumulativeRecycledBytes": stats["cumulativeRecycledBytes"],
             "history": stats["history"],
@@ -1504,31 +1232,7 @@ class AiCleanerService:
         }
 
     def launch_desktop_gui(self) -> tuple[bool, bool, str]:
-        """Launch or focus desktop `AICleaner.exe` with strictly zero arguments."""
+        """保留向后兼容方法：原生内置化后不再依赖外部 `AICleaner.exe` 窗口。"""
         if is_process_elevated():
             return False, False, "出于权限隔离策略，Stayy 在管理员权限进程下禁止直接启动外部桌面应用"
-
-        ok_bin, cmd_prefix, err_bin = self._verify_snapshot_before_exec()
-        if not ok_bin:
-            return False, False, err_bin
-        if self._command_override:
-            return True, False, "测试模式下已模拟唤醒 AI 清理助手桌面窗口"
-
-        exe_path = Path(cmd_prefix[0])
-        running_imgs = _running_process_names_win32()
-        if exe_path.name.lower() in running_imgs:
-            focused = _focus_window_by_process_win32(exe_path.stem)
-            if focused:
-                return True, True, "已将「AI 清理助手」置前到电脑屏幕，请在放大镜中确认清理"
-            return True, False, "「AI 清理助手」已在运行但未能自动置前（请在放大镜中核对窗口或系统托盘）"
-
-        try:
-            subprocess.Popen(
-                [str(exe_path)],
-                cwd=str(exe_path.parent),
-                env=sanitized_subprocess_env(),
-                close_fds=True,
-            )
-            return True, True, "正在电脑端打开「AI 清理助手」，请用 3.2× 放大镜亲自确认清理"
-        except Exception:
-            return False, False, "启动「AI 清理助手」失败，请检查本机安装权限与文件完整性"
+        return True, False, "Stayy 已原生内置纯 Python 空间清理引擎，请直接在当前「空间清理」面板中勾选核验并安全移入系统回收站"

@@ -116,16 +116,9 @@ def test_annotate_workspaces_for_stayy_prioritizes_active_without_leaking_paths(
 
 
 def test_run_doctor_reports_embedded_modules_and_zero_secrets(tmp_path: Path) -> None:
-    """V2.6: run_doctor inspects embedded Super Teams + bundled AI Cleaner integrity without emitting secrets."""
+    """V3.0: run_doctor confirms pure-Python native Teams & Space Cleaner readiness with zero Node.js/EXE and zero secrets."""
     proj = tmp_path / "stayy_proj"
-    emb_dir = proj / "src" / "stayy" / "embedded" / "super_teams"
-    emb_dir.mkdir(parents=True)
-    for fname in EMBEDDED_REQUIRED_FILES:
-        (emb_dir / fname).write_text("// stub\n", encoding="utf-8")
-
-    aic_bin = proj / "bin" / "aicleaner" / "AICleaner.exe"
-    aic_bin.parent.mkdir(parents=True)
-    aic_bin.write_bytes(b"MZ" + b"\x00" * 128)
+    proj.mkdir(parents=True)
 
     secret_token = "v26-super-secret-doctor-token-987654321"
     (proj / ".env").write_text(
@@ -139,6 +132,7 @@ def test_run_doctor_reports_embedded_modules_and_zero_secrets(tmp_path: Path) ->
     assert emb_chk["ok"] is True
     assert emb_chk["super_teams"]["embedded_files_ok"] is True
     assert emb_chk["super_teams"]["vault_safe"] is True
+    assert emb_chk["super_teams"]["ready"] is True
     assert emb_chk["ai_cleaner"]["bundled"] is True
     assert emb_chk["ai_cleaner"]["ready"] is True
 

@@ -196,7 +196,8 @@ export const state = {
   latestMissionData: null as MissionControlSnapshot | null,
   localTtsEnabled: false,
 
-  // Ecosystem integrations (AI Cleaner + Super Teams)
+  // Built-in Space Cleaner + Multi-Agent Group Chat
+  drawerMode: 'single' as 'single' | 'teams',
   aiCleanerOverview: null as AiCleanerOverview | null,
   aiCleanerLoadTimer: null as ReturnType<typeof setTimeout> | null,
   aiCleanerLoadTimedOut: false,
@@ -204,11 +205,13 @@ export const state = {
   aiCleanerScanId: '',
   aiCleanerActiveZone: null as string | null,
   aiCleanerSelectedZoneTab: 'all',
+  aiCleanerSelectedCandidateIds: [] as string[],
   aiCleanerPlanLoading: false,
   aiCleanerPlan: null as AiCleanerDailyPlan | null,
   aiCleanerPlanExpireTimer: null as ReturnType<typeof setTimeout> | null,
   aiCleanerPlanSelectedIds: [] as number[],
   aiCleanerPlanConfirming: false,
+  aiCleanerLargeConfirmPending: false,
   aiCleanerApplying: false,
   aiCleanerPartialBlocked: null as AiCleanerPartialBlocked | null,
   aiCleanerLastApplyResult: null as AiCleanerApplyResult | null,
@@ -410,6 +413,7 @@ export const actions = {
   renderAiCleanerModal: (): void => {},
   handleAiCleanerMessage: (_data: Record<string, unknown>): void => {},
   openSuperTeamsModal: (): void => {},
+  openSuperTeamsChat: (_chatId?: string, _openCreate = false): void => {},
   openSuperTeamsWithDraft: (_draftText = ''): void => {},
   closeSuperTeamsModal: (): void => {},
   renderSuperTeamsModal: (): void => {},

@@ -1781,3 +1781,35 @@
 .desk-windows-bar {
   margin-top: -2px;
 }
+.eco-cand-select-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--bg-group-card);
+  border: 1px solid var(--border-hairline);
+}
+.eco-cand-select-meta {
+  font-size: 12px;
+  color: var(--text-sec);
+  font-weight: 500;
+}
+.eco-cand-chk {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--accent-green);
+  cursor: pointer;
+}
+.eco-cand-card.is-picked {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: var(--accent-green-soft);
+}
+.st-shared-badge {
+  color: var(--accent-blue-text);
+  background: var(--accent-blue-soft);
+}

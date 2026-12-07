@@ -293,7 +293,48 @@ body.view-assistant .center-model-btn .header-sub { display: none; }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
+}
+.drawer-nav-ico.brand-teams {
+  color: var(--accent-blue-text);
+}
+.drawer-nav-ico.brand-cleaner {
+  color: var(--accent-green-text);
+}
+.drawer-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+.drawer-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 9px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s, color 0.16s, box-shadow 0.16s;
+}
+.drawer-mode-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--text-pri);
+  box-shadow: var(--shadow-seg);
+}
+.drawer-team-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
 }
 .drawer-nav-row {
   width: 100%;
