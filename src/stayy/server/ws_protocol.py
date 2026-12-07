@@ -1973,6 +1973,18 @@ class WsProtocolMixin:
                 override=str(meta.get("model_override") or ""),
             )
             bstat = self._build_backend_status()
+            full_slot_hist = self._slot_history.get(slot, [])
+            hello_hist: list[dict[str, Any]] = []
+            char_acc = 0
+            for item in reversed(full_slot_hist[-60:]):
+                item_chars = len(str(item.get("text") or ""))
+                if len(hello_hist) >= 10 and (char_acc + item_chars) > 120_000:
+                    break
+                hello_hist.append(item)
+                char_acc += item_chars
+            hello_hist.reverse()
+            trimmed_head = max(0, len(full_slot_hist) - len(hello_hist))
+            base_win_start = int(meta.get("window_start", 0) or 0)
             await self._safe_send(
                 ws,
                 {
@@ -1997,13 +2009,14 @@ class WsProtocolMixin:
                     "inflight": pub_inflight,
                     "slots_overview": self._build_slots_overview(),
                     "cooldowns": session.failover_pool.cooldown_summary(),
-                    "has_more": bool(meta.get("has_more", False)),
-                    "window_start": int(meta.get("window_start", 0) or 0),
-                    "total_messages": int(
-                        meta.get("total_messages", len(self._slot_history.get(slot, []))) or 0
+                    "has_more": bool(meta.get("has_more", False) or trimmed_head > 0),
+                    "window_start": base_win_start + trimmed_head,
+                    "total_messages": max(
+                        int(meta.get("total_messages", len(full_slot_hist)) or 0),
+                        base_win_start + len(full_slot_hist),
                     ),
                     "history": self._refresh_history_media_tickets(
-                        self._slot_history.get(slot, []),
+                        hello_hist,
                         session_id=conn_sid,
                         session_exp_ts=session_exp_ts,
                     ),
@@ -2353,7 +2366,7 @@ class WsProtocolMixin:
                     if target_cid:
                         _spawn_ws_task(
                             self._handle_select_conversation(
-                                ws, target_cid, target_store, only_refresh=True, max_messages=200
+                                ws, target_cid, target_store, only_refresh=True, max_messages=80
                             )
                         )
 

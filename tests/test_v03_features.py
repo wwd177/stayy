@@ -6286,9 +6286,14 @@ def test_stayy_astra_beacon_fail_closed_cas_and_launcher_generation(
             oid_a1 = meta_a["last_pushed_oid"]
             assert oid_a1 and sb_mod._GIT_HEX_OID_RE.match(oid_a1)
 
-            # Serve Host A's newly published beacon -> Host A verified
+            # Serve Host A's newly published beacon from real bare_git -> Host A verified
             pages_state["status"] = 200
-            pages_state["bytes"] = (proj / ".gh_pages_stage" / "beacon.json").read_bytes()
+            show_beacon = real_run(
+                ["git", "--git-dir", str(bare_git), "show", "gh-pages:beacon.json"],
+                check=True,
+                capture_output=True,
+            )
+            pages_state["bytes"] = show_beacon.stdout
             ok_va, code_va, _ = sb_mod.verify_published_beacon(
                 pages_base, tok_a, host_a, meta_a["pending_nonce"], allow_post_push_stale_host=True
             )

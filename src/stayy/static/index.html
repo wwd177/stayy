@@ -5139,7 +5139,7 @@
             type: 'select_conversation',
             conversation_id: cur.conv.conversation_id,
             store: cur.conv.store,
-            max_messages: 200,
+            max_messages: 80,
           }));
         } else {
           openWsModal('git');
@@ -6129,7 +6129,7 @@
         subInfo.textContent = '握手超时，正在切换重连...';
         reconnectTimer = setTimeout(connect, delay);
       }
-    }, 15000);
+    }, 18000);
   }
 
   function connect() {
@@ -6205,14 +6205,18 @@
       clearInterval(pingTimer);
       const sendPing = () => {
         if (epochToken !== connEpoch || ws !== wsInstance || wsInstance.readyState !== 1) return;
-        if (document.visibilityState === 'hidden') return;
+        const nowMs = Date.now();
+        if (document.visibilityState === 'hidden') {
+          try { wsInstance.send(JSON.stringify({ type: 'ping', ts: nowMs })); } catch (_) {}
+          return;
+        }
         const seqBefore = inboundSeq;
         try {
-          wsInstance.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          wsInstance.send(JSON.stringify({ type: 'ping', ts: nowMs }));
         } catch (_) {
           return;
         }
-        if (wsInstance.bufferedAmount > 65536) return;
+        if (wsInstance.bufferedAmount > 65536 || (nowMs - lastInboundTs) < 12000) return;
         // Two-stage zombie socket watchdog using monotonic inbound sequence
         if (!wakeWatchdogActive) {
           clearPongWatchdog();
@@ -6237,7 +6241,7 @@
                   setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
                   connect();
                 }
-              }, 6500);
+              }, 10000);
               return;
             }
             connEpoch++;
@@ -6248,11 +6252,11 @@
             connDot.className = 'conn-dot offline';
             setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
             connect();
-          }, 7500);
+          }, 12000);
         }
       };
-      sendPing();
-      pingTimer = setInterval(sendPing, 15000);
+      try { wsInstance.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (_) {}
+      pingTimer = setInterval(sendPing, 20000);
       safeWsSend({ type: 'list_conversations' });
       if (pendingControlFrame && (Date.now() - pendingControlFrame.ts) < 15000) {
         const cf = pendingControlFrame.payload;
@@ -6316,7 +6320,7 @@
             type: 'select_conversation',
             conversation_id: targetReattachCid,
             store: targetReattachStore,
-            max_messages: 200,
+            max_messages: 80,
           }));
           return;
         }
@@ -6869,14 +6873,14 @@
 
     const now = Date.now();
     // Recycle if beacon resolution or WebSocket handshake froze across iOS sleep
-    if (connectingBeacon && (now - connStartedAt) > 14000) {
+    if (connectingBeacon && (now - connStartedAt) > 22000) {
       connEpoch++;
       connectingBeacon = false;
       connect();
       return;
     }
     if (ws && ws.readyState === 0) {
-      if ((now - connStartedAt) > 12000) {
+      if ((now - connStartedAt) > 18000) {
         connEpoch++;
         const hung = ws;
         ws = null;
@@ -6892,7 +6896,7 @@
     if (ws.readyState === 1) {
       const returnedFromHide = wasHidden;
       wasHidden = false;
-      if (ev && ev.type === 'focus' && !returnedFromHide && (now - lastInboundTs) < 6000) {
+      if (ev && ev.type === 'focus' && !returnedFromHide && (now - lastInboundTs) < 25000) {
         return;
       }
       // Reuse active wake probe instead of extending deadline across bursty focus/pageshow/visibility events
@@ -6904,7 +6908,7 @@
       wakeWatchdogActive = true;
       try {
         targetWs.send(JSON.stringify({ type: 'ping', ts: now }));
-        if (!isStreaming && activeConvStore && activeConvId && (returnedFromHide || (now - lastInboundTs) >= 8000)) {
+        if (returnedFromHide && !isStreaming && activeConvStore && activeConvId) {
           targetWs.send(JSON.stringify({
             type: 'refresh_conversation',
             conversation_id: activeConvId,
@@ -6913,18 +6917,26 @@
         }
       } catch (_) {}
       pongWatchdog = setTimeout(() => {
-        wakeWatchdogActive = false;
-        if (targetEpoch === connEpoch && ws === targetWs && inboundSeq === seqBeforeWake && document.visibilityState !== 'hidden' && targetWs.bufferedAmount <= 65536) {
-          connEpoch++;
-          clearInterval(pingTimer);
-          clearPongWatchdog();
-          ws = null;
-          try { targetWs.close(); } catch (_) {}
-          connDot.className = 'conn-dot offline';
-          setReconnectBanner(true, '唤醒重连电脑中...');
-          connect();
+        if (targetEpoch !== connEpoch || ws !== targetWs || inboundSeq !== seqBeforeWake || document.visibilityState === 'hidden' || targetWs.bufferedAmount > 65536) {
+          wakeWatchdogActive = false;
+          return;
         }
-      }, 6500);
+        const retryWakeSeq = inboundSeq;
+        try { targetWs.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (_) {}
+        pongWatchdog = setTimeout(() => {
+          wakeWatchdogActive = false;
+          if (targetEpoch === connEpoch && ws === targetWs && inboundSeq === retryWakeSeq && document.visibilityState !== 'hidden' && targetWs.bufferedAmount <= 65536) {
+            connEpoch++;
+            clearInterval(pingTimer);
+            clearPongWatchdog();
+            ws = null;
+            try { targetWs.close(); } catch (_) {}
+            connDot.className = 'conn-dot offline';
+            setReconnectBanner(true, '唤醒重连电脑中...');
+            connect();
+          }
+        }, 6000);
+      }, 6000);
     }
   }
   document.addEventListener('visibilitychange', handleAppWakeup);
@@ -8112,7 +8124,7 @@
     root.appendChild(appCard);
 
     // 1c. Desktop AI Apps Direct Control (Doubao Desktop, TRAE CN, Gemini, Grok, WorkBuddy, DSH, etc.)
-    const desktopApps = agentCatalog.filter((a) => a && a.kind === 'desktop_app');
+    const desktopApps = agentCatalog.filter((a) => a && a.kind === 'desktop_app' && a.id !== 'ai_cleaner' && a.id !== 'super_teams');
     if (desktopApps.length > 0) {
       const lblDesk = document.createElement('div');
       lblDesk.className = 'ai-sec-label';
@@ -8430,7 +8442,7 @@
                 type: 'select_conversation',
                 conversation_id: it.conversation_id,
                 store: it.store,
-                max_messages: 200,
+                max_messages: 80,
               }));
             };
             resBox.appendChild(b);
@@ -8746,7 +8758,7 @@
           type: 'select_conversation',
           conversation_id: it.conversation_id,
           store: it.store,
-          max_messages: 200,
+          max_messages: 80,
         }));
       };
       listEl.appendChild(btn);

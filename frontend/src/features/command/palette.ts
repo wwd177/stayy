@@ -282,7 +282,7 @@ export function buildPaletteCatalog(): CommandPaletteItem[] {
             type: 'select_conversation',
             conversation_id: conv.conversation_id,
             store: conv.store,
-            max_messages: 200,
+            max_messages: 80,
           })
         );
       },
@@ -457,6 +457,7 @@ export function initCommandPaletteBindings(): void {
     if (e.isComposing || e.keyCode === 229) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       if ($('authModal')?.classList.contains('show')) return;
+      if ($('voiceConsentModal')?.classList.contains('show')) return;
       e.preventDefault();
       if (isCommandPaletteOpen()) closeCommandPalette();
       else openCommandPalette();

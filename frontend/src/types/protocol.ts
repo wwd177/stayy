@@ -407,6 +407,7 @@ export interface AiCleanerDailyPlanRow {
   sizeFormatted: string;
   fileCount: number;
   action: string;
+  recycleMode?: string;
 }
 
 export interface AiCleanerDailyPlan {
@@ -459,6 +460,7 @@ export interface SuperTeamsAgent {
   isApiAdapter?: boolean;
   isBuiltin?: boolean;
   sharedFromStayy?: boolean;
+  hasOwnApiKey?: boolean;
   hasApiKey: boolean;
   ready: boolean;
 }

@@ -139,13 +139,17 @@ export function resetWorkspacePhase2State(): void {
   state.aiCleanerScanId = '';
   state.aiCleanerActiveZone = null;
   state.aiCleanerSelectedZoneTab = 'all';
+  state.aiCleanerSelectedCandidateIds = [];
   state.aiCleanerPlanLoading = false;
   state.aiCleanerPlan = null;
   state.aiCleanerPlanSelectedIds = [];
   state.aiCleanerPlanConfirming = false;
+  state.aiCleanerLargeConfirmPending = false;
+  state.aiCleanerLargeConfirmPrompt = '';
   state.aiCleanerApplying = false;
   state.aiCleanerPartialBlocked = null;
   state.aiCleanerLastApplyResult = null;
+  actions.syncDrawerCleanerBadge();
   if (state.superTeamsLoadTimer) {
     clearTimeout(state.superTeamsLoadTimer);
     state.superTeamsLoadTimer = null;
@@ -159,6 +163,7 @@ export function resetWorkspacePhase2State(): void {
   state.superTeamsSelectedAgents = [];
   state.superTeamsPipeline = null;
   state.superTeamsSending = false;
+  state.superTeamsDrafts = {};
   state.superTeamsPinboardDraft = null;
   state.superTeamsPinboardConflict = null;
   state.superTeamsWorkspaces = [];
@@ -235,18 +240,22 @@ function reconcileLiveWorkspaceOnDisconnect(): void {
     state.aiCleanerPlanLoading ||
     state.aiCleanerApplying ||
     state.aiCleanerPlan ||
-    state.aiCleanerScanning
+    state.aiCleanerScanning ||
+    state.aiCleanerLargeConfirmPending
   ) {
     state.aiCleanerPlanLoading = false;
     state.aiCleanerApplying = false;
     state.aiCleanerPlan = null;
     state.aiCleanerPlanSelectedIds = [];
     state.aiCleanerPlanConfirming = false;
+    state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
     state.aiCleanerScanning = false;
     state.aiCleanerScanId = '';
     state.aiCleanerActiveZone = null;
     cleanerChanged = true;
   }
+  actions.syncDrawerCleanerBadge();
   if (cleanerChanged && $('aiCleanerModal')?.classList.contains('show')) {
     actions.renderAiCleanerModal();
   }
@@ -878,7 +887,7 @@ export function openSocketWithBase(baseOrigin: string, epochToken: number): void
       if (subInfo) subInfo.textContent = '握手超时，正在切换重连...';
       state.reconnectTimer = setTimeout(connect, delay);
     }
-  }, 15000);
+  }, 18000);
 }
 
 export function connect(): void {
@@ -1202,14 +1211,22 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
 
     const sendPing = () => {
       if (epochToken !== state.connEpoch || state.ws !== wsInstance || wsInstance.readyState !== 1) return;
-      if (document.visibilityState === 'hidden') return;
+      const nowMs = Date.now();
+      if (document.visibilityState === 'hidden') {
+        try {
+          wsInstance.send(JSON.stringify({ type: 'ping', ts: nowMs }));
+        } catch {
+          // Ignore background keepalive send error
+        }
+        return;
+      }
       const seqBefore = state.inboundSeq;
       try {
-        wsInstance.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        wsInstance.send(JSON.stringify({ type: 'ping', ts: nowMs }));
       } catch {
         return;
       }
-      if (wsInstance.bufferedAmount > 65536) return;
+      if (wsInstance.bufferedAmount > 65536 || nowMs - state.lastInboundTs < 12000) return;
       if (!state.wakeWatchdogActive) {
         clearPongWatchdog();
         state.pongWatchdog = setTimeout(() => {
@@ -1232,18 +1249,22 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
                 setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
                 connect();
               }
-            }, 6500);
+            }, 10000);
             return;
           }
           teardownSocketAndRequeue(wsInstance, 'pong_timeout');
           setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
           connect();
-        }, 7500);
+        }, 12000);
       }
     };
 
-    sendPing();
-    state.pingTimer = setInterval(sendPing, 15000);
+    try {
+      wsInstance.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+    } catch {
+      // Ignore initial RTT ping error
+    }
+    state.pingTimer = setInterval(sendPing, 20000);
     safeWsSend({ type: 'list_conversations' });
     if (state.pendingControlFrame && Date.now() - state.pendingControlFrame.ts < 15000) {
       const cf = state.pendingControlFrame.payload;
@@ -1262,13 +1283,15 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         monitor_id: state.deskActiveMonitorId || 'all',
       });
     }
+    const stModalOpen = Boolean($('superTeamsModal')?.classList.contains('show'));
+    const drawerTeamsOpen = Boolean($('sidebarDrawer')?.classList.contains('show') && state.drawerMode === 'teams');
     if (
-      $('superTeamsModal')?.classList.contains('show') &&
+      (stModalOpen || drawerTeamsOpen) &&
       (!state.serverCapabilities || state.serverCapabilities.super_teams?.enabled)
     ) {
-      safeWsSend({ type: 'st_subscribe' });
+      actions.syncSuperTeamsSubscription();
       safeWsSend({ type: 'st_state' });
-      safeWsSend({ type: 'st_workspaces' });
+      if (stModalOpen) safeWsSend({ type: 'st_workspaces' });
     }
     if (
       $('aiCleanerModal')?.classList.contains('show') &&
@@ -1422,7 +1445,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
             type: 'select_conversation',
             conversation_id: targetReattachCid,
             store: targetReattachStore,
-            max_messages: 200,
+            max_messages: 80,
           })
         );
         return;
@@ -2092,14 +2115,14 @@ export function handleAppWakeup(ev?: Event): void {
   }
 
   const now = Date.now();
-  if (state.connectingBeacon && now - state.connStartedAt > 14000) {
+  if (state.connectingBeacon && now - state.connStartedAt > 22000) {
     state.connEpoch++;
     state.connectingBeacon = false;
     connect();
     return;
   }
   if (state.ws && state.ws.readyState === 0) {
-    if (now - state.connStartedAt > 12000) {
+    if (now - state.connStartedAt > 18000) {
       teardownSocketAndRequeue(state.ws, 'wakeup_connect_hung');
       connect();
     }
@@ -2112,7 +2135,7 @@ export function handleAppWakeup(ev?: Event): void {
   if (state.ws.readyState === 1) {
     const returnedFromHide = state.wasHidden;
     state.wasHidden = false;
-    if (ev && ev.type === 'focus' && !returnedFromHide && now - state.lastInboundTs < 6000) {
+    if (ev && ev.type === 'focus' && !returnedFromHide && now - state.lastInboundTs < 25000) {
       return;
     }
     if (state.wakeWatchdogActive || state.ws.bufferedAmount > 65536) return;
@@ -2123,7 +2146,7 @@ export function handleAppWakeup(ev?: Event): void {
     state.wakeWatchdogActive = true;
     try {
       targetWs.send(JSON.stringify({ type: 'ping', ts: now }));
-      if (!state.isStreaming && state.activeConvStore && state.activeConvId && (returnedFromHide || now - state.lastInboundTs >= 8000)) {
+      if (returnedFromHide && !state.isStreaming && state.activeConvStore && state.activeConvId) {
         targetWs.send(
           JSON.stringify({
             type: 'refresh_conversation',
@@ -2136,19 +2159,37 @@ export function handleAppWakeup(ev?: Event): void {
       // Ignore send error
     }
     state.pongWatchdog = setTimeout(() => {
-      state.wakeWatchdogActive = false;
       if (
-        targetEpoch === state.connEpoch &&
-        state.ws === targetWs &&
-        state.inboundSeq === seqBeforeWake &&
-        document.visibilityState !== 'hidden' &&
-        targetWs.bufferedAmount <= 65536
+        targetEpoch !== state.connEpoch ||
+        state.ws !== targetWs ||
+        state.inboundSeq !== seqBeforeWake ||
+        document.visibilityState === 'hidden' ||
+        targetWs.bufferedAmount > 65536
       ) {
-        teardownSocketAndRequeue(targetWs, 'wakeup_pong_timeout');
-        setReconnectBanner(true, '唤醒重连电脑中...');
-        connect();
+        state.wakeWatchdogActive = false;
+        return;
       }
-    }, 6500);
+      const retryWakeSeq = state.inboundSeq;
+      try {
+        targetWs.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      } catch {
+        // Ignore retry ping error
+      }
+      state.pongWatchdog = setTimeout(() => {
+        state.wakeWatchdogActive = false;
+        if (
+          targetEpoch === state.connEpoch &&
+          state.ws === targetWs &&
+          state.inboundSeq === retryWakeSeq &&
+          document.visibilityState !== 'hidden' &&
+          targetWs.bufferedAmount <= 65536
+        ) {
+          teardownSocketAndRequeue(targetWs, 'wakeup_pong_timeout');
+          setReconnectBanner(true, '唤醒重连电脑中...');
+          connect();
+        }
+      }, 6000);
+    }, 6000);
   }
 }
 

@@ -11,14 +11,14 @@ Security & compatibility guarantees:
 from __future__ import annotations
 
 import asyncio
-import ipaddress
+import codecs
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -43,6 +43,7 @@ from ..agents.openai_compat import (
     _is_loopback_host,
     validate_llm_endpoint_url,
 )
+from ..config import resolve_agy_executable
 from ..desktop_tools import find_codex_cli_executable
 from ..tunnel_utils import sanitized_stayy_subprocess_env, scrub_secrets_from_text
 from .teams_workspace import (
@@ -84,85 +85,16 @@ def is_loopback_base_url(raw_url: str | None) -> bool:
         return False
 
 
-_TUN_FAKEIP_NET = ipaddress.ip_network("198.18.0.0/15")
-
-
-def _try_resolve_https_domain_with_tun_fakeip(raw_url: str) -> list[str] | None:
-    """Allow RFC 2544 198.18.0.0/15 (Clash/mihomo/sing-box TUN FakeIP) ONLY for non-IP HTTPS domains.
-
-    Direct IP literals, plaintext HTTP, loopback, private LAN (10/8, 172.16/12, 192.168/16),
-    link-local/metadata (169.254/16), CGNAT (100.64/10), ULA/link-local IPv6 remain strictly blocked.
-    TLS certificate & SNI hostname verification is still enforced by `_PinnedHttpsConn`.
-    """
-    s = (raw_url or "").strip().rstrip("/")
-    try:
-        parsed = urlparse(s)
-    except Exception:
-        return None
-    if parsed.scheme.lower() != "https":
-        return None
-    if parsed.username or parsed.password:
-        return None
-    host = (parsed.hostname or "").strip().lower()
-    if not host or "." not in host:
-        return None
-    if host in {"localhost", "metadata.google.internal"} or host.endswith((".local", ".internal", ".localhost")):
-        return None
-    # Reject raw IP literals (including 198.18.x.x typed directly)
-    try:
-        ipaddress.ip_address(host)
-        return None
-    except ValueError:
-        pass
-    try:
-        port = parsed.port or 443
-    except ValueError:
-        return None
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return None
-    if not infos:
-        return None
-
-    pinned: list[str] = []
-    saw_fakeip = False
-    for _, _, _, _, sockaddr in infos:
-        ip_s = str(sockaddr[0]).split("%")[0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_s)
-        except ValueError:
-            return None
-        if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _TUN_FAKEIP_NET:
-            saw_fakeip = True
-        elif (
-            not ip_obj.is_global
-            or ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            return None
-        if ip_s not in pinned:
-            pinned.append(ip_s)
-    return pinned if (saw_fakeip and pinned) else None
-
-
 def validate_and_resolve_api_url(
     raw_url: str,
     allowed_local_ports: Sequence[int] = (11434, 1234),
 ) -> tuple[str, list[str], bool]:
-    """Validate API endpoint URL against Stayy SSRF rules; returns `(normalized_url, pinned_ips, is_loopback)`."""
+    """Validate API endpoint URL against Stayy SSRF rules (single source of truth, including HTTPS TUN FakeIP)."""
     ok, detail, pinned_ips, is_lb = validate_llm_endpoint_url(
         raw_url,
         allow_local_ports=tuple(int(p) for p in allowed_local_ports if 1 <= int(p) <= 65535),
     )
     if not ok:
-        tun_pinned = _try_resolve_https_domain_with_tun_fakeip(raw_url)
-        if tun_pinned:
-            return raw_url.strip().rstrip("/"), tun_pinned, False
         raise ValueError(detail or "API 接口地址未通过安全校验")
     return raw_url.strip().rstrip("/"), pinned_ips, is_lb
 
@@ -299,8 +231,9 @@ def is_likely_configured(
         cli_p = str(agent.get("cliPath") or "").strip()
         return bool((cli_p and Path(cli_p).is_file()) or discover_copilot_installation())
     if adapter in {"antigravity_sdk", "antigravity_gemini"}:
-        agy_exe = str(getattr(config, "agy_executable", "") or "agy") if config is not None else "agy"
-        has_agy = bool(shutil.which(agy_exe) or Path(agy_exe).is_file())
+        agy_raw = str(getattr(config, "agy_executable", "") or "agy") if config is not None else "agy"
+        agy_resolved = resolve_agy_executable(agy_raw)
+        has_agy = bool(shutil.which(agy_resolved) or Path(agy_resolved).is_file())
         has_shared = any(
             bool(resolve_runtime_api_key(a, config=config, agent_registry=agent_registry))
             for a in all_agents
@@ -339,6 +272,15 @@ def _is_tools_unsupported_error(status: int, err_text: str) -> bool:
     )
 
 
+def _is_reasoning_effort_unsupported_error(status: int, err_text: str) -> bool:
+    if status not in (400, 422):
+        return False
+    low = err_text.lower()
+    if "reasoning_effort" in low:
+        return True
+    return "reasoning" in low and any(tok in low for tok in ("unknown", "unrecognized", "unsupported", "invalid"))
+
+
 def _open_pinned_connection(url: str, pinned_ips: list[str], *, timeout: float = 90.0) -> tuple[Any, str, str]:
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
@@ -355,6 +297,22 @@ def _open_pinned_connection(url: str, pinned_ips: list[str], *, timeout: float =
     return conn, path_q, host_hdr
 
 
+def _dispatch_cb_threadsafe(
+    loop: asyncio.AbstractEventLoop,
+    cb: Callable[[str], Any] | None,
+    chunk: str,
+) -> None:
+    if cb is None or not chunk:
+        return
+    try:
+        if asyncio.iscoroutinefunction(cb):
+            loop.call_soon_threadsafe(lambda c=cb, ch=chunk: asyncio.create_task(_emit_cb(c, ch)))
+        else:
+            loop.call_soon_threadsafe(cb, chunk)
+    except RuntimeError:
+        pass
+
+
 def _run_openai_single_http_call_sync(
     *,
     endpoint_url: str,
@@ -365,9 +323,18 @@ def _run_openai_single_http_call_sync(
     loop: asyncio.AbstractEventLoop,
     on_delta: Callable[[str], Any] | None,
     on_thought: Callable[[str], Any] | None,
+    active_conn_holder: list[Any] | None = None,
+    conn_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     """Execute one pinned HTTP(S) OpenAI-compatible streaming call synchronously inside a worker thread."""
     conn, req_path, host_hdr = _open_pinned_connection(endpoint_url, pinned_ips, timeout=120.0)
+    if active_conn_holder is not None:
+        if conn_lock is not None:
+            with conn_lock:
+                active_conn_holder.append(conn)
+        else:
+            active_conn_holder.append(conn)
+
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Host": host_hdr,
@@ -384,14 +351,11 @@ def _run_openai_single_http_call_sync(
     tool_calls_acc: dict[int, dict[str, Any]] = {}
 
     def _schedule_cb(cb: Callable[[str], Any] | None, chunk: str) -> None:
-        if cb is None or not chunk:
-            return
-        try:
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(_emit_cb(cb, chunk)))
-        except RuntimeError:
-            pass
+        _dispatch_cb_threadsafe(loop, cb, chunk)
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "status": 0, "text": "", "thought": "", "tool_calls": [], "aborted": True}
         conn.request("POST", req_path, body=body_bytes, headers=headers)
         resp = conn.getresponse()
         status = int(resp.status)
@@ -525,7 +489,25 @@ def _run_openai_single_http_call_sync(
             "tool_calls": ordered_tcs,
             "aborted": False,
         }
+    except OSError:
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "status": 0,
+                "text": "".join(text_parts),
+                "thought": "".join(thought_parts),
+                "tool_calls": [],
+                "aborted": True,
+            }
+        raise
     finally:
+        if active_conn_holder is not None:
+            if conn_lock is not None:
+                with conn_lock:
+                    if conn in active_conn_holder:
+                        active_conn_holder.remove(conn)
+            elif conn in active_conn_holder:
+                active_conn_holder.remove(conn)
         try:
             conn.close()
         except Exception:
@@ -537,6 +519,7 @@ async def _invoke_openai_api(
     agent: dict[str, Any],
     messages: list[dict[str, Any]],
     workspace_dir: str,
+    thinking_effort: str = "auto",
     read_only: bool,
     disable_tools: bool,
     allowed_local_ports: Sequence[int],
@@ -547,7 +530,9 @@ async def _invoke_openai_api(
 ) -> dict[str, Any]:
     api_key = resolve_runtime_api_key(agent, config=config, agent_registry=agent_registry)
     raw_base = str(agent.get("baseUrl") or "").strip() or "https://api.openai.com/v1"
-    norm_base, pinned_ips, is_lb = validate_and_resolve_api_url(raw_base, allowed_local_ports)
+    norm_base, pinned_ips, is_lb = await asyncio.to_thread(
+        validate_and_resolve_api_url, raw_base, allowed_local_ports
+    )
     if not api_key and not is_lb:
         raise RuntimeError(f"成员「{agent.get('name') or agent.get('id')}」未配置 API Key")
 
@@ -568,6 +553,8 @@ async def _invoke_openai_api(
 
     use_tools = bool((not disable_tools) and workspace_dir and os.path.isdir(workspace_dir))
     tools_spec = build_openai_workspace_tools(read_only=read_only) if use_tools else []
+    eff_norm = str(thinking_effort or agent.get("thinkingEffort") or "auto").strip().lower()
+    use_reasoning_effort = eff_norm in {"minimal", "low", "medium", "high", "xhigh"}
     touched_files: set[str] = set()
     all_text: list[str] = []
     all_thought: list[str] = []
@@ -587,21 +574,53 @@ async def _invoke_openai_api(
             "messages": conv_messages,
             "stream": True,
         }
+        if use_reasoning_effort:
+            payload["reasoning_effort"] = eff_norm
         if use_tools and tools_spec:
             payload["tools"] = tools_spec
             payload["tool_choice"] = "auto"
 
-        res = await asyncio.to_thread(
-            _run_openai_single_http_call_sync,
-            endpoint_url=endpoint,
-            pinned_ips=pinned_ips,
-            api_key=api_key,
-            payload=payload,
-            cancel_event=cancel_event,
-            loop=loop,
-            on_delta=callbacks.get("on_delta"),
-            on_thought=callbacks.get("on_thought"),
-        )
+        active_conn_holder: list[Any] = []
+        conn_lock = threading.Lock()
+
+        def _abort_active_conns() -> None:
+            with conn_lock:
+                conns = list(active_conn_holder)
+            for c in conns:
+                try:
+                    c.abort()
+                except Exception:
+                    pass
+
+        async def _watch_http_cancel() -> None:
+            if cancel_event is None:
+                return
+            await cancel_event.wait()
+            _abort_active_conns()
+
+        cancel_watcher = asyncio.create_task(_watch_http_cancel()) if cancel_event is not None else None
+        try:
+            res = await asyncio.to_thread(
+                _run_openai_single_http_call_sync,
+                endpoint_url=endpoint,
+                pinned_ips=pinned_ips,
+                api_key=api_key,
+                payload=payload,
+                cancel_event=cancel_event,
+                loop=loop,
+                on_delta=callbacks.get("on_delta"),
+                on_thought=callbacks.get("on_thought"),
+                active_conn_holder=active_conn_holder,
+                conn_lock=conn_lock,
+            )
+        except asyncio.CancelledError:
+            _abort_active_conns()
+            raise
+        finally:
+            if cancel_watcher is not None and not cancel_watcher.done():
+                cancel_watcher.cancel()
+            _abort_active_conns()
+
         if res.get("aborted"):
             return {
                 "text": "".join(all_text) + str(res.get("text") or ""),
@@ -611,7 +630,11 @@ async def _invoke_openai_api(
             }
         if not res.get("ok"):
             err_msg = str(res.get("error") or "API 调用失败")
-            if use_tools and _is_tools_unsupported_error(int(res.get("status") or 0), err_msg):
+            err_status = int(res.get("status") or 0)
+            if use_reasoning_effort and _is_reasoning_effort_unsupported_error(err_status, err_msg):
+                use_reasoning_effort = False
+                continue
+            if use_tools and _is_tools_unsupported_error(err_status, err_msg):
                 use_tools = False
                 tools_spec = []
                 continue
@@ -686,8 +709,17 @@ def _run_gemini_single_http_call_sync(
     loop: asyncio.AbstractEventLoop,
     on_delta: Callable[[str], Any] | None,
     on_thought: Callable[[str], Any] | None,
+    active_conn_holder: list[Any] | None = None,
+    conn_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     conn, req_path, host_hdr = _open_pinned_connection(endpoint_url, pinned_ips, timeout=120.0)
+    if active_conn_holder is not None:
+        if conn_lock is not None:
+            with conn_lock:
+                active_conn_holder.append(conn)
+        else:
+            active_conn_holder.append(conn)
+
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Host": host_hdr,
@@ -703,12 +735,7 @@ def _run_gemini_single_http_call_sync(
     fn_calls: list[dict[str, Any]] = []
 
     def _schedule_cb(cb: Callable[[str], Any] | None, chunk: str) -> None:
-        if cb is None or not chunk:
-            return
-        try:
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(_emit_cb(cb, chunk)))
-        except RuntimeError:
-            pass
+        _dispatch_cb_threadsafe(loop, cb, chunk)
 
     def _consume_gemini_obj(obj: dict[str, Any]) -> None:
         cands = obj.get("candidates")
@@ -732,6 +759,8 @@ def _run_gemini_single_http_call_sync(
                     _schedule_cb(on_delta, part["text"])
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "status": 0, "text": "", "thought": "", "function_calls": [], "aborted": True}
         conn.request("POST", req_path, body=body_bytes, headers=headers)
         resp = conn.getresponse()
         status = int(resp.status)
@@ -795,7 +824,25 @@ def _run_gemini_single_http_call_sync(
             "function_calls": fn_calls,
             "aborted": False,
         }
+    except OSError:
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "status": 0,
+                "text": "".join(text_parts),
+                "thought": "".join(thought_parts),
+                "function_calls": [],
+                "aborted": True,
+            }
+        raise
     finally:
+        if active_conn_holder is not None:
+            if conn_lock is not None:
+                with conn_lock:
+                    if conn in active_conn_holder:
+                        active_conn_holder.remove(conn)
+            elif conn in active_conn_holder:
+                active_conn_holder.remove(conn)
         try:
             conn.close()
         except Exception:
@@ -819,14 +866,27 @@ async def _invoke_gemini_api(
     if not api_key:
         raise RuntimeError(f"成员「{agent.get('name') or agent.get('id')}」未配置 Gemini API Key")
     raw_base = str(agent.get("baseUrl") or "").strip() or "https://generativelanguage.googleapis.com/v1beta"
-    norm_base, pinned_ips, _ = validate_and_resolve_api_url(raw_base, allowed_local_ports)
+    norm_base, pinned_ips, _ = await asyncio.to_thread(
+        validate_and_resolve_api_url, raw_base, allowed_local_ports
+    )
     model = assert_valid_model_name(agent.get("model")) or "gemini-2.5-pro"
     endpoint = f"{norm_base}/models/{model}:streamGenerateContent?alt=sse"
 
+    # Gemini API 要求严格交替的 user/model 角色：合并连续同角色并确保首尾为 user
     contents: list[dict[str, Any]] = []
     for m in messages:
         role = "model" if m.get("role") == "assistant" else "user"
-        contents.append({"role": role, "parts": [{"text": str(m.get("content") or "")}]})
+        txt = str(m.get("content") or "")
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].append({"text": txt})
+        else:
+            contents.append({"role": role, "parts": [{"text": txt}]})
+    if not contents:
+        contents.append({"role": "user", "parts": [{"text": "请开始回复。"}]})
+    elif contents[0]["role"] == "model":
+        contents.insert(0, {"role": "user", "parts": [{"text": "以下是此前讨论记录，请继续。"}]})
+    if contents[-1]["role"] == "model":
+        contents.append({"role": "user", "parts": [{"text": "请结合以上上下文直接回复。"}]})
 
     use_tools = bool((not disable_tools) and workspace_dir and os.path.isdir(workspace_dir))
     tools_spec = build_gemini_workspace_tools(read_only=read_only) if use_tools else []
@@ -850,17 +910,46 @@ async def _invoke_gemini_api(
         if use_tools and tools_spec:
             payload["tools"] = tools_spec
 
-        res = await asyncio.to_thread(
-            _run_gemini_single_http_call_sync,
-            endpoint_url=endpoint,
-            pinned_ips=pinned_ips,
-            api_key=api_key,
-            payload=payload,
-            cancel_event=cancel_event,
-            loop=loop,
-            on_delta=callbacks.get("on_delta"),
-            on_thought=callbacks.get("on_thought"),
-        )
+        active_conn_holder: list[Any] = []
+        conn_lock = threading.Lock()
+
+        def _abort_active_conns() -> None:
+            with conn_lock:
+                conns = list(active_conn_holder)
+            for c in conns:
+                try:
+                    c.abort()
+                except Exception:
+                    pass
+
+        async def _watch_http_cancel() -> None:
+            if cancel_event is None:
+                return
+            await cancel_event.wait()
+            _abort_active_conns()
+
+        cancel_watcher = asyncio.create_task(_watch_http_cancel()) if cancel_event is not None else None
+        try:
+            res = await asyncio.to_thread(
+                _run_gemini_single_http_call_sync,
+                endpoint_url=endpoint,
+                pinned_ips=pinned_ips,
+                api_key=api_key,
+                payload=payload,
+                cancel_event=cancel_event,
+                loop=loop,
+                on_delta=callbacks.get("on_delta"),
+                on_thought=callbacks.get("on_thought"),
+                active_conn_holder=active_conn_holder,
+                conn_lock=conn_lock,
+            )
+        except asyncio.CancelledError:
+            _abort_active_conns()
+            raise
+        finally:
+            if cancel_watcher is not None and not cancel_watcher.done():
+                cancel_watcher.cancel()
+            _abort_active_conns()
         if res.get("aborted"):
             return {
                 "text": "".join(all_text) + str(res.get("text") or ""),
@@ -960,22 +1049,35 @@ async def _run_simple_cli_subprocess(
 
         async def _read_stdout() -> None:
             assert proc.stdout is not None
+            dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while True:
                 chunk = await proc.stdout.read(4096)
                 if not chunk:
+                    tail = dec.decode(b"", final=True)
+                    if tail:
+                        out_parts.append(tail)
+                        await _emit_cb(callbacks.get("on_delta"), tail)
                     break
-                txt = chunk.decode("utf-8", errors="replace")
-                out_parts.append(txt)
-                await _emit_cb(callbacks.get("on_delta"), txt)
+                txt = dec.decode(chunk, final=False)
+                if txt:
+                    out_parts.append(txt)
+                    await _emit_cb(callbacks.get("on_delta"), txt)
 
         async def _read_stderr() -> None:
             assert proc.stderr is not None
+            dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            err_chars = 0
             while True:
                 chunk = await proc.stderr.read(4096)
                 if not chunk:
+                    tail = dec.decode(b"", final=True)
+                    if tail and err_chars < 4096:
+                        err_parts.append(tail)
                     break
-                if len("".join(err_parts)) < 4096:
-                    err_parts.append(chunk.decode("utf-8", errors="replace"))
+                txt = dec.decode(chunk, final=False)
+                if txt and err_chars < 4096:
+                    err_parts.append(txt)
+                    err_chars += len(txt)
 
         await asyncio.wait_for(asyncio.gather(_read_stdout(), _read_stderr(), proc.wait()), timeout=timeout_sec)
     except asyncio.TimeoutError:
@@ -1030,6 +1132,7 @@ async def invoke_agent_adapter(
             agent=agent,
             messages=eff_messages,
             workspace_dir=workspace_dir,
+            thinking_effort=thinking_effort,
             read_only=read_only,
             disable_tools=disable_tools,
             allowed_local_ports=allowed_local_ports,
@@ -1053,8 +1156,29 @@ async def invoke_agent_adapter(
             callbacks=cb,
         )
 
-    # Compose prompt for CLI adapters
-    cli_prompt = prompt.strip() if prompt else "\n\n".join(str(m.get("content") or "") for m in eff_messages).strip()
+    # Compose structured transcript for local CLI adapters so multi-turn context is preserved
+    if len(eff_messages) > 1:
+        role_labels = {"system": "系统", "user": "对话上下文", "assistant": "你之前的回复"}
+        hist_blocks: list[str] = []
+        for m in eff_messages[:-1]:
+            mc = str(m.get("content") or "").strip()
+            if not mc:
+                continue
+            rl = role_labels.get(str(m.get("role") or "user"), "对话上下文")
+            hist_blocks.append(f"[{rl}]\n{mc}")
+        latest_c = str(eff_messages[-1].get("content") or "").strip() or prompt.strip()
+        if hist_blocks:
+            cli_prompt = (
+                "【对话上下文与历史记录】\n"
+                + "\n\n".join(hist_blocks)
+                + f"\n\n【当前任务/最新消息】\n{latest_c}"
+            ).strip()
+        else:
+            cli_prompt = latest_c
+    elif eff_messages:
+        cli_prompt = str(eff_messages[0].get("content") or "").strip() or prompt.strip()
+    else:
+        cli_prompt = prompt.strip()
     sys_p = str(agent.get("systemPrompt") or "").strip()
     if sys_p and sys_p not in cli_prompt:
         cli_prompt = f"[角色设定]\n{sys_p}\n\n[任务]\n{cli_prompt}"
@@ -1115,8 +1239,8 @@ async def invoke_agent_adapter(
             cmd.extend(["--sandbox", "read-only"])
         if model:
             cmd.extend(["-m", model])
-        eff = str(thinking_effort or agent.get("thinkingEffort") or "auto").strip()
-        if eff in {"minimal", "low", "medium", "high", "xhigh"}:
+        eff = str(thinking_effort or agent.get("thinkingEffort") or "auto").strip().lower()
+        if eff in {"minimal", "low", "medium", "high", "xhigh", "max"}:
             cmd.extend(["-c", f'model_reasoning_effort="{eff}"'])
         cmd.append("-")
         return await _run_simple_cli_subprocess(
@@ -1130,12 +1254,24 @@ async def invoke_agent_adapter(
 
     if adapter in {"antigravity_sdk", "antigravity_gemini"}:
         agy_cfg = str(getattr(config, "agy_executable", "") or "agy") if config is not None else "agy"
-        agy_bin = shutil.which(agy_cfg) or (agy_cfg if Path(agy_cfg).is_file() else "")
+        agy_resolved = resolve_agy_executable(agy_cfg)
+        agy_bin = shutil.which(agy_resolved) or (agy_resolved if Path(agy_resolved).is_file() else "")
         if agy_bin and is_path_safe_no_reparse(Path(agy_bin)):
-            cmd = [agy_bin, "chat", "--no-interactive"]
+            cmd = [
+                agy_bin,
+                "--print",
+                "--disable-slash-commands",
+                "--mode",
+                "plan" if read_only else "accept-edits",
+            ]
             if read_only:
-                cmd.append("--read-only")
-            cmd.append("-")
+                cmd.append("--sandbox")
+            agy_model = assert_valid_model_name(agent.get("model"))
+            if agy_model:
+                cmd.extend(["--model", agy_model])
+            agy_eff = str(thinking_effort or agent.get("thinkingEffort") or "auto").strip().lower()
+            if agy_eff in {"low", "medium", "high", "xhigh", "max"}:
+                cmd.extend(["--effort", agy_eff])
             return await _run_simple_cli_subprocess(
                 cmd,
                 prompt=cli_prompt,

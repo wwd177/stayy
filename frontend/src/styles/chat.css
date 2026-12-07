@@ -776,6 +776,9 @@ body.in-conversation .empty-hero { display: none !important; }
   gap: 2px;
   padding-bottom: 8px;
   margin-bottom: 8px;
+  max-height: 132px;
+  overflow-y: auto;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border-hairline);
 }
 .proj-folder-row {

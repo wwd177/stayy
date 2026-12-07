@@ -1217,9 +1217,13 @@
 }
 .st-pl-lbl { font-size: 11px; font-weight: 600; color: var(--text-sec); flex-shrink: 0; }
 .st-pl-stages { display: flex; gap: 6px; align-items: center; }
-.st-pl-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--bg-surface); color: var(--text-sec); flex-shrink: 0; }
-.st-pl-chip.active { border: 1px solid rgba(56, 189, 248, 0.5); color: var(--text-pri); }
-.st-pl-dot { width: 7px; height: 7px; border-radius: 999px; }
+.st-pl-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--bg-surface); color: var(--text-sec); border: 1px solid transparent; flex-shrink: 0; }
+.st-pl-chip.active { border-color: rgba(56, 189, 248, 0.55); background: var(--accent-blue-soft); color: var(--text-pri); font-weight: 600; }
+.st-pl-chip.active .st-pl-dot { animation: pulseDot 1.2s infinite; }
+.st-pl-chip.done { border-color: rgba(16, 185, 129, 0.42); background: var(--accent-green-soft); color: var(--accent-green-text); }
+.st-pl-chip.err { border-color: rgba(239, 68, 68, 0.48); background: rgba(239, 68, 68, 0.12); color: var(--danger-text); }
+.st-pl-chip.aborted { border-color: rgba(245, 158, 11, 0.42); background: var(--accent-amber-soft); color: var(--accent-amber-text); opacity: 0.85; }
+.st-pl-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; }
 .st-pl-role { color: var(--text-muted); font-size: 10px; }
 
 .st-msg-list {
@@ -1797,17 +1801,41 @@
   color: var(--text-sec);
   font-weight: 500;
 }
+.eco-cand-select-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.eco-cand-chk-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin: -7px 0 -7px -7px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
 .eco-cand-chk {
-  width: 16px;
-  height: 16px;
-  margin-top: 2px;
+  width: 18px;
+  height: 18px;
+  margin: 0;
   flex-shrink: 0;
   accent-color: var(--accent-green);
+  cursor: pointer;
+}
+.eco-cand-card.is-selectable .eco-cand-top {
   cursor: pointer;
 }
 .eco-cand-card.is-picked {
   border-color: rgba(16, 185, 129, 0.45);
   background: var(--accent-green-soft);
+}
+.eco-plan-countdown {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--accent-blue-text);
 }
 .st-shared-badge {
   color: var(--accent-blue-text);

@@ -11,6 +11,7 @@ import {
   handleAiCleanerMessage,
   openAiCleanerModal,
   renderAiCleanerModal,
+  syncDrawerCleanerBadge,
 } from './features/ecosystem/ai-cleaner-ui';
 import {
   closeSuperTeamsModal,
@@ -21,6 +22,7 @@ import {
   openSuperTeamsModal,
   openSuperTeamsWithDraft,
   renderSuperTeamsModal,
+  syncSuperTeamsSubscription,
 } from './features/ecosystem/super-teams-ui';
 import { $, actions, state } from './state/store';
 import { initEnvironmentFlags, initViewportSync, scheduleKeyboardSyncFrames, scheduleViewportSync } from './pwa/viewport-ios';
@@ -257,12 +259,14 @@ function registerAllActions(): void {
   actions.closeAiCleanerModal = closeAiCleanerModal;
   actions.renderAiCleanerModal = renderAiCleanerModal;
   actions.handleAiCleanerMessage = handleAiCleanerMessage;
+  actions.syncDrawerCleanerBadge = syncDrawerCleanerBadge;
   actions.openSuperTeamsModal = openSuperTeamsModal;
   actions.openSuperTeamsChat = openSuperTeamsChat;
   actions.openSuperTeamsWithDraft = openSuperTeamsWithDraft;
   actions.closeSuperTeamsModal = closeSuperTeamsModal;
   actions.renderSuperTeamsModal = renderSuperTeamsModal;
   actions.handleSuperTeamsMessage = handleSuperTeamsMessage;
+  actions.syncSuperTeamsSubscription = syncSuperTeamsSubscription;
 }
 
 function initGlobalModalAndEscapeBindings(): void {

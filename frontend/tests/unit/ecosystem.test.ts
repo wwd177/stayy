@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelAiCleanerDailyPlan,
   closeAiCleanerModal,
   formatCleanerBytes,
+  handleAiCleanerEscape,
   handleAiCleanerMessage,
   openAiCleanerModal,
   renderAiCleanerModal,
@@ -12,8 +14,9 @@ import {
   openSuperTeamsModal,
   renderSuperTeamsModal,
 } from '../../src/features/ecosystem/super-teams-ui';
+import { renderConvList, setDrawerMode } from '../../src/features/navigation/sidebar';
 import { resetWorkspacePhase2State } from '../../src/net/ws-client';
-import { state } from '../../src/state/store';
+import { actions, state } from '../../src/state/store';
 
 function buildEcosystemDomFixture(): void {
   document.body.innerHTML = `
@@ -779,5 +782,366 @@ describe('Stayy V2.2 Ecosystem Workbenches (AI Cleaner & Super Teams)', () => {
       selected_ids: [1],
       confirm_large: true,
     });
+  });
+
+  it('V3.1: preserves per-chat drafts across tab/chat switches, renders pipeline status classes & shared-key member badges', () => {
+    openSuperTeamsModal();
+    handleSuperTeamsMessage({
+      type: 'st_state',
+      ok: true,
+      online: true,
+      native: true,
+      mode: 'online',
+      stayy_write_allowed: false,
+      agents: [
+        {
+          id: 'ds-shared',
+          name: 'DeepSeek',
+          role: '主力模型',
+          avatarText: 'DS',
+          avatarBg: '#10b981',
+          adapter: 'openai_api',
+          enabled: true,
+          model: 'deepseek-chat',
+          thinkingEffort: 'auto',
+          readOnlySafe: true,
+          isApiAdapter: true,
+          isBuiltin: true,
+          sharedFromStayy: true,
+          hasOwnApiKey: false,
+          hasApiKey: true,
+          ready: true,
+        },
+        {
+          id: 'ollama-local',
+          name: 'Ollama',
+          role: '本机免密',
+          avatarText: 'OL',
+          avatarBg: '#6366f1',
+          adapter: 'openai_api',
+          enabled: true,
+          model: 'qwen2.5',
+          thinkingEffort: 'auto',
+          readOnlySafe: true,
+          isApiAdapter: true,
+          isBuiltin: false,
+          sharedFromStayy: false,
+          hasOwnApiKey: false,
+          hasApiKey: false,
+          ready: true,
+        },
+      ],
+      chats: [
+        {
+          id: 'grp-1',
+          type: 'group',
+          name: '架构组',
+          pinned: false,
+          readOnly: true,
+          unread: 2,
+          updatedAt: 2000,
+          memberIds: ['ds-shared'],
+          groupMode: 'dual_core',
+          maxRounds: 2,
+          workspaceLabel: 'stayy',
+          messageCount: 1,
+          lastPreview: 'hello',
+          pinboardVersion: 1,
+          taskCount: 0,
+          openTaskCount: 0,
+          busy: false,
+          activeRunToken: '',
+        },
+        {
+          id: 'grp-2',
+          type: 'group',
+          name: '红队组',
+          pinned: false,
+          readOnly: true,
+          unread: 0,
+          updatedAt: 1000,
+          memberIds: ['ds-shared'],
+          groupMode: 'roundtable',
+          maxRounds: 2,
+          workspaceLabel: 'stayy',
+          messageCount: 0,
+          lastPreview: '',
+          pinboardVersion: 0,
+          taskCount: 0,
+          openTaskCount: 0,
+          busy: false,
+          activeRunToken: '',
+        },
+      ],
+    });
+    handleSuperTeamsMessage({
+      type: 'st_chat_detail',
+      ok: true,
+      chat: {
+        id: 'grp-1',
+        type: 'group',
+        name: '架构组',
+        pinned: false,
+        readOnly: true,
+        unread: 0,
+        updatedAt: 2000,
+        memberIds: ['ds-shared'],
+        groupMode: 'dual_core',
+        maxRounds: 2,
+        workspaceLabel: 'stayy',
+        messageCount: 0,
+        lastPreview: '',
+        pinboardVersion: 0,
+        taskCount: 0,
+        openTaskCount: 0,
+        busy: false,
+        activeRunToken: '',
+        pinboard: null,
+        tasks: [],
+        messages: [],
+        totalMessages: 0,
+        hasMore: false,
+        oldestMessageId: '',
+      },
+    });
+
+    // Type draft in grp-1 -> switch to members tab -> inspect badges -> switch back to chat -> draft preserved!
+    const ta = document.getElementById('stMsgInput') as HTMLTextAreaElement;
+    ta.value = '架构组未发送草稿内容';
+    ta.dispatchEvent(new Event('input'));
+
+    (document.getElementById('stTab_members') as HTMLButtonElement).click();
+    const membersText = document.getElementById('superTeamsBody')?.textContent || '';
+    expect(membersText).toContain('共享主机密钥');
+    expect(membersText).toContain('免密就绪');
+
+    // Pure shared key member hides redundant "clear hosted key" checkbox in edit form
+    state.superTeamsEditingAgentId = 'ds-shared';
+    state.superTeamsActiveSubModal = 'agent_form';
+    renderSuperTeamsModal();
+    expect(document.getElementById('stAgentFormClearKey')).toBeNull();
+    state.superTeamsActiveSubModal = '';
+    state.superTeamsEditingAgentId = '';
+    renderSuperTeamsModal();
+
+    (document.getElementById('stTab_chat') as HTMLButtonElement).click();
+    expect((document.getElementById('stMsgInput') as HTMLTextAreaElement).value).toBe('架构组未发送草稿内容');
+
+    // Pipeline status chips handle active/running/done/error/aborted cleanly
+    handleSuperTeamsMessage({
+      type: 'st_event',
+      event_name: 'chat_pipeline',
+      payload: {
+        chatId: 'grp-1',
+        active: true,
+        modeLabel: '双核审校',
+        stages: [
+          { key: 's1', name: 'A', avatarText: 'A', avatarBg: '#10b981', roleLabel: '主控', status: 'done' },
+          { key: 's2', name: 'B', avatarText: 'B', avatarBg: '#3b82f6', roleLabel: '审校', status: 'running' },
+          { key: 's3', name: 'C', avatarText: 'C', avatarBg: '#ef4444', roleLabel: '兜底', status: 'aborted' },
+        ],
+      },
+    });
+    expect(document.querySelectorAll('.st-pl-chip.done').length).toBe(1);
+    expect(document.querySelectorAll('.st-pl-chip.active').length).toBe(1);
+    expect(document.querySelectorAll('.st-pl-chip.aborted').length).toBe(1);
+  });
+
+  it('V3.1: sidebar teams mode uses .is-team-conv, renders unread badge & refreshes on st_event', () => {
+    const convList = document.createElement('div');
+    convList.id = 'convList';
+    document.body.appendChild(convList);
+    actions.renderConvList = renderConvList;
+
+    state.superTeamsState = {
+      ok: true,
+      online: true,
+      mode: 'online',
+      stayy_write_allowed: false,
+      chats: [
+        {
+          id: 'grp-side',
+          type: 'group',
+          name: '核心讨论群',
+          pinned: false,
+          readOnly: true,
+          unread: 5,
+          updatedAt: 5000,
+          memberIds: ['a1', 'a2'],
+          groupMode: 'roundtable',
+          maxRounds: 2,
+          workspaceLabel: 'stayy',
+          messageCount: 3,
+          lastPreview: '初始预览消息',
+          pinboardVersion: 0,
+          taskCount: 0,
+          openTaskCount: 0,
+          busy: false,
+          activeRunToken: '',
+        },
+      ],
+    };
+
+    setDrawerMode('teams');
+    const item = convList.querySelector('.conv-item.is-team-conv') as HTMLElement | null;
+    expect(item).not.toBeNull();
+    expect(item?.querySelector('.drawer-team-unread')?.textContent).toBe('5');
+    expect(item?.textContent).toContain('初始预览消息');
+
+    // Receiving st_event chat_message_added refreshes sidebar preview immediately
+    handleSuperTeamsMessage({
+      type: 'st_event',
+      event_name: 'chat_message_added',
+      payload: {
+        chatId: 'grp-side',
+        message: {
+          id: 'm-new',
+          role: 'assistant',
+          senderName: 'Codex',
+          content: '最新同步预览文本',
+          timestamp: 9000,
+        },
+      },
+    });
+    expect(convList.textContent).toContain('最新同步预览文本');
+  });
+
+  it('V3.1: AI Cleaner large-confirm cancel leaves no ghost warning card & supports cross-zone select-all/clear', () => {
+    openAiCleanerModal();
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_overview',
+      ok: true,
+      installed: true,
+      appVersion: '3.1.0-native',
+      scanning: false,
+      activeScanId: '',
+      activeZone: null,
+      zones: [
+        { slug: 'ClaudeCode', displayName: 'Claude Code', detected: true, running: false, runningProcessCount: 0, runningProcesses: [], isReadOnlyZone: false },
+        { slug: 'Cursor', displayName: 'Cursor', detected: true, running: false, runningProcessCount: 0, runningProcesses: [], isReadOnlyZone: false },
+      ],
+      zonesUpdatedAt: '2026-12-07T10:00:00Z',
+      cumulativeFreedBytes: 0,
+      cumulativeRecycledBytes: 0,
+      history: [],
+      lastFullScan: {
+        generatedAt: '2026-12-07T10:00:00Z',
+        status: 'ok',
+        exitCode: 0,
+        recycleBin: { available: true, bytes: 0, items: 0, formatted: '0 B' },
+        summary: { safeOnlineBytes: 2048, recycleCandidateBytes: 0, offlineCacheBytes: 0, diagnosticBytes: 0, reclaimableBytesExclDiagnostic: 2048 },
+        zones: [
+          {
+            slug: 'ClaudeCode',
+            displayName: 'Claude Code',
+            status: 'ok',
+            safeOnlineBytes: 1024,
+            recycleCandidateBytes: 0,
+            offlineCacheBytes: 0,
+            diagnosticBytes: 0,
+            candidates: [
+              {
+                candidateId: 'c-z1',
+                title: 'Z1 缓存',
+                category: 'Cache',
+                pathLabel: '~\\.claude\\cache',
+                tier: 'SafeOnline',
+                tierBadge: '安全',
+                actionType: 'Recycle',
+                canSelect: true,
+                isReadOnlyDiagnostic: false,
+                isCautionAlert: false,
+                sizeBytes: 1024,
+                sizeFormatted: '1.00 KB',
+                fileCount: 2,
+                junctionCount: 0,
+                recentSkippedCount: 0,
+                officialCommand: '',
+                reason: 'ok',
+              },
+            ],
+          },
+          {
+            slug: 'Cursor',
+            displayName: 'Cursor',
+            status: 'ok',
+            safeOnlineBytes: 1024,
+            recycleCandidateBytes: 0,
+            offlineCacheBytes: 0,
+            diagnosticBytes: 0,
+            candidates: [
+              {
+                candidateId: 'c-z2',
+                title: 'Z2 缓存',
+                category: 'Cache',
+                pathLabel: '~\\Cursor\\Cache',
+                tier: 'SafeOnline',
+                tierBadge: '安全',
+                actionType: 'Recycle',
+                canSelect: true,
+                isReadOnlyDiagnostic: false,
+                isCautionAlert: false,
+                sizeBytes: 1024,
+                sizeFormatted: '1.00 KB',
+                fileCount: 3,
+                junctionCount: 0,
+                recentSkippedCount: 0,
+                officialCommand: '',
+                reason: 'ok',
+              },
+            ],
+          },
+        ],
+      },
+      zoneScans: {},
+    });
+
+    // Select all on current view -> both selected -> switch to single zone tab -> cross-zone selection stays intact!
+    (document.getElementById('aiCleanerSelectPageAllBtn') as HTMLButtonElement).click();
+    expect(state.aiCleanerSelectedCandidateIds.sort()).toEqual(['c-z1', 'c-z2']);
+    state.aiCleanerSelectedZoneTab = 'ClaudeCode';
+    renderAiCleanerModal();
+    expect(state.aiCleanerSelectedCandidateIds.sort()).toEqual(['c-z1', 'c-z2']);
+    expect(document.getElementById('aiCleanerCandSelectMeta')?.textContent).toContain('跨区已选 1 项');
+    (document.getElementById('aiCleanerClearSelectionBtn') as HTMLButtonElement).click();
+    expect(state.aiCleanerSelectedCandidateIds).toEqual([]);
+
+    // Large confirm interception -> Escape cancels large confirm -> cancel plan -> NO ghost warning card!
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_daily_plan_result',
+      ok: true,
+      empty: false,
+      plan_id: 'plan-ghost-check',
+      mode: 'DailySafe',
+      ttlSec: 90,
+      totalBytes: 700 * 1024 * 1024,
+      totalFormatted: '700 MB',
+      rows: [
+        {
+          id: 1,
+          title: '大缓存',
+          pathLabel: '~\\cache',
+          sizeBytes: 700 * 1024 * 1024,
+          sizeFormatted: '700 MB',
+          fileCount: 4,
+          action: 'Recycle',
+          recycleMode: 'recycle_bin',
+        },
+      ],
+    });
+    expect(document.getElementById('aiCleanerPlanCountdown')?.textContent).toContain('剩余');
+    handleAiCleanerMessage({
+      type: 'ai_cleaner_daily_apply_result',
+      ok: false,
+      largeConfirmRequired: true,
+      error_code: 'large_cleanup_requires_desktop_confirm',
+      message: '超过大额阈值',
+    });
+    expect(state.aiCleanerLargeConfirmPending).toBe(true);
+    expect(state.aiCleanerLastApplyResult).toBeNull();
+    expect(handleAiCleanerEscape()).toBe(true);
+    expect(state.aiCleanerLargeConfirmPending).toBe(false);
+    cancelAiCleanerDailyPlan();
+    expect(document.getElementById('aiCleanerApplyResultCard')).toBeNull();
   });
 });

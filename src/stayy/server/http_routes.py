@@ -457,20 +457,39 @@ class HttpRoutesMixin:
         ok, _ = self.auth.verify_credential(token, ip, record_failure=record_failure)
         return ok
 
-    def register_media(self, path: Path) -> str:
-        resolved = path.resolve()
+    def register_media(self, path: Path, *, already_resolved: bool = False) -> str:
+        resolved = path if already_resolved else path.resolve()
         cur_ep = self.auth.current_epoch()
-        for existing_id, existing_path in self._media_registry.items():
-            if existing_path == resolved:
+        path_to_id: dict[Path, str] | None = getattr(self, "_media_path_to_id", None)
+        if path_to_id is None:
+            path_to_id = {p: mid for mid, p in self._media_registry.items()}
+            self._media_path_to_id = path_to_id
+        existing_id = path_to_id.get(resolved)
+        if existing_id is not None:
+            if self._media_registry.get(existing_id) == resolved:
+                self._media_registry.move_to_end(existing_id)
+                self._media_epochs[existing_id] = cur_ep
+                return existing_id
+            path_to_id.pop(resolved, None)
+        # Reconcile if external caller mutated `_media_registry` directly without updating reverse map
+        if len(path_to_id) != len(self._media_registry):
+            path_to_id.clear()
+            for mid, p in self._media_registry.items():
+                path_to_id[p] = mid
+            existing_id = path_to_id.get(resolved)
+            if existing_id is not None and self._media_registry.get(existing_id) == resolved:
                 self._media_registry.move_to_end(existing_id)
                 self._media_epochs[existing_id] = cur_ep
                 return existing_id
         media_id = uuid.uuid4().hex
         self._media_registry[media_id] = resolved
         self._media_epochs[media_id] = cur_ep
+        path_to_id[resolved] = media_id
         while len(self._media_registry) > 400:
-            evicted_id, _ = self._media_registry.popitem(last=False)
+            evicted_id, evicted_path = self._media_registry.popitem(last=False)
             self._media_epochs.pop(evicted_id, None)
+            if path_to_id.get(evicted_path) == evicted_id:
+                path_to_id.pop(evicted_path, None)
         return media_id
 
     def _media_ref(
@@ -479,9 +498,10 @@ class HttpRoutesMixin:
         *,
         session_id: str = "",
         session_exp_ts: int = 0,
+        already_resolved: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
-        mid = self.register_media(path)
+        mid = self.register_media(path, already_resolved=already_resolved)
         item: dict[str, Any] = {
             "media_id": mid,
             "media_ticket": self.auth.issue_media_ticket(

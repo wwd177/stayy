@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import websockets
 from websockets.asyncio.server import ServerConnection
+from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
 
 from .agents import AgentRegistry
 from .agy_session import STREAM_BUFFER_LIMIT, SessionManager
@@ -516,9 +517,15 @@ class WebPwaServer(
         serve_kwargs: dict[str, Any] = {
             "process_request": self._process_request,
             "create_connection": _HttpPostFriendlyServerConnection,
-            "compression": None,
-            "ping_interval": 25,
-            "ping_timeout": 45,
+            "extensions": [
+                ServerPerMessageDeflateFactory(
+                    server_max_window_bits=12,
+                    client_max_window_bits=12,
+                    compress_settings={"memLevel": 5, "level": 3},
+                )
+            ],
+            "ping_interval": 20,
+            "ping_timeout": 60,
             "close_timeout": 5,
             "max_size": 16 * 1024 * 1024,
         }

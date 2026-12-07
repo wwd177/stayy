@@ -330,6 +330,7 @@ class NativeTeamsOrchestrator:
         config: Any | None = None,
         agent_registry: Any | None = None,
         adapter_invoker: Callable[..., Any] | None = None,
+        allow_agent_write_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.store = store
         self._emit = emit_event or (lambda _ch, _pl: None)
@@ -337,7 +338,9 @@ class NativeTeamsOrchestrator:
         self.config = config
         self.agent_registry = agent_registry
         self._invoke_adapter = adapter_invoker or invoke_agent_adapter
+        self._allow_agent_write_fn = allow_agent_write_fn
         self._active_runs: dict[str, _ActiveChatRun] = {}
+        self._aux_locks: dict[str, asyncio.Lock] = {}
 
     def is_busy(self, chat_id: str) -> bool:
         run = self._active_runs.get(chat_id)
@@ -380,11 +383,15 @@ class NativeTeamsOrchestrator:
                 tasks.append(run.task)
         if tasks:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=3.0)
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1.5)
             except Exception:
                 for t in tasks:
                     if not t.done():
                         t.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=0.6)
+                except Exception:
+                    pass
         self._active_runs.clear()
 
     def _get_group_agents(self, chat: dict[str, Any]) -> list[dict[str, Any]]:
@@ -392,7 +399,7 @@ class NativeTeamsOrchestrator:
         by_id = {str(a.get("id") or ""): a for a in all_agents if isinstance(a, dict)}
         if chat.get("type") == "dm":
             ag = by_id.get(str(chat.get("agentId") or ""))
-            return [ag] if ag is not None else []
+            return [ag] if (ag is not None and ag.get("enabled")) else []
         out: list[dict[str, Any]] = []
         for mid in chat.get("memberIds") or []:
             ag = by_id.get(str(mid))
@@ -416,6 +423,7 @@ class NativeTeamsOrchestrator:
         self,
         chat: dict[str, Any],
         *,
+        current_agent: dict[str, Any] | None = None,
         exclude_msg_ids: set[str] | None = None,
         extra_instruction: str = "",
         max_history: int = 24,
@@ -426,6 +434,7 @@ class NativeTeamsOrchestrator:
             for m in (chat.get("messages") or [])
             if isinstance(m, dict)
             and m.get("id") not in excl
+            and not m.get("isError")
             and m.get("role") in {"user", "assistant"}
             and str(m.get("content") or "").strip()
         ]
@@ -438,6 +447,9 @@ class NativeTeamsOrchestrator:
         if ann:
             history_lines.append(f"【群公告】{ann}")
 
+        cur_aid = str(current_agent.get("id") or "") if isinstance(current_agent, dict) else ""
+        cur_name = str(current_agent.get("name") or "") if isinstance(current_agent, dict) else ""
+
         result: list[dict[str, str]] = []
         if history_lines:
             result.append({"role": "user", "content": "\n\n".join(history_lines)})
@@ -449,9 +461,21 @@ class NativeTeamsOrchestrator:
             if m.get("role") == "user":
                 result.append({"role": "user", "content": f"[{sender}]: {body}"})
             else:
-                result.append({"role": "assistant", "content": f"[{sender}]: {body}"})
+                if cur_aid:
+                    if str(m.get("agentId") or "") == cur_aid:
+                        for prefix in (f"[{cur_name}]:", f"[{sender}]:", "[自己]:"):
+                            if prefix and body.startswith(prefix):
+                                body = body[len(prefix) :].lstrip()
+                                break
+                        result.append({"role": "assistant", "content": body})
+                    else:
+                        result.append({"role": "user", "content": f"[队友 {sender}]: {body}"})
+                else:
+                    result.append({"role": "assistant", "content": f"[{sender}]: {body}"})
         if extra_instruction:
             result.append({"role": "user", "content": extra_instruction})
+        if not result or result[-1]["role"] == "assistant":
+            result.append({"role": "user", "content": "请结合以上上下文直接给出你的回应。"})
         return result
 
     def _emit_pipeline(
@@ -469,7 +493,7 @@ class NativeTeamsOrchestrator:
             "active": active,
             "aborted": aborted,
             "modeLabel": mode_label,
-            "stages": stages,
+            "stages": [dict(s) for s in stages],
         }
         if total_duration_ms is not None:
             payload["totalDurationMs"] = total_duration_ms
@@ -494,6 +518,11 @@ class NativeTeamsOrchestrator:
         started_ms = int(time.time() * 1000)
         eff_used = str(thinking_effort or agent.get("thinkingEffort") or "auto")
 
+        host_ro = (self._allow_agent_write_fn is not None) and (not bool(self._allow_agent_write_fn()))
+        eff_ro = bool(read_only or run.read_only_latch or host_ro)
+        if eff_ro:
+            run.read_only_latch = True
+
         msg_obj: dict[str, Any] = {
             "id": msg_id,
             "role": "assistant",
@@ -509,7 +538,7 @@ class NativeTeamsOrchestrator:
             "isError": False,
             "interrupted": False,
             "effortUsed": eff_used,
-            "readOnlyUsed": bool(read_only),
+            "readOnlyUsed": eff_ro,
             "durationMs": 0,
             "timestamp": started_ms,
         }
@@ -530,16 +559,19 @@ class NativeTeamsOrchestrator:
 
         # Capture workspace baseline when writes are allowed
         baseline: WorkspaceScanState | None = None
-        if (not read_only) and ws_dir and os.path.isdir(ws_dir):
+        if (not eff_ro) and ws_dir and os.path.isdir(ws_dir):
             baseline = await asyncio.to_thread(scan_workspace_state, ws_dir)
 
         last_flush_ts = 0.0
+        turn_finished = False
         content_buf: list[str] = []
         thought_buf: list[str] = []
         tools_buf: list[dict[str, Any]] = []
 
         def _flush_streaming(force: bool = False) -> None:
             nonlocal last_flush_ts
+            if turn_finished:
+                return
             now_m = time.monotonic()
             if (not force) and (now_m - last_flush_ts < 0.10):
                 return
@@ -554,16 +586,22 @@ class NativeTeamsOrchestrator:
             self._emit("chat:message-updated", {"chatId": chat_id, "messageId": msg_id, "patch": patch})
 
         def _on_delta(chunk: str) -> None:
+            if turn_finished:
+                return
             if chunk:
                 content_buf.append(str(chunk))
                 _flush_streaming(False)
 
         def _on_thought(chunk: str) -> None:
+            if turn_finished:
+                return
             if chunk:
                 thought_buf.append(str(chunk))
                 _flush_streaming(False)
 
         def _on_tool(tool_item: dict[str, Any]) -> None:
+            if turn_finished:
+                return
             if isinstance(tool_item, dict):
                 tools_buf.append(tool_item)
                 _flush_streaming(True)
@@ -571,7 +609,13 @@ class NativeTeamsOrchestrator:
         aborted = False
         is_error = False
         touched_paths: set[str] = set()
+        final_text = ""
+        final_thought = ""
         try:
+            if eff_ro and not supports_enforced_read_only(agent):
+                raise PermissionError(
+                    f"安全策略拦截：成员「{agent.get('name') or agent.get('id')}」不支持强制只读隔离"
+                )
             res = await self._invoke_adapter(
                 agent=agent,
                 all_agents=all_agents,
@@ -579,7 +623,7 @@ class NativeTeamsOrchestrator:
                 prompt=messages[-1]["content"] if messages else "",
                 workspace_dir=ws_dir,
                 thinking_effort=eff_used,
-                read_only=read_only,
+                read_only=eff_ro,
                 disable_tools=disable_tools,
                 allowed_local_ports=self.allowed_local_ports,
                 config=self.config,
@@ -593,14 +637,35 @@ class NativeTeamsOrchestrator:
             touched_paths = set(res.get("touchedRelPaths") or set())
             if not final_text and not aborted:
                 final_text = "(已完成，无文本输出)"
+        except asyncio.CancelledError:
+            aborted = True
+            final_text = "".join(content_buf).strip() or "(已中止)"
+            final_thought = "".join(thought_buf).strip()
+            raise
         except Exception as exc:
             is_error = True
             final_text = f"调用失败：{exc}"
             final_thought = "".join(thought_buf).strip()
+        finally:
+            turn_finished = True
+            if aborted:
+                dur_ms_c = max(0, int(time.time() * 1000) - started_ms)
+                abort_patch: dict[str, Any] = {
+                    "content": final_text or "".join(content_buf).strip(),
+                    "thought": final_thought or "".join(thought_buf).strip(),
+                    "tools": list(tools_buf[-40:]),
+                    "streaming": False,
+                    "isError": is_error,
+                    "interrupted": True,
+                    "durationMs": dur_ms_c,
+                    "readOnlyUsed": eff_ro,
+                }
+                self.store.update_message(chat_id, msg_id, abort_patch, persist=True)
+                self._emit("chat:message-updated", {"chatId": chat_id, "messageId": msg_id, "patch": abort_patch})
 
         dur_ms = max(0, int(time.time() * 1000) - started_ms)
         file_changes = None
-        if baseline is not None and not read_only and ws_dir:
+        if baseline is not None and not eff_ro and ws_dir:
             try:
                 file_changes = await asyncio.to_thread(
                     finalize_turn_snapshot,
@@ -624,6 +689,7 @@ class NativeTeamsOrchestrator:
             "isError": is_error,
             "interrupted": aborted,
             "durationMs": dur_ms,
+            "readOnlyUsed": eff_ro,
             "fileChanges": file_changes,
         }
         updated_msg = self.store.update_message(chat_id, msg_id, final_patch, persist=True) or {**msg_obj, **final_patch}
@@ -712,10 +778,10 @@ class NativeTeamsOrchestrator:
 
         async def _execute_orchestration() -> None:
             t0 = time.monotonic()
-            chat_type = str(chat.get("type") or "dm")
-            mode = "dm" if chat_type == "dm" else str(chat.get("groupMode") or "roundtable")
-            mode_label = MODE_LABELS.get(mode, mode)
-            max_rounds = max(1, min(4, int(chat.get("maxRounds") or 2)))
+            mode_label = MODE_LABELS.get(
+                "dm" if str(chat.get("type") or "dm") == "dm" else str(chat.get("groupMode") or "roundtable"),
+                str(chat.get("groupMode") or "roundtable"),
+            )
             stages: list[dict[str, Any]] = []
 
             def _make_stage(key: str, ag: dict[str, Any], role_label: str) -> dict[str, Any]:
@@ -732,6 +798,11 @@ class NativeTeamsOrchestrator:
                 return st
 
             try:
+                await asyncio.sleep(0)
+                chat_type = str(chat.get("type") or "dm")
+                mode = "dm" if chat_type == "dm" else str(chat.get("groupMode") or "roundtable")
+                mode_label = MODE_LABELS.get(mode, mode)
+                max_rounds = max(1, min(4, int(chat.get("maxRounds") or 2)))
                 self._emit("chat:status", {"chatId": chat_id, "busy": True, "activeAgentName": None})
 
                 # Filter target agents if explicitly chosen
@@ -744,13 +815,15 @@ class NativeTeamsOrchestrator:
                 lead, reviewer = self._pick_lead_and_reviewer(chat, members)
 
                 if summarize_only:
+                    mode_label = "总结收敛"
                     if lead is not None:
                         st = _make_stage("summary", lead, "群主总结")
-                        st["status"] = "running"
-                        self._emit_pipeline(chat_id, active=True, aborted=False, mode_label="总结收敛", stages=stages)
+                        st["status"] = "active"
+                        self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                         t_s = time.monotonic()
                         ctx = self._build_conversation_context(
                             chat,
+                            current_agent=lead,
                             extra_instruction="请对以上团队讨论做一份结构化总结：包含最终共识、行动清单与尚未解决的风险点。",
                         )
                         res_m = await self._run_single_agent_turn(
@@ -765,13 +838,42 @@ class NativeTeamsOrchestrator:
                         st["durationMs"] = int((time.monotonic() - t_s) * 1000)
                         st["status"] = "aborted" if res_m.get("interrupted") else ("error" if res_m.get("isError") else "done")
 
+                elif extra_round_only:
+                    mode_label = "追加互评"
+                    participants = explicit_targets or (mentioned_agents if mentioned_agents else members)
+                    for idx_e, ag in enumerate(participants):
+                        if run.cancel_event.is_set():
+                            break
+                        st = _make_stage(f"extra-{idx_e}-{ag['id']}", ag, "追加互评")
+                        st["status"] = "active"
+                        self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
+                        t_e = time.monotonic()
+                        ctx = self._build_conversation_context(
+                            chat,
+                            current_agent=ag,
+                            extra_instruction=(
+                                "【追加交叉互评轮】请审视群内最新发言与潜在分歧，指出遗漏风险、补充关键证据或提出更优改进方案。"
+                                + self._drain_interjections_note(run)
+                            ),
+                        )
+                        res_e = await self._run_single_agent_turn(
+                            chat=chat,
+                            agent=ag,
+                            run=run,
+                            messages=ctx,
+                            read_only=eff_ro,
+                            thinking_effort=thinking_effort,
+                        )
+                        st["durationMs"] = int((time.monotonic() - t_e) * 1000)
+                        st["status"] = "aborted" if res_e.get("interrupted") else ("error" if res_e.get("isError") else "done")
+
                 elif mode == "dm":
                     ag = members[0]
                     st = _make_stage("dm-0", ag, "单聊")
-                    st["status"] = "running"
+                    st["status"] = "active"
                     self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                     t_s = time.monotonic()
-                    ctx = self._build_conversation_context(chat)
+                    ctx = self._build_conversation_context(chat, current_agent=ag)
                     res_m = await self._run_single_agent_turn(
                         chat=chat, agent=ag, run=run, messages=ctx, read_only=eff_ro, thinking_effort=thinking_effort
                     )
@@ -779,33 +881,52 @@ class NativeTeamsOrchestrator:
                     st["status"] = "aborted" if res_m.get("interrupted") else ("error" if res_m.get("isError") else "done")
 
                 elif mode == "dual_core":
-                    if lead is None:
+                    chosen_dc = explicit_targets or (mentioned_agents if not mentions["all"] else [])
+                    dc_lead = lead
+                    dc_rev = reviewer
+                    if chosen_dc:
+                        dc_lead = chosen_dc[0]
+                        if len(chosen_dc) >= 2:
+                            dc_rev = chosen_dc[1]
+                        elif dc_rev is None or dc_rev.get("id") == dc_lead.get("id"):
+                            dc_rev = next((a for a in members if a.get("id") != dc_lead.get("id")), None)
+                    if dc_lead is None:
                         return
+                    last_verdict_error = ""
                     for rnd in range(1, max_rounds + 1):
                         if run.cancel_event.is_set():
                             break
-                        st_lead = _make_stage(f"lead-r{rnd}", lead, f"主控 R{rnd}")
-                        st_rev = _make_stage(f"rev-r{rnd}", reviewer, f"红队审校 R{rnd}") if reviewer else None
-                        st_lead["status"] = "running"
+                        st_lead = _make_stage(f"lead-r{rnd}", dc_lead, f"主控 R{rnd}")
+                        st_rev = _make_stage(f"rev-r{rnd}", dc_rev, f"红队审校 R{rnd}") if dc_rev else None
+                        st_lead["status"] = "active"
                         self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
 
                         t_l = time.monotonic()
-                        extra_l = (
-                            "你是双核主控，请直接完成任务或输出清晰方案。"
-                            if rnd == 1
-                            else "请严格针对红队审校提出的缺陷逐条整改并说明变更点。"
-                        ) + self._drain_interjections_note(run)
+                        if rnd == 1:
+                            extra_l = "你是双核主控，请直接完成任务或输出清晰方案。"
+                        elif last_verdict_error:
+                            extra_l = (
+                                f"上一轮红队裁决格式不合规（{last_verdict_error}），"
+                                "请结合其有效反馈进一步完善方案或直接澄清关键变更点，便于本轮红队给出正式裁决。"
+                            )
+                        else:
+                            extra_l = "请严格针对红队审校提出的缺陷逐条整改并说明变更点。"
+                        extra_l += self._drain_interjections_note(run)
                         lead_msg = await self._run_single_agent_turn(
                             chat=chat,
-                            agent=lead,
+                            agent=dc_lead,
                             run=run,
-                            messages=self._build_conversation_context(chat, extra_instruction=extra_l),
+                            messages=self._build_conversation_context(
+                                chat, current_agent=dc_lead, extra_instruction=extra_l
+                            ),
                             read_only=eff_ro,
                             thinking_effort=thinking_effort,
                         )
                         st_lead["durationMs"] = int((time.monotonic() - t_l) * 1000)
                         st_lead["status"] = "aborted" if lead_msg.get("interrupted") else ("error" if lead_msg.get("isError") else "done")
-                        if run.cancel_event.is_set() or lead_msg.get("isError") or reviewer is None or st_rev is None:
+                        if run.cancel_event.is_set() or lead_msg.get("isError") or dc_rev is None or st_rev is None:
+                            if st_rev is not None and st_rev.get("status") == "queued":
+                                st_rev["status"] = "aborted"
                             break
 
                         # Inject Snapshot Diff or Git Diff for red-team audit
@@ -825,21 +946,29 @@ class NativeTeamsOrchestrator:
                             if git_ctx.get("hasChanges"):
                                 diff_block = str(git_ctx.get("summary") or "")
 
-                        st_rev["status"] = "running"
+                        st_rev["status"] = "active"
                         self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                         t_r = time.monotonic()
+                        verdict_fix_hint = (
+                            f"\n\n【重要格式纠偏】上一轮输出未通过裁决解析（原因：{last_verdict_error}），本轮首个非空行必须严格且唯一地输出 VERDICT: LGTM / NEEDS_FIX / DEADLOCK。"
+                            if last_verdict_error
+                            else ""
+                        )
                         rev_instr = (
                             "你是严格只读的独立红队审查员。你的回复首个非空行必须严格且唯一地输出："
                             "`VERDICT: LGTM` 或 `VERDICT: NEEDS_FIX` 或 `VERDICT: DEADLOCK`，"
                             "不得添加引用符或列表前缀，不得在后文重复输出 VERDICT 行。随后按 P0/P1/P2 给出带证据链的审查意见。"
+                            + verdict_fix_hint
                             + (f"\n\n{diff_block}" if diff_block else "")
                             + self._drain_interjections_note(run)
                         )
                         rev_msg = await self._run_single_agent_turn(
                             chat=chat,
-                            agent=reviewer,
+                            agent=dc_rev,
                             run=run,
-                            messages=self._build_conversation_context(chat, extra_instruction=rev_instr),
+                            messages=self._build_conversation_context(
+                                chat, current_agent=dc_rev, extra_instruction=rev_instr
+                            ),
                             read_only=True,
                             thinking_effort=thinking_effort,
                         )
@@ -851,19 +980,28 @@ class NativeTeamsOrchestrator:
                         verdict_info = parse_redteam_verdict(str(rev_msg.get("content") or ""))
                         if verdict_info["verdict"] in {"LGTM", "DEADLOCK"}:
                             break
+                        last_verdict_error = (
+                            str(verdict_info.get("reason") or "")
+                            if verdict_info["verdict"] == "INVALID"
+                            else ""
+                        )
 
                 elif mode == "blind_debate":
                     participants = explicit_targets or (mentioned_agents if mentioned_agents else members)
                     blind_stages = [_make_stage(f"blind-{a['id']}", a, "独立盲答") for a in participants]
                     for st in blind_stages:
-                        st["status"] = "running"
+                        st["status"] = "active"
                     self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
 
-                    # Snapshot history BEFORE any peer answers so peers are truly blind to each other
-                    frozen_ctx = self._build_conversation_context(
-                        chat,
-                        extra_instruction="【双盲独立作答阶段】请独立给出你的分析、方案与关键假设，不要迎合他人。",
-                    )
+                    # Snapshot per-agent history BEFORE any peer answers so peers are truly blind to each other
+                    per_agent_blind_ctx: dict[str, list[dict[str, str]]] = {
+                        str(ag.get("id") or ""): self._build_conversation_context(
+                            chat,
+                            current_agent=ag,
+                            extra_instruction="【双盲独立作答阶段】请独立给出你的分析、方案与关键假设，不要迎合他人。",
+                        )
+                        for ag in participants
+                    }
 
                     async def _blind_one(ag: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
                         t_b = time.monotonic()
@@ -871,7 +1009,7 @@ class NativeTeamsOrchestrator:
                             chat=chat,
                             agent=ag,
                             run=run,
-                            messages=list(frozen_ctx),
+                            messages=list(per_agent_blind_ctx.get(str(ag.get("id") or ""), [])),
                             read_only=True,
                             thinking_effort=thinking_effort,
                             concurrent_shared_ws=True,
@@ -881,15 +1019,20 @@ class NativeTeamsOrchestrator:
                         self._emit_pipeline(chat_id, active=True, aborted=run.cancel_event.is_set(), mode_label=mode_label, stages=stages)
                         return m
 
-                    await asyncio.gather(*(_blind_one(a, s) for a, s in zip(participants, blind_stages)))
+                    blind_results = await asyncio.gather(
+                        *(_blind_one(a, s) for a, s in zip(participants, blind_stages))
+                    )
+                    any_blind_ok = any(
+                        (not m.get("isError")) and (not m.get("interrupted")) for m in blind_results
+                    )
 
-                    # Cross-examination round when maxRounds >= 2
-                    if not run.cancel_event.is_set() and max_rounds >= 2 and len(participants) > 1:
+                    # Cross-examination round when maxRounds >= 2 and at least one blind answer succeeded
+                    if any_blind_ok and not run.cancel_event.is_set() and max_rounds >= 2 and len(participants) > 1:
                         for ag in participants:
                             if run.cancel_event.is_set():
                                 break
                             st_x = _make_stage(f"cross-{ag['id']}", ag, "交叉质证")
-                            st_x["status"] = "running"
+                            st_x["status"] = "active"
                             self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                             t_x = time.monotonic()
                             m_x = await self._run_single_agent_turn(
@@ -898,6 +1041,7 @@ class NativeTeamsOrchestrator:
                                 run=run,
                                 messages=self._build_conversation_context(
                                     chat,
+                                    current_agent=ag,
                                     extra_instruction="【交叉质证阶段】请对照刚才其他成员的独立答卷，指出最核心的分歧、盲区或值得吸纳的亮点。"
                                     + self._drain_interjections_note(run),
                                 ),
@@ -907,9 +1051,9 @@ class NativeTeamsOrchestrator:
                             st_x["durationMs"] = int((time.monotonic() - t_x) * 1000)
                             st_x["status"] = "aborted" if m_x.get("interrupted") else ("error" if m_x.get("isError") else "done")
 
-                    if not run.cancel_event.is_set() and lead is not None:
+                    if any_blind_ok and not run.cancel_event.is_set() and lead is not None:
                         st_s = _make_stage("synth", lead, "群主收敛")
-                        st_s["status"] = "running"
+                        st_s["status"] = "active"
                         self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                         t_s = time.monotonic()
                         m_s = await self._run_single_agent_turn(
@@ -918,6 +1062,7 @@ class NativeTeamsOrchestrator:
                             run=run,
                             messages=self._build_conversation_context(
                                 chat,
+                                current_agent=lead,
                                 extra_instruction="【最终收敛】请综合各位成员的独立观点与交叉质证，给出明确的最终结论与执行建议。"
                                 + self._drain_interjections_note(run),
                             ),
@@ -931,9 +1076,12 @@ class NativeTeamsOrchestrator:
                     participants = explicit_targets or (mentioned_agents if mentioned_agents and not mentions["all"] else members)
                     p_stages = [_make_stage(f"par-{a['id']}", a, "并发响应") for a in participants]
                     for st in p_stages:
-                        st["status"] = "running"
+                        st["status"] = "active"
                     self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
-                    base_ctx = self._build_conversation_context(chat)
+                    per_agent_par_ctx: dict[str, list[dict[str, str]]] = {
+                        str(ag.get("id") or ""): self._build_conversation_context(chat, current_agent=ag)
+                        for ag in participants
+                    }
 
                     async def _par_one(ag: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
                         t_p = time.monotonic()
@@ -941,7 +1089,7 @@ class NativeTeamsOrchestrator:
                             chat=chat,
                             agent=ag,
                             run=run,
-                            messages=list(base_ctx),
+                            messages=list(per_agent_par_ctx.get(str(ag.get("id") or ""), [])),
                             read_only=eff_ro,
                             thinking_effort=thinking_effort,
                             concurrent_shared_ws=len(participants) > 1,
@@ -958,7 +1106,7 @@ class NativeTeamsOrchestrator:
                         return
                     specialists = [a for a in (explicit_targets or members) if a.get("id") != lead.get("id")]
                     st_plan = _make_stage("mod-plan", lead, "群主拆解")
-                    st_plan["status"] = "running"
+                    st_plan["status"] = "active"
                     self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                     t_p = time.monotonic()
                     m_plan = await self._run_single_agent_turn(
@@ -967,6 +1115,7 @@ class NativeTeamsOrchestrator:
                         run=run,
                         messages=self._build_conversation_context(
                             chat,
+                            current_agent=lead,
                             extra_instruction="你是群主统筹者，请先拆解核心问题并为队友明确分工重点。"
                             + self._drain_interjections_note(run),
                         ),
@@ -976,47 +1125,50 @@ class NativeTeamsOrchestrator:
                     st_plan["durationMs"] = int((time.monotonic() - t_p) * 1000)
                     st_plan["status"] = "aborted" if m_plan.get("interrupted") else ("error" if m_plan.get("isError") else "done")
 
-                    for sp in specialists:
-                        if run.cancel_event.is_set():
-                            break
-                        st_sp = _make_stage(f"mod-{sp['id']}", sp, "专家接力")
-                        st_sp["status"] = "running"
-                        self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
-                        t_sp = time.monotonic()
-                        m_sp = await self._run_single_agent_turn(
-                            chat=chat,
-                            agent=sp,
-                            run=run,
-                            messages=self._build_conversation_context(
-                                chat,
-                                extra_instruction="请围绕群主的拆解与你的专长给出深入补充。"
-                                + self._drain_interjections_note(run),
-                            ),
-                            read_only=eff_ro,
-                            thinking_effort=thinking_effort,
-                        )
-                        st_sp["durationMs"] = int((time.monotonic() - t_sp) * 1000)
-                        st_sp["status"] = "aborted" if m_sp.get("interrupted") else ("error" if m_sp.get("isError") else "done")
+                    if not run.cancel_event.is_set() and not m_plan.get("isError") and not m_plan.get("interrupted"):
+                        for sp in specialists:
+                            if run.cancel_event.is_set():
+                                break
+                            st_sp = _make_stage(f"mod-{sp['id']}", sp, "专家接力")
+                            st_sp["status"] = "active"
+                            self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
+                            t_sp = time.monotonic()
+                            m_sp = await self._run_single_agent_turn(
+                                chat=chat,
+                                agent=sp,
+                                run=run,
+                                messages=self._build_conversation_context(
+                                    chat,
+                                    current_agent=sp,
+                                    extra_instruction="请围绕群主的拆解与你的专长给出深入补充。"
+                                    + self._drain_interjections_note(run),
+                                ),
+                                read_only=eff_ro,
+                                thinking_effort=thinking_effort,
+                            )
+                            st_sp["durationMs"] = int((time.monotonic() - t_sp) * 1000)
+                            st_sp["status"] = "aborted" if m_sp.get("interrupted") else ("error" if m_sp.get("isError") else "done")
 
-                    if not run.cancel_event.is_set() and specialists:
-                        st_sum = _make_stage("mod-sum", lead, "群主终结")
-                        st_sum["status"] = "running"
-                        self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
-                        t_f = time.monotonic()
-                        m_f = await self._run_single_agent_turn(
-                            chat=chat,
-                            agent=lead,
-                            run=run,
-                            messages=self._build_conversation_context(
-                                chat,
-                                extra_instruction="请综合各位专家意见做最终统筹结论与可执行方案。"
-                                + self._drain_interjections_note(run),
-                            ),
-                            read_only=eff_ro,
-                            thinking_effort=thinking_effort,
-                        )
-                        st_sum["durationMs"] = int((time.monotonic() - t_f) * 1000)
-                        st_sum["status"] = "aborted" if m_f.get("interrupted") else ("error" if m_f.get("isError") else "done")
+                        if not run.cancel_event.is_set() and specialists:
+                            st_sum = _make_stage("mod-sum", lead, "群主终结")
+                            st_sum["status"] = "active"
+                            self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
+                            t_f = time.monotonic()
+                            m_f = await self._run_single_agent_turn(
+                                chat=chat,
+                                agent=lead,
+                                run=run,
+                                messages=self._build_conversation_context(
+                                    chat,
+                                    current_agent=lead,
+                                    extra_instruction="请综合各位专家意见做最终统筹结论与可执行方案。"
+                                    + self._drain_interjections_note(run),
+                                ),
+                                read_only=eff_ro,
+                                thinking_effort=thinking_effort,
+                            )
+                            st_sum["durationMs"] = int((time.monotonic() - t_f) * 1000)
+                            st_sum["status"] = "aborted" if m_f.get("interrupted") else ("error" if m_f.get("isError") else "done")
 
                 elif mode == "mention_only":
                     targets = (
@@ -1028,7 +1180,7 @@ class NativeTeamsOrchestrator:
                         if run.cancel_event.is_set():
                             break
                         st = _make_stage(f"men-{idx}-{ag['id']}", ag, "被点名")
-                        st["status"] = "running"
+                        st["status"] = "active"
                         self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                         t_m = time.monotonic()
                         m_out = await self._run_single_agent_turn(
@@ -1036,7 +1188,7 @@ class NativeTeamsOrchestrator:
                             agent=ag,
                             run=run,
                             messages=self._build_conversation_context(
-                                chat, extra_instruction=self._drain_interjections_note(run)
+                                chat, current_agent=ag, extra_instruction=self._drain_interjections_note(run)
                             ),
                             read_only=eff_ro,
                             thinking_effort=thinking_effort,
@@ -1059,7 +1211,7 @@ class NativeTeamsOrchestrator:
                             if run.cancel_event.is_set():
                                 break
                             st = _make_stage(f"rt-r{rnd}-{ag['id']}", ag, f"圆桌 R{rnd}")
-                            st["status"] = "running"
+                            st["status"] = "active"
                             self._emit_pipeline(chat_id, active=True, aborted=False, mode_label=mode_label, stages=stages)
                             t_r = time.monotonic()
                             m_out = await self._run_single_agent_turn(
@@ -1067,7 +1219,7 @@ class NativeTeamsOrchestrator:
                                 agent=ag,
                                 run=run,
                                 messages=self._build_conversation_context(
-                                    chat, extra_instruction=self._drain_interjections_note(run)
+                                    chat, current_agent=ag, extra_instruction=self._drain_interjections_note(run)
                                 ),
                                 read_only=eff_ro,
                                 thinking_effort=thinking_effort,
@@ -1111,124 +1263,160 @@ class NativeTeamsOrchestrator:
         }
 
     async def refresh_pinboard_by_lead(self, *, chat_id: str) -> dict[str, Any]:
-        chat = self.store.get_chat(chat_id)
-        if chat is None:
-            raise ValueError("会话不存在")
-        if self.is_busy(chat_id):
-            raise RuntimeError("当前会话正在运行中，请稍后再提炼共享黑板")
-        members = self._get_group_agents(chat)
-        lead, _ = self._pick_lead_and_reviewer(chat, members)
-        if lead is None:
-            raise ValueError("当前会话缺少可用主控成员")
+        lock = self._aux_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            chat = self.store.get_chat(chat_id)
+            if chat is None:
+                raise ValueError("会话不存在")
+            if self.is_busy(chat_id):
+                raise RuntimeError("当前会话正在运行中，请稍后再提炼共享黑板")
+            members = self._get_group_agents(chat)
+            lead, _ = self._pick_lead_and_reviewer(chat, members)
+            if lead is None:
+                raise ValueError("当前会话缺少可用主控成员")
 
-        ctx = self._build_conversation_context(
-            chat,
-            extra_instruction=(
-                "请将本会话迄今为止的关键决策、技术约束、接口契约与未决事项提炼为一份简洁 Markdown 共享黑板（不超过 1500 字），直接输出正文，不要额外寒暄。"
-            ),
-            max_history=30,
-        )
-        res = await self._invoke_adapter(
-            agent=lead,
-            all_agents=self.store.get_state().get("agents", []),
-            messages=ctx,
-            prompt=ctx[-1]["content"],
-            workspace_dir=str(chat.get("workspaceDir") or ""),
-            thinking_effort="low",
-            read_only=True,
-            disable_tools=True,
-            allowed_local_ports=self.allowed_local_ports,
-            config=self.config,
-            agent_registry=self.agent_registry,
-            cancel_event=None,
-            callbacks={},
-        )
-        text = str(res.get("text") or "").strip()[:8000]
-        if not text:
-            raise RuntimeError("主控模型返回空内容，无法更新共享黑板")
-        old_pb = chat.get("pinboard")
-        cur_ver = max(1, int(old_pb.get("version") or 1)) if isinstance(old_pb, dict) and old_pb.get("content") else 0
-        new_pb = {
-            "version": cur_ver + 1,
-            "content": text,
-            "updatedAt": int(time.time() * 1000),
-            "updatedBy": str(lead.get("name") or "主控 AI"),
-        }
-        self.store.update_chat(chat_id, {"pinboard": new_pb})
-        self._emit("app:state-changed", {})
-        return new_pb
+            old_pb = chat.get("pinboard")
+            base_ver = (
+                max(1, int(old_pb.get("version") or 1))
+                if isinstance(old_pb, dict) and old_pb.get("content")
+                else 0
+            )
+            ctx = self._build_conversation_context(
+                chat,
+                current_agent=lead,
+                extra_instruction=(
+                    "请将本会话迄今为止的关键决策、技术约束、接口契约与未决事项提炼为一份简洁 Markdown 共享黑板（不超过 1500 字），直接输出正文，不要额外寒暄。"
+                ),
+                max_history=30,
+            )
+            try:
+                res = await asyncio.wait_for(
+                    self._invoke_adapter(
+                        agent=lead,
+                        all_agents=self.store.get_state().get("agents", []),
+                        messages=ctx,
+                        prompt=ctx[-1]["content"],
+                        workspace_dir=str(chat.get("workspaceDir") or ""),
+                        thinking_effort="low",
+                        read_only=True,
+                        disable_tools=True,
+                        allowed_local_ports=self.allowed_local_ports,
+                        config=self.config,
+                        agent_registry=self.agent_registry,
+                        cancel_event=None,
+                        callbacks={},
+                    ),
+                    timeout=90.0,
+                )
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("提炼共享黑板超时（>90s），请稍后重试") from exc
+            text = str(res.get("text") or "").strip()[:8000]
+            if not text:
+                raise RuntimeError("主控模型返回空内容，无法更新共享黑板")
+
+            latest_chat = self.store.get_chat(chat_id)
+            if latest_chat is None:
+                raise ValueError("会话已不存在")
+            latest_pb = latest_chat.get("pinboard")
+            latest_ver = (
+                max(1, int(latest_pb.get("version") or 1))
+                if isinstance(latest_pb, dict) and latest_pb.get("content")
+                else 0
+            )
+            if latest_ver != base_ver:
+                raise RuntimeError("共享黑板在提炼期间已被更新，请查看最新版本后再试")
+
+            new_pb = {
+                "version": latest_ver + 1,
+                "content": text,
+                "updatedAt": int(time.time() * 1000),
+                "updatedBy": str(lead.get("name") or "主控 AI"),
+            }
+            self.store.update_chat(chat_id, {"pinboard": new_pb})
+            self._emit("app:state-changed", {})
+            return new_pb
 
     async def extract_tasks_by_lead(self, *, chat_id: str) -> dict[str, Any]:
-        chat = self.store.get_chat(chat_id)
-        if chat is None:
-            raise ValueError("会话不存在")
-        if self.is_busy(chat_id):
-            raise RuntimeError("当前会话正在运行中，请稍后再提取待办")
-        members = self._get_group_agents(chat)
-        lead, _ = self._pick_lead_and_reviewer(chat, members)
-        if lead is None:
-            raise ValueError("当前会话缺少可用主控成员")
+        lock = self._aux_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            chat = self.store.get_chat(chat_id)
+            if chat is None:
+                raise ValueError("会话不存在")
+            if self.is_busy(chat_id):
+                raise RuntimeError("当前会话正在运行中，请稍后再提取待办")
+            members = self._get_group_agents(chat)
+            lead, _ = self._pick_lead_and_reviewer(chat, members)
+            if lead is None:
+                raise ValueError("当前会话缺少可用主控成员")
 
-        ctx = self._build_conversation_context(
-            chat,
-            extra_instruction=(
-                '请从近期讨论中提取明确的可执行待办任务，严格仅输出 JSON 数组，每项形如 {"title":"任务描述","assigneeId":""}，最多 8 条。'
-            ),
-            max_history=24,
-        )
-        res = await self._invoke_adapter(
-            agent=lead,
-            all_agents=self.store.get_state().get("agents", []),
-            messages=ctx,
-            prompt=ctx[-1]["content"],
-            workspace_dir=str(chat.get("workspaceDir") or ""),
-            thinking_effort="low",
-            read_only=True,
-            disable_tools=True,
-            allowed_local_ports=self.allowed_local_ports,
-            config=self.config,
-            agent_registry=self.agent_registry,
-            cancel_event=None,
-            callbacks={},
-        )
-        raw = str(res.get("text") or "").strip()
-        m = re.search(r"\[[\s\S]*\]", raw)
-        items: list[dict[str, Any]] = []
-        if m:
-            try:
-                parsed = json.loads(m.group(0))
-                if isinstance(parsed, list):
-                    items = [x for x in parsed if isinstance(x, dict)]
-            except json.JSONDecodeError:
-                items = []
-        if not items:
-            # Line fallback for bullet lists
-            for ln in raw.splitlines():
-                cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)、])\s*", "", ln).strip()
-                if 3 <= len(cleaned) <= 120:
-                    items.append({"title": cleaned, "assigneeId": ""})
-                if len(items) >= 6:
-                    break
-
-        existing_titles = {
-            str(t.get("title") or "").strip().lower()
-            for t in (chat.get("tasks") or [])
-            if isinstance(t, dict)
-        }
-        added = 0
-        for it in items[:8]:
-            title = str(it.get("title") or "").strip()[:200]
-            if not title or title.lower() in existing_titles:
-                continue
-            existing_titles.add(title.lower())
-            self.store.upsert_chat_task(
-                chat_id,
-                {"title": title, "status": "todo", "assigneeId": str(it.get("assigneeId") or "").strip()},
+            ctx = self._build_conversation_context(
+                chat,
+                current_agent=lead,
+                extra_instruction=(
+                    '请从近期讨论中提取明确的可执行待办任务，严格仅输出 JSON 数组，每项形如 {"title":"任务描述","assigneeId":""}，最多 8 条。'
+                ),
+                max_history=24,
             )
-            added += 1
-        updated = self.store.get_chat(chat_id) or chat
-        self._emit("app:state-changed", {})
-        return {"addedCount": added, "tasks": updated.get("tasks") or []}
+            try:
+                res = await asyncio.wait_for(
+                    self._invoke_adapter(
+                        agent=lead,
+                        all_agents=self.store.get_state().get("agents", []),
+                        messages=ctx,
+                        prompt=ctx[-1]["content"],
+                        workspace_dir=str(chat.get("workspaceDir") or ""),
+                        thinking_effort="low",
+                        read_only=True,
+                        disable_tools=True,
+                        allowed_local_ports=self.allowed_local_ports,
+                        config=self.config,
+                        agent_registry=self.agent_registry,
+                        cancel_event=None,
+                        callbacks={},
+                    ),
+                    timeout=90.0,
+                )
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("提取待办任务超时（>90s），请稍后重试") from exc
+            raw = str(res.get("text") or "").strip()
+            m = re.search(r"\[[\s\S]*\]", raw)
+            items: list[dict[str, Any]] = []
+            if m:
+                try:
+                    parsed = json.loads(m.group(0))
+                    if isinstance(parsed, list):
+                        items = [x for x in parsed if isinstance(x, dict)]
+                except json.JSONDecodeError:
+                    items = []
+            if not items:
+                # Line fallback for bullet lists
+                for ln in raw.splitlines():
+                    cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)、])\s*", "", ln).strip()
+                    if 3 <= len(cleaned) <= 120:
+                        items.append({"title": cleaned, "assigneeId": ""})
+                    if len(items) >= 6:
+                        break
+
+            latest_chat = self.store.get_chat(chat_id) or chat
+            existing_titles = {
+                str(t.get("title") or "").strip().lower()
+                for t in (latest_chat.get("tasks") or [])
+                if isinstance(t, dict)
+            }
+            added = 0
+            for it in items[:8]:
+                title = str(it.get("title") or "").strip()[:200]
+                if not title or title.lower() in existing_titles:
+                    continue
+                existing_titles.add(title.lower())
+                self.store.upsert_chat_task(
+                    chat_id,
+                    {"title": title, "status": "todo", "assigneeId": str(it.get("assigneeId") or "").strip()},
+                )
+                added += 1
+            updated = self.store.get_chat(chat_id) or latest_chat
+            self._emit("app:state-changed", {})
+            return {"addedCount": added, "tasks": updated.get("tasks") or []}
 
 
 __all__ = [

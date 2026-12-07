@@ -378,7 +378,7 @@ export function ensureAssistantRow(id: string): HTMLElement | null {
     teamBtn.className = 'msg-act-btn team-review-msg-btn';
     teamBtn.dataset.mid = safeId;
     teamBtn.innerHTML = svgIcon('users', 13);
-    teamBtn.title = '交给 Super Teams 多智能体复核';
+    teamBtn.title = '交给团队群聊多智能体复核';
 
     const orig = document.createElement('span');
     orig.className = 'msg-origin-tag';
@@ -1073,7 +1073,7 @@ export function initChatHistoryBindings(): void {
         return;
       }
       if (state.serverCapabilities && !state.serverCapabilities.super_teams?.enabled) {
-        showToast('当前电脑端网关版本不支持 Super Teams 联动');
+        showToast('当前电脑端网关版本不支持团队群聊联动');
         return;
       }
       const snippet = rawTxt.length > 1800 ? rawTxt.slice(0, 1800) + '…' : rawTxt;

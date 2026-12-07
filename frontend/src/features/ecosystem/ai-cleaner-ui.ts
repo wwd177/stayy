@@ -12,22 +12,38 @@ import type {
 import { copyTextSafe, escapeHtml, showToast } from '../../utils/escape';
 import { svgIcon } from '../../utils/icons';
 
+let aiCleanerPlanCountdownTimer: ReturnType<typeof setInterval> | null = null;
+
 function clearPlanExpireTimer(): void {
   if (state.aiCleanerPlanExpireTimer) {
     clearTimeout(state.aiCleanerPlanExpireTimer);
     state.aiCleanerPlanExpireTimer = null;
   }
+  if (aiCleanerPlanCountdownTimer) {
+    clearInterval(aiCleanerPlanCountdownTimer);
+    aiCleanerPlanCountdownTimer = null;
+  }
+}
+
+function updatePlanCountdownDom(): void {
+  const el = $('aiCleanerPlanCountdown');
+  if (!el || !state.aiCleanerPlan) return;
+  const remSec = Math.max(0, Math.ceil((state.aiCleanerPlan.expiresAt - Date.now()) / 1000));
+  el.textContent = `剩余 ${remSec}s`;
 }
 
 function schedulePlanExpireTimer(expiresAt: number): void {
   clearPlanExpireTimer();
   const remainingMs = Math.max(1000, expiresAt - Date.now());
+  aiCleanerPlanCountdownTimer = setInterval(updatePlanCountdownDom, 1000);
   state.aiCleanerPlanExpireTimer = setTimeout(() => {
-    state.aiCleanerPlanExpireTimer = null;
+    clearPlanExpireTimer();
     if (!state.aiCleanerPlan || state.aiCleanerApplying) return;
     state.aiCleanerPlan = null;
     state.aiCleanerPlanSelectedIds = [];
     state.aiCleanerPlanConfirming = false;
+    state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
     showToast('安全清理冻结计划已过期，请重新生成', 3200);
     if ($('aiCleanerModal')?.classList.contains('show')) {
       renderAiCleanerModal();
@@ -104,6 +120,7 @@ export function triggerAiCleanerDailyPlan(
   state.aiCleanerLastApplyResult = null;
   state.aiCleanerPlanConfirming = false;
   state.aiCleanerLargeConfirmPending = false;
+  state.aiCleanerLargeConfirmPrompt = '';
   state.aiCleanerPlanLoading = true;
   const payload: Record<string, unknown> = { type: 'ai_cleaner_daily_plan', mode };
   if (candidateIds && candidateIds.length) {
@@ -132,6 +149,7 @@ export function applyAiCleanerDailyPlan(confirmLarge = false): void {
   state.aiCleanerPlanConfirming = false;
   if (confirmLarge) {
     state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
   }
   if (
     !safeWsSend({
@@ -158,6 +176,7 @@ export function cancelAiCleanerDailyPlan(): void {
   state.aiCleanerPlanSelectedIds = [];
   state.aiCleanerPlanConfirming = false;
   state.aiCleanerLargeConfirmPending = false;
+  state.aiCleanerLargeConfirmPrompt = '';
   renderAiCleanerModal();
 }
 
@@ -196,6 +215,12 @@ export function openAiCleanerModal(): void {
 
 export function handleAiCleanerEscape(): boolean {
   if (!$('aiCleanerModal')?.classList.contains('show')) return false;
+  if (state.aiCleanerLargeConfirmPending) {
+    state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
+    renderAiCleanerModal();
+    return true;
+  }
   if (state.aiCleanerPlanConfirming) {
     state.aiCleanerPlanConfirming = false;
     renderAiCleanerModal();
@@ -260,12 +285,33 @@ export function closeAiCleanerModal(): void {
     state.aiCleanerPlanSelectedIds = [];
     state.aiCleanerPlanConfirming = false;
     state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
     state.aiCleanerPartialBlocked = null;
+    state.aiCleanerSelectedCandidateIds = [];
   }
   $('aiCleanerModal')?.classList.remove('show');
 }
 
-function syncDrawerCleanerBadge(): void {
+function collectAllKnownSelectableCandidateIds(ov: AiCleanerOverview | null): Set<string> {
+  const valid = new Set<string>();
+  if (!ov) return valid;
+  const collectZones = (zones?: AiCleanerZoneReport[]) => {
+    (zones || []).forEach((z) => {
+      (z.candidates || []).forEach((c) => {
+        if (c && c.canSelect && !c.isReadOnlyDiagnostic && c.candidateId) {
+          valid.add(String(c.candidateId));
+        }
+      });
+    });
+  };
+  if (ov.lastFullScan?.zones) collectZones(ov.lastFullScan.zones);
+  Object.values(ov.zoneScans || {}).forEach((sc) => {
+    if (sc?.zones) collectZones(sc.zones);
+  });
+  return valid;
+}
+
+export function syncDrawerCleanerBadge(): void {
   const el = $('drawerCleanerBadge');
   if (!el) return;
   const ov = state.aiCleanerOverview;
@@ -274,8 +320,8 @@ function syncDrawerCleanerBadge(): void {
     el.style.display = 'inline-block';
     return;
   }
-  if (ov && ov.cumulativeFreedBytes > 0) {
-    el.textContent = formatCleanerBytes(ov.cumulativeFreedBytes);
+  if (ov && Number(ov.cumulativeFreedBytes || 0) > 0) {
+    el.textContent = formatCleanerBytes(Number(ov.cumulativeFreedBytes || 0));
     el.style.display = 'inline-block';
     return;
   }
@@ -301,6 +347,11 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
       state.aiCleanerPlanSelectedIds = [];
       state.aiCleanerPlanConfirming = false;
       state.aiCleanerLargeConfirmPending = false;
+      state.aiCleanerLargeConfirmPrompt = '';
+    }
+    const validIds = collectAllKnownSelectableCandidateIds(ov);
+    if (validIds.size > 0) {
+      state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((id) => validIds.has(id));
     }
     syncDrawerCleanerBadge();
     if ($('aiCleanerModal')?.classList.contains('show')) {
@@ -312,6 +363,7 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
     state.aiCleanerScanning = true;
     state.aiCleanerScanId = String(data.scan_id || '');
     state.aiCleanerActiveZone = data.zone ? String(data.zone) : null;
+    syncDrawerCleanerBadge();
     if ($('aiCleanerModal')?.classList.contains('show')) {
       renderAiCleanerModal();
     }
@@ -334,6 +386,8 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
         } else {
           state.aiCleanerOverview.lastFullScan = scan;
         }
+        const validIds = collectAllKnownSelectableCandidateIds(state.aiCleanerOverview);
+        state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((id) => validIds.has(id));
       }
       state.aiCleanerSelectedZoneTab = scannedZone || 'all';
       showToast(
@@ -345,13 +399,14 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
         2600
       );
       notifyBackgroundEvent(
-        'AI 清理助手 · Stayy',
+        '空间清理 · Stayy',
         scannedZone ? `专区「${scannedZone}」只读体检已完成` : '全盘 AI 空间只读体检已完成，点击查看报告',
         'stayy-aicleaner'
       );
     } else if (data.error_code !== 'cancelled') {
       showToast(String(data.message || '空间体检失败'), 3200);
     }
+    syncDrawerCleanerBadge();
     if ($('aiCleanerModal')?.classList.contains('show')) {
       renderAiCleanerModal();
     }
@@ -417,14 +472,15 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
   if (mtype === 'ai_cleaner_daily_apply_result') {
     const res = data as unknown as AiCleanerApplyResult;
     state.aiCleanerApplying = false;
-    state.aiCleanerLastApplyResult = res;
     if (
       !res.ok &&
       (res.largeConfirmRequired || res.error_code === 'large_cleanup_requires_desktop_confirm') &&
       state.aiCleanerPlan
     ) {
-      // Keep frozen plan alive so user can perform explicit inline second confirmation
+      // 中间大额二次确认拦截：绝不污染 aiCleanerLastApplyResult，取消/过期后不残留幽灵黄卡
       state.aiCleanerLargeConfirmPending = true;
+      state.aiCleanerLargeConfirmPrompt =
+        res.message || '所选清理体积超过安全阈值，请再次确认后移入系统回收站。';
       state.aiCleanerPlanConfirming = false;
       showToast(res.message || '所选清理体积较大，请在确认卡中进行大额二次确认', 3600);
       if ($('aiCleanerModal')?.classList.contains('show')) {
@@ -432,11 +488,13 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
       }
       return;
     }
+    state.aiCleanerLastApplyResult = res;
     clearPlanExpireTimer();
     state.aiCleanerPlan = null;
     state.aiCleanerPlanSelectedIds = [];
     state.aiCleanerPlanConfirming = false;
     state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
     if (res.ok) {
       state.aiCleanerSelectedCandidateIds = [];
       showToast(res.message || '安全清理已完成，文件已移入系统回收站', 3200);
@@ -464,6 +522,8 @@ export function handleAiCleanerMessage(data: Record<string, unknown>): void {
     state.aiCleanerPlan = null;
     state.aiCleanerPlanSelectedIds = [];
     state.aiCleanerPlanConfirming = false;
+    state.aiCleanerLargeConfirmPending = false;
+    state.aiCleanerLargeConfirmPrompt = '';
     if ($('aiCleanerModal')?.classList.contains('show')) {
       renderAiCleanerModal();
     }
@@ -501,39 +561,113 @@ function renderCandidatesList(zones: AiCleanerZoneReport[], activeTab: string): 
   const selectableCands = allCands.filter(
     ({ c }) => Boolean(c.canSelect && !c.isReadOnlyDiagnostic && c.candidateId)
   );
-  const validIdSet = new Set(selectableCands.map(({ c }) => String(c.candidateId || '')));
-  state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((id) => validIdSet.has(id));
+  const allKnownIds = collectAllKnownSelectableCandidateIds(state.aiCleanerOverview);
+  if (allKnownIds.size > 0) {
+    state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((id) => allKnownIds.has(id));
+  }
+  const visibleSelectableIds = selectableCands.map(({ c }) => String(c.candidateId || ''));
+  const sizeByCandId = new Map<string, number>();
+  selectableCands.forEach(({ c }) => {
+    sizeByCandId.set(String(c.candidateId || ''), Number(c.sizeBytes || 0));
+  });
   const selCandSet = new Set(state.aiCleanerSelectedCandidateIds);
+  const isBusyAction =
+    state.aiCleanerScanning ||
+    state.aiCleanerPlanLoading ||
+    state.aiCleanerApplying ||
+    Boolean(state.aiCleanerPlan);
+
+  let infoSpan: HTMLSpanElement | null = null;
+  let selectAllBtn: HTMLButtonElement | null = null;
+  let clearSelBtn: HTMLButtonElement | null = null;
+  let customBtn: HTMLButtonElement | null = null;
+
+  const updateCandidateSelectionDom = () => {
+    const curSet = new Set(state.aiCleanerSelectedCandidateIds);
+    const visibleSelectedIds = visibleSelectableIds.filter((id) => curSet.has(id));
+    const visibleSelBytes = visibleSelectedIds.reduce((acc, id) => acc + (sizeByCandId.get(id) || 0), 0);
+    const crossZoneExtra = curSet.size - visibleSelectedIds.length;
+    if (infoSpan) {
+      if (visibleSelectedIds.length > 0) {
+        const extraHint = crossZoneExtra > 0 ? `（另跨区已选 ${crossZoneExtra} 项）` : '';
+        infoSpan.textContent = `本页已选 ${visibleSelectedIds.length} 项（${formatCleanerBytes(visibleSelBytes)}）${extraHint}`;
+      } else if (curSet.size > 0) {
+        infoSpan.textContent = `其他专区已选 ${curSet.size} 项 · 本页可选 ${selectableCands.length} 项`;
+      } else {
+        infoSpan.textContent = `可勾选 ${selectableCands.length} 项安全缓存移入系统回收站`;
+      }
+    }
+    if (selectAllBtn) {
+      const allVisPicked =
+        visibleSelectableIds.length > 0 && visibleSelectedIds.length === visibleSelectableIds.length;
+      selectAllBtn.disabled = isBusyAction || allVisPicked;
+    }
+    if (clearSelBtn) {
+      clearSelBtn.disabled = isBusyAction || curSet.size === 0;
+    }
+    if (customBtn) {
+      customBtn.disabled = curSet.size === 0 || isBusyAction;
+      customBtn.textContent =
+        curSet.size > 0
+          ? `冻结清理已选 ${curSet.size} 项（移入回收站）`
+          : '冻结清理已选项目（移入回收站）';
+    }
+    wrap.querySelectorAll<HTMLElement>('.eco-cand-card[data-candidate-id]').forEach((cardEl) => {
+      const id = cardEl.dataset.candidateId || '';
+      const picked = curSet.has(id);
+      cardEl.classList.toggle('is-picked', picked);
+      const inputEl = cardEl.querySelector('input.eco-cand-chk') as HTMLInputElement | null;
+      if (inputEl && inputEl.checked !== picked) {
+        inputEl.checked = picked;
+      }
+    });
+  };
 
   if (selectableCands.length > 0) {
     const selBar = document.createElement('div');
     selBar.className = 'eco-cand-select-bar';
-    const selBytes = selectableCands
-      .filter(({ c }) => selCandSet.has(String(c.candidateId || '')))
-      .reduce((acc, { c }) => acc + (Number(c.sizeBytes) || 0), 0);
-    const infoSpan = document.createElement('span');
+    infoSpan = document.createElement('span');
+    infoSpan.id = 'aiCleanerCandSelectMeta';
     infoSpan.className = 'eco-cand-select-meta';
-    infoSpan.textContent =
-      selCandSet.size > 0
-        ? `已勾选 ${selCandSet.size} 项（${formatCleanerBytes(selBytes)}）`
-        : `可勾选 ${selectableCands.length} 项安全缓存移入系统回收站`;
 
-    const customBtn = document.createElement('button');
+    const actWrap = document.createElement('div');
+    actWrap.className = 'eco-cand-select-actions';
+
+    selectAllBtn = document.createElement('button');
+    selectAllBtn.type = 'button';
+    selectAllBtn.id = 'aiCleanerSelectPageAllBtn';
+    selectAllBtn.className = 'git-act-btn';
+    selectAllBtn.textContent = '全选本页';
+    selectAllBtn.onclick = () => {
+      const merged = new Set(state.aiCleanerSelectedCandidateIds);
+      visibleSelectableIds.forEach((id) => merged.add(id));
+      state.aiCleanerSelectedCandidateIds = Array.from(merged);
+      updateCandidateSelectionDom();
+    };
+
+    clearSelBtn = document.createElement('button');
+    clearSelBtn.type = 'button';
+    clearSelBtn.id = 'aiCleanerClearSelectionBtn';
+    clearSelBtn.className = 'git-act-btn';
+    clearSelBtn.textContent = '清空';
+    clearSelBtn.onclick = () => {
+      state.aiCleanerSelectedCandidateIds = [];
+      updateCandidateSelectionDom();
+    };
+
+    customBtn = document.createElement('button');
     customBtn.type = 'button';
     customBtn.id = 'aiCleanerCustomPlanBtn';
     customBtn.className = 'pill-btn is-primary';
-    customBtn.disabled =
-      selCandSet.size === 0 ||
-      state.aiCleanerScanning ||
-      state.aiCleanerPlanLoading ||
-      state.aiCleanerApplying ||
-      Boolean(state.aiCleanerPlan);
-    customBtn.textContent = '冻结清理已选项目（移入回收站）';
     customBtn.onclick = () => {
       triggerAiCleanerDailyPlan('CustomSelection', [...state.aiCleanerSelectedCandidateIds], activeTab);
     };
+
+    actWrap.appendChild(selectAllBtn);
+    actWrap.appendChild(clearSelBtn);
+    actWrap.appendChild(customBtn);
     selBar.appendChild(infoSpan);
-    selBar.appendChild(customBtn);
+    selBar.appendChild(actWrap);
     wrap.appendChild(selBar);
   }
 
@@ -543,29 +677,43 @@ function renderCandidatesList(zones: AiCleanerZoneReport[], activeTab: string): 
     const isChecked = canPick && selCandSet.has(cid);
     const row = document.createElement('div');
     row.className =
-      'eco-cand-card' + (c.isCautionAlert ? ' is-caution' : '') + (isChecked ? ' is-picked' : '');
+      'eco-cand-card' +
+      (c.isCautionAlert ? ' is-caution' : '') +
+      (canPick ? ' is-selectable' : '') +
+      (isChecked ? ' is-picked' : '');
+    if (canPick) {
+      row.dataset.candidateId = cid;
+    }
 
     const top = document.createElement('div');
     top.className = 'eco-cand-top';
 
+    const toggleCandidatePick = (forceState?: boolean) => {
+      const want = typeof forceState === 'boolean' ? forceState : !state.aiCleanerSelectedCandidateIds.includes(cid);
+      if (want) {
+        if (!state.aiCleanerSelectedCandidateIds.includes(cid)) {
+          state.aiCleanerSelectedCandidateIds = [...state.aiCleanerSelectedCandidateIds, cid];
+        }
+      } else {
+        state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((x) => x !== cid);
+      }
+      updateCandidateSelectionDom();
+    };
+
     if (canPick) {
+      const chkWrap = document.createElement('label');
+      chkWrap.className = 'eco-cand-chk-wrap';
+      chkWrap.onclick = (ev) => ev.stopPropagation();
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.className = 'eco-cand-chk';
       chk.checked = isChecked;
       chk.dataset.candidateId = cid;
       chk.setAttribute('aria-label', `勾选清理 ${c.title || c.category || '扫描项'}`);
-      chk.onchange = () => {
-        if (chk.checked) {
-          if (!state.aiCleanerSelectedCandidateIds.includes(cid)) {
-            state.aiCleanerSelectedCandidateIds = [...state.aiCleanerSelectedCandidateIds, cid];
-          }
-        } else {
-          state.aiCleanerSelectedCandidateIds = state.aiCleanerSelectedCandidateIds.filter((x) => x !== cid);
-        }
-        renderAiCleanerModal();
-      };
-      top.appendChild(chk);
+      chk.onchange = () => toggleCandidatePick(chk.checked);
+      chkWrap.appendChild(chk);
+      top.appendChild(chkWrap);
+      top.onclick = () => toggleCandidatePick();
     }
 
     const titleWrap = document.createElement('div');
@@ -583,7 +731,7 @@ function renderCandidatesList(zones: AiCleanerZoneReport[], activeTab: string): 
     rightWrap.style.cssText = 'display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0';
     const szEl = document.createElement('span');
     szEl.className = 'eco-cand-size';
-    szEl.textContent = c.sizeFormatted || formatCleanerBytes(c.sizeBytes);
+    szEl.textContent = c.sizeFormatted || formatCleanerBytes(Number(c.sizeBytes || 0));
     const badge = document.createElement('span');
     badge.className = tierBadgeClass(c);
     badge.textContent = c.tierBadge || c.tier || '只读';
@@ -597,7 +745,8 @@ function renderCandidatesList(zones: AiCleanerZoneReport[], activeTab: string): 
     if (c.reason || c.fileCount !== null) {
       const reasonEl = document.createElement('div');
       reasonEl.className = 'eco-cand-reason';
-      const cntTxt = c.fileCount !== null && c.fileCount > 0 ? `[${c.fileCount} 文件] ` : '';
+      const cntNum = Number(c.fileCount || 0);
+      const cntTxt = c.fileCount !== null && cntNum > 0 ? `[${cntNum} 文件] ` : '';
       reasonEl.textContent = `${cntTxt}${c.reason || ''}`;
       row.appendChild(reasonEl);
     }
@@ -620,6 +769,9 @@ function renderCandidatesList(zones: AiCleanerZoneReport[], activeTab: string): 
     wrap.appendChild(row);
   });
 
+  if (selectableCands.length > 0) {
+    updateCandidateSelectionDom();
+  }
   return wrap;
 }
 
@@ -629,20 +781,20 @@ export function renderAiCleanerModal(): void {
   if (!body) return;
 
   if (!isAiCleanerSupportedByGateway()) {
-    if (titleSub) titleSub.textContent = '当前主机网关版本不支持 AI 清理助手联动';
+    if (titleSub) titleSub.textContent = '当前主机网关版本暂不支持内置空间清理';
     body.innerHTML =
-      '<div class="ws-banner error">当前连接的电脑端网关版本不支持 AI 清理助手概览协议。请将电脑端 Stayy 升级至 V2.3+ 后重试。</div>';
+      '<div class="ws-banner error">当前连接的电脑端网关版本暂不支持内置空间清理协议，请升级 Stayy 电脑端后重试。</div>';
     return;
   }
 
   const ov = state.aiCleanerOverview;
   if (!ov) {
     if (state.aiCleanerLoadTimedOut) {
-      if (titleSub) titleSub.textContent = '读取本地 AI 清理助手超时';
+      if (titleSub) titleSub.textContent = '读取内置空间清理状态超时';
       body.innerHTML = '';
       const box = document.createElement('div');
       box.className = 'ws-banner error';
-      box.textContent = '读取本地 AI 清理助手状态超时，请确认电脑端网关已升级至 V2.3+ 或点击重试。';
+      box.textContent = '读取内置空间清理状态超时，请确认网关连接正常后点击重试。';
       const retry = document.createElement('button');
       retry.type = 'button';
       retry.className = 'pill-btn is-primary';
@@ -653,14 +805,14 @@ export function renderAiCleanerModal(): void {
       body.appendChild(box);
       return;
     }
-    if (titleSub) titleSub.textContent = '正在读取本地 AI 清理助手...';
-    body.innerHTML = '<div class="eco-empty">正在读取本机 AI 清理助手专区状态与审计记录...</div>';
+    if (titleSub) titleSub.textContent = '正在读取内置空间清理引擎...';
+    body.innerHTML = '<div class="eco-empty">正在读取内置空间清理专区状态与审计记录...</div>';
     return;
   }
 
   if (titleSub) {
     titleSub.textContent = ov.installed
-      ? `Stayy 原生内置引擎 · v${ov.appVersion || '3.0.0-native'} · 两阶段冻结移入回收站`
+      ? `Stayy 原生内置引擎 · v${ov.appVersion || '3.1.0-native'} · 两阶段冻结移入回收站`
       : '内置空间清理引擎初始化中';
   }
 
@@ -671,13 +823,13 @@ export function renderAiCleanerModal(): void {
   kpiRow.className = 'eco-kpi-grid';
   const latestScan = ov.lastFullScan || Object.values(ov.zoneScans || {})[0] || null;
   const rb = latestScan?.recycleBin;
-  const rbDisplay = rb?.available ? (rb.formatted || formatCleanerBytes(rb.bytes)) : '—';
-  const rbSub = rb?.available && rb.items !== null ? `${rb.items} 项` : '等待体检采样';
+  const rbDisplay = rb?.available ? (rb.formatted || formatCleanerBytes(Number(rb.bytes || 0))) : '—';
+  const rbSub = rb?.available && rb.items !== null ? `${Number(rb.items || 0)} 项` : '等待体检采样';
   kpiRow.innerHTML = `
     <div class="eco-kpi-card">
       <div class="eco-kpi-lbl">累计直接释放</div>
-      <div class="eco-kpi-val green">${escapeHtml(formatCleanerBytes(ov.cumulativeFreedBytes))}</div>
-      <div class="eco-kpi-sub">移入回收站 ${escapeHtml(formatCleanerBytes(ov.cumulativeRecycledBytes))}</div>
+      <div class="eco-kpi-val green">${escapeHtml(formatCleanerBytes(Number(ov.cumulativeFreedBytes || 0)))}</div>
+      <div class="eco-kpi-sub">移入回收站 ${escapeHtml(formatCleanerBytes(Number(ov.cumulativeRecycledBytes || 0)))}</div>
     </div>
     <div class="eco-kpi-card">
       <div class="eco-kpi-lbl">系统回收站</div>
@@ -806,10 +958,14 @@ export function renderAiCleanerModal(): void {
         : plan.mode === 'CustomSelection'
           ? '自定义勾选清理清单'
           : '日常安全清理冻结清单';
+    const remSec = Math.max(0, Math.ceil((Number(plan.expiresAt || 0) - Date.now()) / 1000));
+    const selectedRows = plan.rows.filter((r) => selSet.has(r.id));
+    const hasDirectCleanRow = selectedRows.some((r) => r.recycleMode === 'direct_delete' || r.action === 'DirectClean');
+    const actionDestText = hasDirectCleanRow ? '移入回收站 / 直接安全清理' : '安全移入系统回收站';
     pHdr.innerHTML = `
       <div>
         <div class="eco-plan-title">${escapeHtml(modeLabel)} · ${plan.rows.length} 项 (${escapeHtml(plan.totalFormatted)})</div>
-        <div class="eco-plan-sub">冻结指纹快照仅 ${plan.ttlSec}s 有效，所有已勾选文件将安全移入系统回收站</div>
+        <div class="eco-plan-sub">冻结指纹快照 <span id="aiCleanerPlanCountdown" class="eco-plan-countdown">剩余 ${remSec}s</span> · 所选项目将${actionDestText}</div>
       </div>
       <label class="eco-plan-all">
         <input id="aiCleanerPlanSelectAll" type="checkbox" ${selSet.size === plan.rows.length ? 'checked' : ''} />
@@ -822,6 +978,7 @@ export function renderAiCleanerModal(): void {
         state.aiCleanerPlanSelectedIds = allChk.checked ? plan.rows.map((r) => r.id) : [];
         state.aiCleanerPlanConfirming = false;
         state.aiCleanerLargeConfirmPending = false;
+        state.aiCleanerLargeConfirmPrompt = '';
         renderAiCleanerModal();
       };
     }
@@ -846,9 +1003,12 @@ export function renderAiCleanerModal(): void {
         }
         state.aiCleanerPlanConfirming = false;
         state.aiCleanerLargeConfirmPending = false;
+        state.aiCleanerLargeConfirmPrompt = '';
         renderAiCleanerModal();
       };
 
+      const modeTag =
+        r.recycleMode === 'direct_delete' || r.action === 'DirectClean' ? '直接安全清理' : '移入系统回收站';
       const info = document.createElement('div');
       info.className = 'eco-plan-row-info';
       info.innerHTML = `
@@ -856,7 +1016,7 @@ export function renderAiCleanerModal(): void {
           <span class="eco-cand-title">${escapeHtml(r.title)}</span>
           <span class="eco-cand-size">${escapeHtml(r.sizeFormatted)}</span>
         </div>
-        <div class="eco-cand-sub">${escapeHtml(r.pathLabel)} · ${r.fileCount} 文件 · ${escapeHtml(r.action)}</div>
+        <div class="eco-cand-sub">${escapeHtml(r.pathLabel)} · ${Number(r.fileCount || 0)} 文件 · ${escapeHtml(modeTag)}</div>
       `;
       lbl.appendChild(chk);
       lbl.appendChild(info);
@@ -869,7 +1029,7 @@ export function renderAiCleanerModal(): void {
       warnMsg.className = 'eco-plan-msg';
       warnMsg.style.marginTop = '8px';
       warnMsg.textContent =
-        state.aiCleanerLastApplyResult?.message ||
+        state.aiCleanerLargeConfirmPrompt ||
         `本次选中体积 ${formatCleanerBytes(selectedBytes)} 超过大额安全阈值，请再次确认后移入系统回收站。`;
       planCard.appendChild(warnMsg);
     }
@@ -998,7 +1158,7 @@ export function renderAiCleanerModal(): void {
       const meta = document.createElement('div');
       meta.className = 'eco-zone-meta';
       const statusTxt = z.running
-        ? `● 运行中 (${z.runningProcessCount})`
+        ? `● 运行中 (${Number(z.runningProcessCount || 0)})`
         : z.isReadOnlyZone
           ? '只读雷达'
           : z.detected
@@ -1009,9 +1169,13 @@ export function renderAiCleanerModal(): void {
         zReport.safeOnlineBytes !== null &&
         zReport.recycleCandidateBytes !== null &&
         zReport.offlineCacheBytes !== null
-          ? formatCleanerBytes(zReport.safeOnlineBytes + zReport.recycleCandidateBytes + zReport.offlineCacheBytes)
+          ? formatCleanerBytes(
+              Number(zReport.safeOnlineBytes || 0) +
+                Number(zReport.recycleCandidateBytes || 0) +
+                Number(zReport.offlineCacheBytes || 0)
+            )
           : zReport?.diagnosticBytes !== null && zReport?.diagnosticBytes !== undefined
-            ? `雷达 ${formatCleanerBytes(zReport.diagnosticBytes)}`
+            ? `雷达 ${formatCleanerBytes(Number(zReport.diagnosticBytes || 0))}`
             : '';
       meta.textContent = `${statusTxt}${szSum ? ` · ${szSum}` : ''}`;
 
@@ -1174,7 +1338,7 @@ export function renderAiCleanerModal(): void {
       row.innerHTML = `
         <div style="min-width:0;flex:1">
           <div style="font-size:12.5px;font-weight:600;color:var(--text-pri)">${escapeHtml(h.zoneLabel || h.zone)}</div>
-          <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(h.displayTime || h.timestamp)} · ${h.okCount} 成功 / ${h.skippedCount} 跳过${h.errorCount ? ` / ${h.errorCount} 失败` : ''}</div>
+          <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(h.displayTime || h.timestamp)} · ${Number(h.okCount || 0)} 成功 / ${Number(h.skippedCount || 0)} 跳过${Number(h.errorCount || 0) ? ` / ${Number(h.errorCount || 0)} 失败` : ''}</div>
         </div>
         <div style="font-size:12px;font-weight:600;color:var(--accent-green-text);flex-shrink:0">${escapeHtml(freedTxt)}</div>
       `;

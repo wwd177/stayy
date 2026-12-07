@@ -1,3 +1,4 @@
+import { openLightbox } from '../../media/tickets';
 import { notifyBackgroundEvent, safeWsSend } from '../../net/ws-client';
 import { $, actions, state } from '../../state/store';
 import { closeAiCleanerModal, requestAiCleanerOverview } from './ai-cleaner-ui';
@@ -25,6 +26,99 @@ export function safeHexColor(raw: unknown, fallback = '#6366f1'): string {
 
 let stDetailReqSeq = 0;
 let stPendingPrefillDraft = '';
+let stSubscribedWs: WebSocket | null = null;
+let stAgentTestTimer: ReturnType<typeof setTimeout> | null = null;
+let stSnapshotLoadTimer: ReturnType<typeof setTimeout> | null = null;
+let stPatchRafId: number | null = null;
+const stPendingPatchQueue = new Map<string, SuperTeamsMessage>();
+
+function clearAgentTestTimer(): void {
+  if (stAgentTestTimer) {
+    clearTimeout(stAgentTestTimer);
+    stAgentTestTimer = null;
+  }
+}
+
+function clearSnapshotLoadTimer(): void {
+  if (stSnapshotLoadTimer) {
+    clearTimeout(stSnapshotLoadTimer);
+    stSnapshotLoadTimer = null;
+  }
+}
+
+function clearPendingMsgPatchRaf(): void {
+  if (stPatchRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(stPatchRafId);
+  }
+  stPatchRafId = null;
+  stPendingPatchQueue.clear();
+}
+
+function sendTeamsOrToast(payload: Record<string, unknown>, offlineMsg = '尚未连接电脑端网关'): boolean {
+  if (!safeWsSend(payload)) {
+    showToast(offlineMsg);
+    return false;
+  }
+  return true;
+}
+
+export function syncSuperTeamsSubscription(): void {
+  const modalOpen = Boolean($('superTeamsModal')?.classList.contains('show'));
+  const drawerTeamsOpen = Boolean($('sidebarDrawer')?.classList.contains('show') && state.drawerMode === 'teams');
+  const shouldSubscribe = (modalOpen || drawerTeamsOpen) && isSuperTeamsSupportedByGateway();
+  const ws = state.ws;
+  if (shouldSubscribe) {
+    if (ws && ws.readyState === 1 && stSubscribedWs !== ws) {
+      if (safeWsSend({ type: 'st_subscribe' })) {
+        stSubscribedWs = ws;
+      }
+    }
+  } else {
+    if (stSubscribedWs !== null) {
+      safeWsSend({ type: 'st_unsubscribe' });
+      stSubscribedWs = null;
+    }
+  }
+}
+
+function persistActiveTeamDraftFromDom(): void {
+  const ta = $('stMsgInput') as HTMLTextAreaElement | null;
+  const cid = state.superTeamsActiveChat?.id || state.superTeamsActiveChatId || '';
+  if (ta && cid) {
+    state.superTeamsDrafts[cid] = ta.value;
+  }
+}
+
+function updateSuperTeamsConnBadge(stState: SuperTeamsStatePayload | null): void {
+  const statusPill = $('stConnBadge');
+  if (!statusPill) return;
+  if (!isSuperTeamsSupportedByGateway()) {
+    statusPill.className = 'eco-status-pill err';
+    statusPill.textContent = '网关版本过旧';
+    return;
+  }
+  if (!stState) {
+    statusPill.className = state.superTeamsLoadTimedOut ? 'eco-status-pill offline' : 'eco-status-pill';
+    statusPill.textContent = state.superTeamsLoadTimedOut ? '加载超时' : '就绪中...';
+    return;
+  }
+  if (stState.online && (stState.native || stState.embedded)) {
+    statusPill.className = 'eco-status-pill online';
+    statusPill.textContent = '原生内置 · 在线';
+  } else if (stState.online) {
+    statusPill.className = 'eco-status-pill online';
+    statusPill.textContent = '实时在线';
+  } else if (stState.error_code === 'bridge_auth_failed') {
+    statusPill.className = 'eco-status-pill err';
+    statusPill.textContent = '鉴权异常';
+  } else if (stState.configured === false) {
+    statusPill.className = 'eco-status-pill';
+    statusPill.textContent = '未配置';
+  } else {
+    statusPill.className = 'eco-status-pill offline';
+    statusPill.textContent = '只读模式';
+  }
+}
 
 const GROUP_MODE_LABELS: Record<string, string> = {
   dual_core: '双核红队',
@@ -89,7 +183,7 @@ export function openSuperTeamsModal(): void {
     renderSuperTeamsModal();
     return;
   }
-  safeWsSend({ type: 'st_subscribe' });
+  syncSuperTeamsSubscription();
   requestSuperTeamsState();
   requestSuperTeamsWorkspaces();
   renderSuperTeamsModal();
@@ -150,7 +244,11 @@ export function handleSuperTeamsEscape(): boolean {
 }
 
 export function closeSuperTeamsModal(): void {
+  persistActiveTeamDraftFromDom();
   clearSuperTeamsLoadTimer();
+  clearAgentTestTimer();
+  clearSnapshotLoadTimer();
+  clearPendingMsgPatchRaf();
   state.superTeamsLoadTimedOut = false;
   state.superTeamsActiveSubModal = '';
   state.superTeamsEditingAgentId = '';
@@ -164,12 +262,14 @@ export function closeSuperTeamsModal(): void {
   stPendingPrefillDraft = '';
   snapshotRevertFeedback = '';
   $('superTeamsModal')?.classList.remove('show');
-  safeWsSend({ type: 'st_unsubscribe' });
+  syncSuperTeamsSubscription();
 }
 
 function selectSuperTeamsChat(chatId: string): void {
   if (!chatId) return;
+  persistActiveTeamDraftFromDom();
   if (state.superTeamsActiveChatId !== chatId) {
+    clearPendingMsgPatchRaf();
     state.superTeamsActiveChatId = chatId;
     state.superTeamsActiveChat = null;
     state.superTeamsPinboardDraft = null;
@@ -286,13 +386,14 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
       state.superTeamsActiveSubModal === 'edit_chat' ||
       state.superTeamsActiveSubModal === 'agent_form';
     if (isModalOpen && !editingFormOpen) renderSuperTeamsModal();
+    else if (isModalOpen) updateSuperTeamsConnBadge(st);
     return;
   }
 
   if (mtype === 'st_chat_detail') {
     if (!data.ok || !data.chat) {
       if (data.error_code === 'bridge_auth_failed') {
-        showToast(String(data.message || 'Super Teams 桥接鉴权失败'), 3600);
+        showToast(String(data.message || '团队群聊引擎鉴权失败'), 3600);
       }
       return;
     }
@@ -400,6 +501,9 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
       if (cid) requestSuperTeamsChatDetail(cid);
       showToast('已删除消息');
     }
+    if (state.drawerMode === 'teams') {
+      actions.renderConvList();
+    }
     if (isModalOpen) renderSuperTeamsModal();
     return;
   }
@@ -409,6 +513,7 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
     const aid = String(data.agent_id || data.agentId || '');
     state.superTeamsPendingConfirmAction = '';
     if (action === 'test') {
+      clearAgentTestTimer();
       state.superTeamsTestingAgentId = '';
       state.superTeamsAgentTestResult = {
         agentId: aid,
@@ -443,6 +548,7 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
   }
 
   if (mtype === 'st_snapshot_diff_result') {
+    clearSnapshotLoadTimer();
     state.superTeamsSnapshotLoading = false;
     snapshotRevertFeedback = '';
     if (!data.ok || !data.snapshot) {
@@ -484,7 +590,7 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
     const evChatId = String(payload.chatId || '');
 
     if (evName === 'state_changed') {
-      if (isModalOpen) {
+      if (isModalOpen || state.drawerMode === 'teams') {
         requestSuperTeamsState();
       }
       return;
@@ -512,6 +618,7 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
         const chatTitle = sum?.name || state.superTeamsActiveChat?.name || '协作群聊';
         notifyBackgroundEvent('Super Teams · Stayy', `「${chatTitle}」多智能体讨论已完成，点击查看结论`, 'stayy-super-teams');
       }
+      if (state.drawerMode === 'teams') actions.renderConvList();
       if (isModalOpen) updateSuperTeamsDynamicControls();
       return;
     }
@@ -531,20 +638,21 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
       if (!newMsg) return;
       const sum = state.superTeamsState?.chats?.find((c) => c.id === evChatId);
       if (sum) {
-        sum.messageCount = (sum.messageCount || 0) + 1;
+        sum.messageCount = Number(sum.messageCount || 0) + 1;
         sum.lastPreview = String(newMsg.content || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-        sum.updatedAt = newMsg.timestamp || Date.now();
+        sum.updatedAt = Number(newMsg.timestamp || Date.now());
       }
       if (state.superTeamsActiveChat && state.superTeamsActiveChat.id === evChatId) {
         const list = state.superTeamsActiveChat.messages || [];
         if (!list.some((m) => m.id === newMsg.id)) {
           list.push(newMsg);
-          state.superTeamsActiveChat.totalMessages = (state.superTeamsActiveChat.totalMessages || list.length) + 1;
+          state.superTeamsActiveChat.totalMessages = Number(state.superTeamsActiveChat.totalMessages || list.length) + 1;
           if (isModalOpen && state.superTeamsActiveTab === 'chat') {
             appendSingleMessageNode(newMsg, evChatId);
           }
         }
       }
+      if (state.drawerMode === 'teams') actions.renderConvList();
       return;
     }
 
@@ -556,7 +664,7 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
         if (target) {
           Object.assign(target, patch);
           if (isModalOpen && state.superTeamsActiveTab === 'chat') {
-            patchSingleMessageNodeOrRender(msgId, target);
+            scheduleMessagePatch(msgId, target);
           }
         }
       }
@@ -566,15 +674,15 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
   }
 
   if (mtype === 'st_resync_required') {
-    if (isModalOpen) {
+    if (isModalOpen || state.drawerMode === 'teams') {
       requestSuperTeamsState();
-      if (state.superTeamsActiveChatId) requestSuperTeamsChatDetail(state.superTeamsActiveChatId);
+      if (isModalOpen && state.superTeamsActiveChatId) requestSuperTeamsChatDetail(state.superTeamsActiveChatId);
     }
     return;
   }
 
   if (mtype === 'st_error') {
-    showToast(String(data.message || 'Super Teams 实时连接异常'), 3200);
+    showToast(String(data.message || '团队群聊实时连接异常'), 3200);
     return;
   }
 
@@ -646,14 +754,11 @@ export function handleSuperTeamsMessage(data: Record<string, unknown>): void {
   }
 
   if (mtype === 'st_wake_result') {
-    showToast(String(data.message || (data.ok ? 'Super Teams 已唤醒' : '唤醒失败')), 3000);
+    showToast(String(data.message || (data.ok ? '内置团队群聊引擎已就绪' : '引擎唤醒失败')), 3000);
     if (data.state && typeof data.state === 'object') {
       state.superTeamsState = data.state as SuperTeamsStatePayload;
+      if (state.drawerMode === 'teams') actions.renderConvList();
       if (isModalOpen) renderSuperTeamsModal();
-    }
-    if (data.ok && !data.background) {
-      actions.openDesktopModal();
-      actions.setDeskControlMode('loupe');
     }
   }
 }
@@ -668,7 +773,8 @@ function buildMessageCardHtml(m: SuperTeamsMessage): string {
   const avatarTxt = escapeHtml((m.avatarText || m.senderName || 'AI').slice(0, 2));
   const roTag = m.readOnlyUsed ? '<span class="st-msg-tag">只读</span>' : '';
   const streamTag = m.streaming ? '<span class="st-msg-tag live">● 输出中</span>' : '';
-  const durTag = !m.streaming && m.durationMs ? `<span class="st-msg-time">${(m.durationMs / 1000).toFixed(1)}s</span>` : '';
+  const durMs = Number(m.durationMs || 0);
+  const durTag = !m.streaming && durMs > 0 ? `<span class="st-msg-time">${(durMs / 1000).toFixed(1)}s</span>` : '';
   const timeTxt = formatClock(m.timestamp);
 
   let thoughtHtml = '';
@@ -699,7 +805,7 @@ function buildMessageCardHtml(m: SuperTeamsMessage): string {
     const diffBtnHtml = fc.snapshotId
       ? `<button type="button" class="git-act-btn st-fc-diff-btn" data-snapshot-id="${escapeHtml(fc.snapshotId)}">查看 Diff</button>`
       : '';
-    fcHtml = `<div class="st-fc-bar"><span>${fc.files.length} 个文件变更 (+${fc.totalAdded}/-${fc.totalRemoved})${revTxt}</span>${diffBtnHtml}</div>`;
+    fcHtml = `<div class="st-fc-bar"><span>${fc.files.length} 个文件变更 (+${Number(fc.totalAdded || 0)}/-${Number(fc.totalRemoved || 0)})${revTxt}</span>${diffBtnHtml}</div>`;
   }
 
   const delActionKey = `del_msg:${m.id}`;
@@ -738,7 +844,7 @@ function sendSummaryToMainChat(label: string, content: string): void {
   const clean = String(content || '').trim();
   if (!clean) return;
   const snippet = clean.length > 1200 ? clean.slice(0, 1200) + '…' : clean;
-  const quoted = `[来自 Super Teams · ${label}]\n${snippet}\n\n请基于以上团队讨论结论继续推进：`;
+  const quoted = `[来自团队群聊 · ${label}]\n${snippet}\n\n请基于以上团队讨论结论继续推进：`;
   const msgInput = $('msgInput') as HTMLTextAreaElement | null;
   const sk = state.activeSlot || 'default-chat';
   state.slotDrafts[sk] = quoted;
@@ -772,12 +878,20 @@ function wireMessageCardActions(container: HTMLElement, chatId: string): void {
       state.superTeamsRevertConfirming = false;
       snapshotRevertFeedback = '';
       state.superTeamsActiveSubModal = 'snapshot_diff';
-      if (!safeWsSend({ type: 'st_snapshot_diff', chat_id: chatId, snapshot_id: sid })) {
+      if (!sendTeamsOrToast({ type: 'st_snapshot_diff', chat_id: chatId, snapshot_id: sid })) {
         state.superTeamsSnapshotLoading = false;
         state.superTeamsActiveSubModal = '';
-        showToast('尚未连接电脑端网关');
         return;
       }
+      clearSnapshotLoadTimer();
+      stSnapshotLoadTimer = setTimeout(() => {
+        stSnapshotLoadTimer = null;
+        if (state.superTeamsSnapshotLoading) {
+          state.superTeamsSnapshotLoading = false;
+          showToast('读取代码快照超时，请重试', 3200);
+          if ($('superTeamsModal')?.classList.contains('show')) renderSuperTeamsModal();
+        }
+      }, 25000);
       renderSuperTeamsModal();
     };
   }
@@ -794,7 +908,7 @@ function wireMessageCardActions(container: HTMLElement, chatId: string): void {
     const mid = delConfirm.dataset.msgId;
     delConfirm.onclick = () => {
       state.superTeamsPendingConfirmAction = '';
-      safeWsSend({ type: 'st_message_delete', chat_id: chatId, message_id: mid });
+      sendTeamsOrToast({ type: 'st_message_delete', chat_id: chatId, message_id: mid });
     };
   }
   const delCancel = container.querySelector('.st-msg-del-cancel') as HTMLButtonElement | null;
@@ -806,6 +920,41 @@ function wireMessageCardActions(container: HTMLElement, chatId: string): void {
   }
 }
 
+function hasSelectionInside(el: HTMLElement): boolean {
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString()) return false;
+    return Boolean(
+      (sel.anchorNode && el.contains(sel.anchorNode)) || (sel.focusNode && el.contains(sel.focusNode))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function scheduleMessagePatch(msgId: string, msg: SuperTeamsMessage): void {
+  // 流式结束终帧立即同步落地 DOM，仅对高频 streaming 中间帧执行 rAF 合并节流
+  if (!msg.streaming) {
+    stPendingPatchQueue.delete(msgId);
+    patchSingleMessageNodeOrRender(msgId, msg);
+    return;
+  }
+  stPendingPatchQueue.set(msgId, msg);
+  if (typeof requestAnimationFrame !== 'function') {
+    const batch = Array.from(stPendingPatchQueue.entries());
+    stPendingPatchQueue.clear();
+    batch.forEach(([id, m]) => patchSingleMessageNodeOrRender(id, m));
+    return;
+  }
+  if (stPatchRafId !== null) return;
+  stPatchRafId = requestAnimationFrame(() => {
+    stPatchRafId = null;
+    const batch = Array.from(stPendingPatchQueue.entries());
+    stPendingPatchQueue.clear();
+    batch.forEach(([id, m]) => patchSingleMessageNodeOrRender(id, m));
+  });
+}
+
 function patchSingleMessageNodeOrRender(msgId: string, msg: SuperTeamsMessage): void {
   const listEl = $('stMsgList');
   const chatId = state.superTeamsActiveChat?.id || '';
@@ -814,6 +963,9 @@ function patchSingleMessageNodeOrRender(msgId: string, msg: SuperTeamsMessage): 
   const existing = listEl.querySelector(`[data-st-msgid="${CSS.escape(msgId)}"]`) as HTMLElement | null;
   if (!existing) {
     renderMessagesListOnly(nearBottom);
+    return;
+  }
+  if (msg.streaming && hasSelectionInside(existing)) {
     return;
   }
   const openThoughts = Array.from(existing.querySelectorAll('details.st-thought-box')).some((d) =>
@@ -863,7 +1015,16 @@ function renderPipelineBarOnly(): void {
   bar.style.display = 'flex';
   const chips = pl.stages
     .map((s) => {
-      const cls = s.status === 'active' ? 'active' : s.status === 'done' ? 'done' : s.status === 'error' ? 'err' : '';
+      const cls =
+        s.status === 'active' || s.status === 'running'
+          ? 'active'
+          : s.status === 'done'
+            ? 'done'
+            : s.status === 'error'
+              ? 'err'
+              : s.status === 'aborted'
+                ? 'aborted'
+                : '';
       return `<span class="st-pl-chip ${cls}"><span class="st-pl-dot" style="background:${safeHexColor(s.avatarBg)}"></span><span>${escapeHtml(s.name)}</span><span class="st-pl-role">${escapeHtml(s.roleLabel)}</span></span>`;
     })
     .join('');
@@ -879,14 +1040,15 @@ function renderMessagesListOnly(scrollToEnd = false): void {
 
   listEl.innerHTML = '';
   if (!chat) {
-    listEl.innerHTML = '<div class="eco-empty">请选择或等待加载 Super Teams 会话...</div>';
+    listEl.innerHTML = '<div class="eco-empty">请选择或等待加载团队群聊会话...</div>';
     return;
   }
   if (chat.hasMore && chat.oldestMessageId) {
     const olderBtn = document.createElement('button');
     olderBtn.type = 'button';
     olderBtn.className = 'pill-btn st-load-older-btn';
-    olderBtn.textContent = `加载更早讨论 (${chat.totalMessages - (chat.messages || []).length} 条)`;
+    const remOlder = Math.max(0, Number(chat.totalMessages || 0) - (chat.messages || []).length);
+    olderBtn.textContent = `加载更早讨论 (${remOlder} 条)`;
     olderBtn.onclick = () => requestSuperTeamsChatDetail(chat.id, chat.oldestMessageId);
     listEl.appendChild(olderBtn);
   }
@@ -933,10 +1095,10 @@ function updateSuperTeamsDynamicControls(): void {
   }
   if (inp) {
     inp.placeholder = !online
-      ? 'Super Teams 本地引擎离线（仅只读浏览）...'
+      ? '内置团队群聊引擎暂离线（仅只读浏览）...'
       : busy && chat?.type === 'group'
         ? '输入中途插话引导多 Agent（实时注入当前讨论队列）...'
-        : '向 Super Teams 发送消息（支持 @成员名 点名）...';
+        : '向团队群聊发送消息（支持 @成员名 点名）...';
   }
   const quickRow = $('stQuickRow');
   if (quickRow) {
@@ -964,7 +1126,7 @@ function sendSuperTeamsMessage(opts: { extraRoundOnly?: boolean; summarizeOnly?:
   const stState = state.superTeamsState;
   const chat = state.superTeamsActiveChat;
   if (!stState?.online || !chat) {
-    showToast('Super Teams 引擎当前未在线');
+    showToast('内置团队群聊引擎当前未在线');
     return;
   }
   if (state.superTeamsSending) {
@@ -1005,6 +1167,7 @@ function sendSuperTeamsMessage(opts: { extraRoundOnly?: boolean; summarizeOnly?:
   }
   if (!opts.extraRoundOnly && !opts.summarizeOnly && inp) {
     inp.value = '';
+    state.superTeamsDrafts[chat.id] = '';
   }
 }
 
@@ -1125,7 +1288,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
         const workspaceId = (dBody.querySelector('#stCreateChatWs') as HTMLSelectElement | null)?.value || '';
         const announcement = (dBody.querySelector('#stCreateChatAnn') as HTMLTextAreaElement | null)?.value || '';
         const readOnly = Boolean((dBody.querySelector('#stCreateChatRo') as HTMLInputElement | null)?.checked);
-        safeWsSend({
+        sendTeamsOrToast({
           type: 'st_chat_create',
           name,
           member_ids: memberIds,
@@ -1263,7 +1426,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
         patch.reviewerAgentId = (dBody.querySelector('#stEditChatRev') as HTMLSelectElement | null)?.value || '';
         patch.announcement = (dBody.querySelector('#stEditChatAnn') as HTMLTextAreaElement | null)?.value || '';
       }
-      safeWsSend({ type: 'st_chat_update', chat_id: activeChat.id, patch });
+      sendTeamsOrToast({ type: 'st_chat_update', chat_id: activeChat.id, patch });
     });
 
     (dBody.querySelector('#stClearChatBtn') as HTMLButtonElement | null)?.addEventListener('click', () => {
@@ -1272,7 +1435,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
     });
     (dBody.querySelector('#stConfirmClearChatBtn') as HTMLButtonElement | null)?.addEventListener('click', () => {
       state.superTeamsPendingConfirmAction = '';
-      safeWsSend({ type: 'st_chat_clear', chat_id: activeChat.id });
+      sendTeamsOrToast({ type: 'st_chat_clear', chat_id: activeChat.id });
     });
     (dBody.querySelector('#stDeleteChatBtn') as HTMLButtonElement | null)?.addEventListener('click', () => {
       state.superTeamsPendingConfirmAction = 'delete_chat';
@@ -1280,7 +1443,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
     });
     (dBody.querySelector('#stConfirmDeleteChatBtn') as HTMLButtonElement | null)?.addEventListener('click', () => {
       state.superTeamsPendingConfirmAction = '';
-      safeWsSend({ type: 'st_chat_delete', chat_id: activeChat.id });
+      sendTeamsOrToast({ type: 'st_chat_delete', chat_id: activeChat.id });
     });
     (dBody.querySelector('#stCancelActionBtn') as HTMLButtonElement | null)?.addEventListener('click', () => {
       state.superTeamsPendingConfirmAction = '';
@@ -1292,6 +1455,8 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
       : null;
     const effAdapter = editing ? editing.adapter : 'openai_api';
     const isApi = effAdapter === 'openai_api' || effAdapter === 'gemini_api';
+    const editingHasOwnKey = Boolean(editing && (editing.hasOwnApiKey ?? (!editing.sharedFromStayy && editing.hasApiKey)));
+    const editingPureShared = Boolean(editing && editing.sharedFromStayy && !editingHasOwnKey);
     const effortHtml = EFFORT_OPTIONS.map(
       (e) =>
         `<option value="${e.id}"${e.id === (editing?.thinkingEffort || 'auto') ? ' selected' : ''}>${escapeHtml(e.label)}</option>`
@@ -1335,10 +1500,10 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
         </div>
         <div class="st-form-field">
           <label for="stAgentFormApiKey">API Key（只写经 Win32 DPAPI+AES256-GCM 加密保存，绝不回显）</label>
-          <input id="stAgentFormApiKey" class="token-input" type="password" autocomplete="new-password" maxlength="512" placeholder="${editing?.hasApiKey ? '已安全托管旧密钥；留空保持不变，输入则覆盖' : 'sk-...'}" />
+          <input id="stAgentFormApiKey" class="token-input" type="password" autocomplete="new-password" maxlength="512" placeholder="${editingHasOwnKey ? '已安全托管独立密钥；留空保持不变，输入则覆盖' : editingPureShared ? '当前共享宿主密钥；留空继续共享，输入则覆盖为独立密文' : 'sk-...'}" />
         </div>
         ${
-          editing?.hasApiKey
+          editingHasOwnKey
             ? `<label class="st-check-chip"><input id="stAgentFormClearKey" type="checkbox" /><span>清除当前已托管的 API Key</span></label>`
             : ''
         }
@@ -1385,7 +1550,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
         if (clearKeyEl?.checked) agentPayload.clearApiKey = true;
         else if (apiKeyEl && apiKeyEl.value.trim()) agentPayload.apiKey = apiKeyEl.value.trim();
       }
-      safeWsSend({ type: 'st_agent_upsert', agent: agentPayload });
+      sendTeamsOrToast({ type: 'st_agent_upsert', agent: agentPayload });
     });
   } else if (mode === 'snapshot_diff') {
     if (state.superTeamsSnapshotLoading) {
@@ -1397,7 +1562,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
       const sumBanner = document.createElement('div');
       sumBanner.className = 'ws-banner';
       const statusText = diff.reverted ? '已全部回滚' : diff.partiallyReverted ? '部分已回滚' : '可安全审阅';
-      sumBanner.innerHTML = `<span class="eco-inline-meta">${svgIcon('code', 13)}<span>共 ${(diff.files || []).length} 个文件 (+${diff.totalAdded} / -${diff.totalRemoved})</span></span><span>${escapeHtml(statusText)}</span>`;
+      sumBanner.innerHTML = `<span class="eco-inline-meta">${svgIcon('code', 13)}<span>共 ${(diff.files || []).length} 个文件 (+${Number(diff.totalAdded || 0)} / -${Number(diff.totalRemoved || 0)})</span></span><span>${escapeHtml(statusText)}</span>`;
       dBody.appendChild(sumBanner);
 
       if (snapshotRevertFeedback) {
@@ -1414,7 +1579,7 @@ function renderSubModalDrawer(stState: SuperTeamsStatePayload, activeChat: Super
         card.innerHTML = `
           <div class="st-diff-file-hdr">
             <span>${escapeHtml(f.relPath)}</span>
-            <span class="eco-status-pill">${escapeHtml(tagTxt)} (+${f.added}/-${f.removed})</span>
+            <span class="eco-status-pill">${escapeHtml(tagTxt)} (+${Number(f.added || 0)}/-${Number(f.removed || 0)})</span>
           </div>
           <pre class="st-diff-pre">${formatSnapshotDiffHtml(f.diffText || '(无文本差异展示)')}</pre>
         `;
@@ -1520,11 +1685,21 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
 
     const badges = document.createElement('div');
     badges.className = 'st-member-badges';
+    const hasOwnKey = Boolean(ag.hasOwnApiKey ?? (!ag.sharedFromStayy && ag.hasApiKey));
+    const keyBadgeHtml = ag.isApiAdapter
+      ? hasOwnKey
+        ? `<span class="st-msg-tag eco-inline-meta">${svgIcon('key', 11)}<span>Key 已托管</span></span>`
+        : ag.sharedFromStayy && ag.hasApiKey
+          ? `<span class="st-msg-tag st-shared-badge eco-inline-meta">${svgIcon('key', 11)}<span>共享主机密钥</span></span>`
+          : ag.ready
+            ? '<span class="st-msg-tag">免密就绪</span>'
+            : '<span class="st-msg-tag">未设 Key</span>'
+      : '';
     badges.innerHTML = `
       <span class="st-msg-tag">${ag.isBuiltin ? '内置' : '自定义'} · ${escapeHtml(ag.adapter)}</span>
       ${ag.sharedFromStayy ? `<span class="st-msg-tag st-shared-badge">共享配置</span>` : ''}
       ${ag.model ? `<span class="st-msg-tag">${escapeHtml(ag.model)}</span>` : ''}
-      ${ag.isApiAdapter ? `<span class="st-msg-tag eco-inline-meta">${ag.hasApiKey ? `${svgIcon('key', 11)}<span>Key 已托管</span>` : '未设 Key'}</span>` : ''}
+      ${keyBadgeHtml}
       ${ag.baseUrl ? `<span class="st-msg-tag">${escapeHtml(ag.baseUrl)}</span>` : ''}
     `;
     card.appendChild(badges);
@@ -1538,7 +1713,7 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
     toggleBtn.disabled = !online;
     toggleBtn.textContent = ag.enabled ? '停用' : '启用';
     toggleBtn.onclick = () => {
-      safeWsSend({ type: 'st_agent_upsert', agent: { id: ag.id, enabled: !ag.enabled } });
+      sendTeamsOrToast({ type: 'st_agent_upsert', agent: { id: ag.id, enabled: !ag.enabled } });
     };
     acts.appendChild(toggleBtn);
 
@@ -1563,11 +1738,19 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
       testBtn.onclick = () => {
         state.superTeamsTestingAgentId = ag.id;
         state.superTeamsAgentTestResult = null;
-        if (!safeWsSend({ type: 'st_agent_test', agent_id: ag.id })) {
+        if (!sendTeamsOrToast({ type: 'st_agent_test', agent_id: ag.id })) {
           state.superTeamsTestingAgentId = '';
-          showToast('尚未连接电脑端网关');
           return;
         }
+        clearAgentTestTimer();
+        stAgentTestTimer = setTimeout(() => {
+          stAgentTestTimer = null;
+          if (state.superTeamsTestingAgentId === ag.id) {
+            state.superTeamsTestingAgentId = '';
+            showToast('成员连通测试超时（25s），请稍后重试', 3200);
+            if ($('superTeamsModal')?.classList.contains('show')) renderSuperTeamsModal();
+          }
+        }, 25000);
         renderSuperTeamsModal();
       };
       acts.appendChild(testBtn);
@@ -1583,7 +1766,7 @@ function renderMembersTab(bodyEl: HTMLElement, stState: SuperTeamsStatePayload):
         cDel.textContent = '确认删除';
         cDel.onclick = () => {
           state.superTeamsPendingConfirmAction = '';
-          safeWsSend({ type: 'st_agent_delete', agent_id: ag.id });
+          sendTeamsOrToast({ type: 'st_agent_delete', agent_id: ag.id });
         };
         const cancelDel = document.createElement('button');
         cancelDel.type = 'button';
@@ -1632,10 +1815,7 @@ export function renderSuperTeamsModal(): void {
   if (!body) return;
 
   if (!isSuperTeamsSupportedByGateway()) {
-    if (statusPill) {
-      statusPill.className = 'eco-status-pill err';
-      statusPill.textContent = '网关版本过旧';
-    }
+    updateSuperTeamsConnBadge(null);
     body.innerHTML =
       '<div class="ws-banner error">当前连接的电脑端网关版本不支持团队群聊协议。请升级 Stayy 电脑端后重试。</div>';
     return;
@@ -1643,11 +1823,8 @@ export function renderSuperTeamsModal(): void {
 
   const stState = state.superTeamsState;
   if (!stState) {
+    updateSuperTeamsConnBadge(null);
     if (state.superTeamsLoadTimedOut) {
-      if (statusPill) {
-        statusPill.className = 'eco-status-pill offline';
-        statusPill.textContent = '加载超时';
-      }
       body.innerHTML = '';
       const box = document.createElement('div');
       box.className = 'ws-banner error';
@@ -1662,32 +1839,11 @@ export function renderSuperTeamsModal(): void {
       body.appendChild(box);
       return;
     }
-    if (statusPill) {
-      statusPill.className = 'eco-status-pill';
-      statusPill.textContent = '就绪中...';
-    }
     body.innerHTML = '<div class="eco-empty">正在加载 Stayy 内置团队群聊工作台...</div>';
     return;
   }
 
-  if (statusPill) {
-    if (stState.online && (stState.native || stState.embedded)) {
-      statusPill.className = 'eco-status-pill online';
-      statusPill.textContent = '原生内置 · 在线';
-    } else if (stState.online) {
-      statusPill.className = 'eco-status-pill online';
-      statusPill.textContent = '实时在线';
-    } else if (stState.error_code === 'bridge_auth_failed') {
-      statusPill.className = 'eco-status-pill err';
-      statusPill.textContent = '鉴权异常';
-    } else if (stState.configured === false) {
-      statusPill.className = 'eco-status-pill';
-      statusPill.textContent = '未配置';
-    } else {
-      statusPill.className = 'eco-status-pill offline';
-      statusPill.textContent = '只读模式';
-    }
-  }
+  updateSuperTeamsConnBadge(stState);
 
   if (!stState.ok) {
     body.innerHTML = '';
@@ -1702,8 +1858,9 @@ export function renderSuperTeamsModal(): void {
       bootBtn.style.marginTop = '10px';
       bootBtn.textContent = '重新就绪引擎';
       bootBtn.onclick = () => {
-        safeWsSend({ type: 'st_wake', background: true });
-        showToast('正在初始化 Stayy 内置团队群聊引擎...');
+        if (sendTeamsOrToast({ type: 'st_wake', background: true })) {
+          showToast('正在初始化 Stayy 内置团队群聊引擎...');
+        }
       };
       errBox.appendChild(bootBtn);
     }
@@ -1711,9 +1868,13 @@ export function renderSuperTeamsModal(): void {
     return;
   }
 
-  // Preserve active input drafts, scroll position & focus when re-rendering shell
-  // Defer consuming stPendingPrefillDraft until #stMsgInput is actually rendered below
-  const prevInputVal = stPendingPrefillDraft || (($('stMsgInput') as HTMLTextAreaElement | null)?.value) || '';
+  // Preserve active input drafts per chat id, scroll position & focus when re-rendering shell
+  persistActiveTeamDraftFromDom();
+  const activeChatIdForDraft = state.superTeamsActiveChat?.id || state.superTeamsActiveChatId || '';
+  const prevInputVal =
+    stPendingPrefillDraft ||
+    (activeChatIdForDraft ? state.superTeamsDrafts[activeChatIdForDraft] || '' : '') ||
+    '';
   const prevWasFocused = document.activeElement?.id === 'stMsgInput';
   const prevTaskInputVal = (($('stNewTaskInput') as HTMLInputElement | null)?.value) || '';
   const prevTaskFocused = document.activeElement?.id === 'stNewTaskInput';
@@ -1740,8 +1901,9 @@ export function renderSuperTeamsModal(): void {
     bootBtn.className = 'git-act-btn';
     bootBtn.textContent = '↻ 启动内置引擎';
     bootBtn.onclick = () => {
-      safeWsSend({ type: 'st_wake', background: true });
-      showToast('正在启动 Super Teams 内置本地引擎...');
+      if (sendTeamsOrToast({ type: 'st_wake', background: true })) {
+        showToast('正在启动内置团队群聊引擎...');
+      }
     };
     offBar.appendChild(bootBtn);
     body.appendChild(offBar);
@@ -1864,6 +2026,7 @@ export function renderSuperTeamsModal(): void {
     b.className = 'pill-btn' + (state.superTeamsActiveTab === tb.id ? ' is-active' : '');
     b.textContent = tb.label;
     b.onclick = () => {
+      persistActiveTeamDraftFromDom();
       state.superTeamsActiveTab = tb.id;
       renderSuperTeamsModal();
     };
@@ -1959,7 +2122,13 @@ export function renderSuperTeamsModal(): void {
     ta.className = 'token-input st-msg-input';
     ta.rows = 2;
     ta.value = prevInputVal;
-    if (stPendingPrefillDraft) stPendingPrefillDraft = '';
+    if (stPendingPrefillDraft) {
+      state.superTeamsDrafts[activeChat.id] = prevInputVal;
+      stPendingPrefillDraft = '';
+    }
+    ta.addEventListener('input', () => {
+      state.superTeamsDrafts[activeChat.id] = ta.value;
+    });
     ta.addEventListener('keydown', (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       const isDesktopWide = typeof window !== 'undefined' && window.innerWidth > 700;
@@ -1983,7 +2152,7 @@ export function renderSuperTeamsModal(): void {
     stopBtn.className = 'pill-btn danger eco-icon-btn';
     stopBtn.innerHTML = `${svgIcon('stop', 12)}<span>停止</span>`;
     stopBtn.onclick = () => {
-      safeWsSend({
+      sendTeamsOrToast({
         type: 'st_stop',
         chat_id: activeChat.id,
         run_token: activeChat.activeRunToken || '',
@@ -2094,7 +2263,7 @@ export function renderSuperTeamsModal(): void {
     saveBtn.disabled = !online;
     saveBtn.textContent = '保存黑板';
     saveBtn.onclick = () => {
-      safeWsSend({
+      sendTeamsOrToast({
         type: 'st_pinboard_save',
         chat_id: activeChat.id,
         content: ta.value,
@@ -2107,8 +2276,9 @@ export function renderSuperTeamsModal(): void {
     refBtn.disabled = !online || Boolean(activeChat.busy);
     refBtn.textContent = 'AI 提炼最新黑板';
     refBtn.onclick = () => {
-      safeWsSend({ type: 'st_pinboard_refresh', chat_id: activeChat.id });
-      showToast('已请主持人 AI 只读提炼共享黑板...');
+      if (sendTeamsOrToast({ type: 'st_pinboard_refresh', chat_id: activeChat.id })) {
+        showToast('已请主持人 AI 只读提炼共享黑板...');
+      }
     };
     acts.appendChild(saveBtn);
     acts.appendChild(refBtn);
@@ -2172,14 +2342,15 @@ export function renderSuperTeamsModal(): void {
       extBtn.disabled = Boolean(activeChat.busy);
       extBtn.textContent = 'AI 提炼待办';
       extBtn.onclick = () => {
-        safeWsSend({ type: 'st_task_extract', chat_id: activeChat.id });
-        showToast('正在从讨论流只读提炼协同待办...');
+        if (sendTeamsOrToast({ type: 'st_task_extract', chat_id: activeChat.id })) {
+          showToast('正在从讨论流只读提炼协同待办...');
+        }
       };
       const clrBtn = document.createElement('button');
       clrBtn.type = 'button';
       clrBtn.className = 'pill-btn';
       clrBtn.textContent = '清理已完成';
-      clrBtn.onclick = () => safeWsSend({ type: 'st_task_clear_done', chat_id: activeChat.id });
+      clrBtn.onclick = () => sendTeamsOrToast({ type: 'st_task_clear_done', chat_id: activeChat.id });
       toolBar.appendChild(extBtn);
       toolBar.appendChild(clrBtn);
       tBox.appendChild(toolBar);
@@ -2209,7 +2380,7 @@ export function renderSuperTeamsModal(): void {
         stBtn.disabled = !online;
         stBtn.textContent = badgeTxt;
         stBtn.onclick = () =>
-          safeWsSend({
+          sendTeamsOrToast({
             type: 'st_task_upsert',
             chat_id: activeChat.id,
             task: { id: tk.id, status: nextStatus },
@@ -2220,7 +2391,7 @@ export function renderSuperTeamsModal(): void {
           delBtn.type = 'button';
           delBtn.className = 'git-act-btn';
           delBtn.textContent = '×';
-          delBtn.onclick = () => safeWsSend({ type: 'st_task_delete', chat_id: activeChat.id, task_id: tk.id });
+          delBtn.onclick = () => sendTeamsOrToast({ type: 'st_task_delete', chat_id: activeChat.id, task_id: tk.id });
           right.appendChild(delBtn);
         }
         card.appendChild(left);
@@ -2248,7 +2419,13 @@ export function initEcosystemBindings(): void {
     if (state.superTeamsActiveChatId) requestSuperTeamsChatDetail(state.superTeamsActiveChatId);
   });
   $('superTeamsBody')?.addEventListener('click', (e) => {
-    handleCodeCardClick(e.target as HTMLElement | null);
+    const tgt = e.target as HTMLElement | null;
+    const imgEl = tgt?.closest('img.chat-img') as HTMLImageElement | null;
+    if (imgEl && imgEl.src) {
+      openLightbox(imgEl.src, imgEl.dataset.mediaId || '');
+      return;
+    }
+    handleCodeCardClick(tgt);
   });
 }
 

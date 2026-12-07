@@ -212,6 +212,7 @@ export const state = {
   aiCleanerPlanSelectedIds: [] as number[],
   aiCleanerPlanConfirming: false,
   aiCleanerLargeConfirmPending: false,
+  aiCleanerLargeConfirmPrompt: '',
   aiCleanerApplying: false,
   aiCleanerPartialBlocked: null as AiCleanerPartialBlocked | null,
   aiCleanerLastApplyResult: null as AiCleanerApplyResult | null,
@@ -225,6 +226,7 @@ export const state = {
   superTeamsSelectedAgents: [] as string[],
   superTeamsPipeline: null as SuperTeamsPipeline | null,
   superTeamsSending: false,
+  superTeamsDrafts: {} as Record<string, string>,
   superTeamsPinboardDraft: null as string | null,
   superTeamsPinboardConflict: null as SuperTeamsPinboard | null,
   superTeamsWorkspaces: [] as SuperTeamsWorkspaceOption[],
@@ -322,6 +324,8 @@ export const actions = {
       'wsModal',
       'aiCleanerModal',
       'superTeamsModal',
+      'canvasModal',
+      'lightbox',
     ];
     for (const mid of mainSheets) {
       if (mid === keepId) continue;
@@ -330,6 +334,10 @@ export const actions = {
       if (mid === 'deskModal') actions.closeDesktopModal();
       else if (mid === 'superTeamsModal') actions.closeSuperTeamsModal();
       else if (mid === 'aiCleanerModal') actions.closeAiCleanerModal();
+      else if (mid === 'canvasModal') {
+        const frame = $('canvasFrame') as HTMLIFrameElement | null;
+        if (frame) frame.srcdoc = '';
+      }
       el.classList.remove('show');
     }
   },
@@ -412,10 +420,12 @@ export const actions = {
   closeAiCleanerModal: (): void => {},
   renderAiCleanerModal: (): void => {},
   handleAiCleanerMessage: (_data: Record<string, unknown>): void => {},
+  syncDrawerCleanerBadge: (): void => {},
   openSuperTeamsModal: (): void => {},
   openSuperTeamsChat: (_chatId?: string, _openCreate = false): void => {},
   openSuperTeamsWithDraft: (_draftText = ''): void => {},
   closeSuperTeamsModal: (): void => {},
   renderSuperTeamsModal: (): void => {},
   handleSuperTeamsMessage: (_data: Record<string, unknown>): void => {},
+  syncSuperTeamsSubscription: (): void => {},
 };

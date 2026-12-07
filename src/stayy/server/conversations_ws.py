@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -41,6 +42,109 @@ from .http_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_file_size_sync(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _prepare_detail_history_raw_sync(detail: ConversationDetail) -> list[dict[str, Any]]:
+    """Pre-compute regex extraction, outbound safety checks, resolved paths, and file sizes in a worker thread."""
+    prepared: list[dict[str, Any]] = []
+    cid_prefix = detail.conversation_id[:8]
+    for idx, m in enumerate(detail.messages):
+        if m.role == "user":
+            user_atts: list[tuple[Path, str]] = []
+            for p in m.image_paths:
+                if is_safe_outbound_file(p, image_only=True):
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
+                    user_atts.append((rp, p.name))
+            prepared.append(
+                {
+                    "role": "user",
+                    "id": f"hist-u-{cid_prefix}-{m.step_index}-{idx}",
+                    "text": m.text,
+                    "user_atts": user_atts,
+                    "ts": m.ts_ms,
+                }
+            )
+        else:
+            clean_txt, extra_imgs, extra_files = extract_pwa_media_and_text(m.text)
+            imgs: list[tuple[Path, str]] = []
+            seen_paths: set[Path] = set()
+            for p in [*m.image_paths, *extra_imgs]:
+                if is_safe_outbound_file(p, image_only=True):
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
+                    if rp not in seen_paths:
+                        seen_paths.add(rp)
+                        imgs.append((rp, rp.name))
+            fls: list[tuple[Path, str, int]] = []
+            for p in extra_files:
+                try:
+                    rp = p.resolve()
+                except OSError:
+                    continue
+                fls.append((rp, p.name, _safe_file_size_sync(rp)))
+            prepared.append(
+                {
+                    "role": "assistant",
+                    "id": f"hist-a-{cid_prefix}-{m.step_index}-{idx}",
+                    "text": clean_txt,
+                    "imgs": imgs,
+                    "fls": fls,
+                    "steps": list(m.steps),
+                    "ts": m.ts_ms,
+                }
+            )
+    return prepared
+
+
+def _compute_watch_history_digest(
+    slot: str,
+    detail: ConversationDetail,
+    history: list[dict[str, Any]],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint of user-visible watch state to drop redundant broadcasts."""
+    h = hashlib.sha256()
+    header = (
+        slot,
+        str(detail.store or ""),
+        str(detail.conversation_id or ""),
+        bool(detail.running),
+        str(detail.title or ""),
+        int(detail.total_messages or 0),
+        bool(detail.has_more),
+        int(getattr(detail, "window_start", 0) or 0),
+        len(history),
+    )
+    h.update(json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    for item in history:
+        media_sig: list[tuple[str, str, str]] = []
+        for mk in ("attachments", "images", "files"):
+            arr = item.get(mk)
+            if isinstance(arr, list):
+                for sub in arr:
+                    if isinstance(sub, dict):
+                        media_sig.append((mk, str(sub.get("media_id") or ""), str(sub.get("name") or "")))
+        row_sig = (
+            str(item.get("id") or ""),
+            str(item.get("role") or ""),
+            str(item.get("text") or ""),
+            [str(s) for s in (item.get("steps") or [])] if isinstance(item.get("steps"), list) else [],
+            media_sig,
+        )
+        h.update(b"\x1e")
+        h.update(json.dumps(row_sig, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
 
 
 class ConversationsMixin:
@@ -285,51 +389,55 @@ class ConversationsMixin:
             return
         await self._safe_send(ws, {"type": "workspace_git_commit_detail", **res})
 
-    def _convert_detail_to_pwa_history(self, detail: ConversationDetail, model_label: str) -> list[dict[str, Any]]:
+    def _assemble_pwa_history_from_prepared(
+        self,
+        detail: ConversationDetail,
+        prepared: list[dict[str, Any]],
+        model_label: str,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         origin_tag = self._display_model_for_store(detail.store, model_label)
-        for idx, m in enumerate(detail.messages):
-            if m.role == "user":
-                atts = []
-                for p in m.image_paths:
-                    if is_safe_outbound_file(p, image_only=True):
-                        atts.append(self._media_ref(p, name=p.name, is_image=True))
+        for entry in prepared:
+            if entry["role"] == "user":
+                atts = [
+                    self._media_ref(rp, name=name, is_image=True, already_resolved=True)
+                    for rp, name in entry["user_atts"]
+                ]
                 out.append(
                     {
                         "role": "user",
-                        "id": f"hist-u-{detail.conversation_id[:8]}-{m.step_index}-{idx}",
-                        "text": m.text,
+                        "id": entry["id"],
+                        "text": entry["text"],
                         "attachments": atts,
-                        "ts": m.ts_ms,
+                        "ts": entry["ts"],
                     }
                 )
             else:
-                clean_txt, extra_imgs, extra_files = extract_pwa_media_and_text(m.text)
-                imgs = []
-                seen_paths: set[Path] = set()
-                for p in [*m.image_paths, *extra_imgs]:
-                    if is_safe_outbound_file(p, image_only=True):
-                        rp = p.resolve()
-                        if rp not in seen_paths:
-                            seen_paths.add(rp)
-                            imgs.append(self._media_ref(rp, name=rp.name))
+                imgs = [
+                    self._media_ref(rp, name=name, already_resolved=True)
+                    for rp, name in entry["imgs"]
+                ]
                 fls = [
-                    self._media_ref(p, name=p.name, size=self._safe_file_size(p))
-                    for p in extra_files
+                    self._media_ref(rp, name=name, size=fsize, already_resolved=True)
+                    for rp, name, fsize in entry["fls"]
                 ]
                 out.append(
                     {
                         "role": "assistant",
-                        "id": f"hist-a-{detail.conversation_id[:8]}-{m.step_index}-{idx}",
-                        "text": clean_txt,
+                        "id": entry["id"],
+                        "text": entry["text"],
                         "images": imgs,
                         "files": fls,
-                        "steps": list(m.steps),
+                        "steps": list(entry["steps"]),
                         "model": origin_tag,
-                        "ts": m.ts_ms,
+                        "ts": entry["ts"],
                     }
                 )
         return out
+
+    def _convert_detail_to_pwa_history(self, detail: ConversationDetail, model_label: str) -> list[dict[str, Any]]:
+        prepared = _prepare_detail_history_raw_sync(detail)
+        return self._assemble_pwa_history_from_prepared(detail, prepared, model_label)
 
     async def _build_conversations_list_payload(self) -> dict[str, Any]:
         session = self._session_for_slot(self._active_slot)
@@ -507,7 +615,14 @@ class ConversationsMixin:
         if slot_is_running and self._slot_history.get(slot_key):
             loaded_history = self._slot_history[slot_key]
         else:
-            loaded_history = self._convert_detail_to_pwa_history(detail, session.model or "default")
+            prepared_detail = await asyncio.to_thread(_prepare_detail_history_raw_sync, detail)
+            if not self.execution_guard.is_ws_authorized(ws):
+                return
+            if is_navigation and nav_token != self._nav_seq:
+                return
+            loaded_history = self._assemble_pwa_history_from_prepared(
+                detail, prepared_detail, session.model or "default"
+            )
             # Only merge standalone CLI continuation turns when running without a live PC window sender
             # (never append forked headless CLI turns on top of live PC IDE chats!)
             allow_cont_merge = (detail.store == "codex") or (detail.store == "ide" and self._pc_window_sender is None)
@@ -532,7 +647,14 @@ class ConversationsMixin:
                     if is_navigation and nav_token != self._nav_seq:
                         return
                     if cont_detail and cont_detail.messages:
-                        cont_hist = self._convert_detail_to_pwa_history(cont_detail, session.model or "default")
+                        prepared_cont = await asyncio.to_thread(_prepare_detail_history_raw_sync, cont_detail)
+                        if not self.execution_guard.is_ws_authorized(ws):
+                            return
+                        if is_navigation and nav_token != self._nav_seq:
+                            return
+                        cont_hist = self._assemble_pwa_history_from_prepared(
+                            cont_detail, prepared_cont, session.model or "default"
+                        )
                         _extend_deduplicated_turns(loaded_history, cont_hist)
                         if any(int(x.get("ts") or 0) > 0 for x in loaded_history) and len(loaded_history) > 1:
                             # Preserve monotone order even if individual items lack `ts` by carrying forward previous timestamp
@@ -604,6 +726,9 @@ class ConversationsMixin:
             await self._safe_send(ws, payload_loaded)
             return
 
+        if before_index is None and self._active_slot == slot_key:
+            self._ide_watch_last_digest = _compute_watch_history_digest(slot_key, detail, loaded_history)
+
         await self._broadcast(payload_loaded)
 
     async def _handle_load_older_history(
@@ -646,7 +771,10 @@ class ConversationsMixin:
             session.model or "default",
             override=str(meta_cur.get("model_override") or ""),
         )
-        page_hist = self._convert_detail_to_pwa_history(detail, model_lbl)
+        prepared_page = await asyncio.to_thread(_prepare_detail_history_raw_sync, detail)
+        if not self.execution_guard.is_ws_authorized(ws):
+            return
+        page_hist = self._assemble_pwa_history_from_prepared(detail, prepared_page, model_lbl)
         # Keep in-memory `_slot_history` bounded to trailing 300 entries so reconnect `hello` frames stay small.
         if slot_key in self._slot_history and len(self._slot_history[slot_key]) > 300:
             self._slot_history[slot_key] = self._slot_history[slot_key][-300:]
@@ -756,6 +884,7 @@ class ConversationsMixin:
             "total_messages": 0,
         }
         self._ide_watch_sig = ("", "", 0, 0)
+        self._ide_watch_last_digest = ""
 
         model_disp = self._display_model_for_store(store_mode, session.model or "default")
 
@@ -844,7 +973,7 @@ class ConversationsMixin:
             detail_loader,
             ide_cid,
             watch_store,
-            200,
+            80,
             self.ide_store_dir,
             self.cli_store_dir,
             self.codex_store_dir,
@@ -852,7 +981,10 @@ class ConversationsMixin:
         if detail is None:
             return
 
+        prepared_detail = await asyncio.to_thread(_prepare_detail_history_raw_sync, detail)
+
         cont_detail: ConversationDetail | None = None
+        prepared_cont: list[dict[str, Any]] | None = None
         allow_cont_merge = (detail.store == "codex") or (detail.store == "ide" and self._pc_window_sender is None)
         if allow_cont_merge:
             cont_cid = (
@@ -870,6 +1002,8 @@ class ConversationsMixin:
                     self.cli_store_dir,
                     self.codex_store_dir,
                 )
+                if cont_detail and cont_detail.messages:
+                    prepared_cont = await asyncio.to_thread(_prepare_detail_history_raw_sync, cont_detail)
 
         # CRITICAL CONCURRENCY GUARD: re-verify full snapshot identity & perform state commit with ZERO awaits in between!
         meta_now = self._slot_meta.get(cur_slot, {})
@@ -889,9 +1023,13 @@ class ConversationsMixin:
         if not session.conversation_id:
             session._pending_handoff_context = build_ide_handoff_context(detail)
 
-        loaded_history = self._convert_detail_to_pwa_history(detail, session.model or "default")
-        if cont_detail and cont_detail.messages:
-            cont_hist = self._convert_detail_to_pwa_history(cont_detail, session.model or "default")
+        loaded_history = self._assemble_pwa_history_from_prepared(
+            detail, prepared_detail, session.model or "default"
+        )
+        if cont_detail and cont_detail.messages and prepared_cont is not None:
+            cont_hist = self._assemble_pwa_history_from_prepared(
+                cont_detail, prepared_cont, session.model or "default"
+            )
             _extend_deduplicated_turns(loaded_history, cont_hist)
             if any(int(x.get("ts") or 0) > 0 for x in loaded_history) and len(loaded_history) > 1:
                 running_ts = 0
@@ -913,6 +1051,12 @@ class ConversationsMixin:
         meta_watch["has_more"] = bool(detail.has_more)
         meta_watch["window_start"] = int(getattr(detail, "window_start", 0) or 0)
         meta_watch["total_messages"] = int(detail.total_messages or len(loaded_history))
+
+        new_digest = _compute_watch_history_digest(cur_slot, detail, loaded_history)
+        if new_digest == str(getattr(self, "_ide_watch_last_digest", "") or ""):
+            return
+        self._ide_watch_last_digest = new_digest
+
         outbound = {
             "type": "conversation_loaded",
             "server_boot_id": self._server_boot_id,
@@ -930,12 +1074,24 @@ class ConversationsMixin:
             "total_messages": detail.total_messages,
             "history": loaded_history,
         }
+        est_bytes = sum(len(str(it.get("text") or "")) + 256 for it in loaded_history)
+        t_bcast0 = time.monotonic()
         await self._broadcast(outbound)
+        self._last_ide_watch_bcast_bytes = est_bytes
+        self._last_ide_watch_bcast_elapsed = max(0.0, time.monotonic() - t_bcast0)
 
     async def _ide_watch_loop(self) -> None:
         """Auto-push live PC Antigravity / Codex transcript updates when viewing a PC chat."""
         while True:
-            interval = getattr(self, "ide_watch_interval", 1.4)
+            base_interval = float(getattr(self, "ide_watch_interval", 1.4))
+            b_bytes = int(getattr(self, "_last_ide_watch_bcast_bytes", 0) or 0)
+            b_elapsed = float(getattr(self, "_last_ide_watch_bcast_elapsed", 0.0) or 0.0)
+            self._last_ide_watch_bcast_bytes = 0
+            self._last_ide_watch_bcast_elapsed = 0.0
+            if b_bytes > 131072 or b_elapsed > 0.35:
+                interval = max(base_interval, min(8.0, max(2.8, b_elapsed * 3.0, b_bytes / 163840.0)))
+            else:
+                interval = base_interval
             await asyncio.sleep(interval)
             try:
                 await self._poll_ide_watch_once()

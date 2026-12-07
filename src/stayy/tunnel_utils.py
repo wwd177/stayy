@@ -488,6 +488,8 @@ def build_cloudflared_launch(
     url_host = format_http_host(probe_host)
 
     env = sanitized_subprocess_env(base_env)
+    for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(proxy_key, None)
     no_proxy_items = ["127.0.0.1", "localhost", "::1"]
     if probe_host not in no_proxy_items:
         no_proxy_items.append(probe_host)

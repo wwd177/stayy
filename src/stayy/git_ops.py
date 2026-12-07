@@ -424,11 +424,28 @@ def _fail(action: str, error_code: str, message: str, **extra: Any) -> dict[str,
     return out
 
 
+def _has_git_marker_on_disk(ws: Path) -> bool:
+    cur = ws
+    for _ in range(16):
+        if (cur / ".git").exists():
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
 def _is_git_worktree_fast(ws: Path, disabled_hooks_dir: Path) -> bool:
     """Single-process fast check replacing 4-process `inspect_workspace_git()` on write entrypoints."""
     try:
         res = _run_git(ws, disabled_hooks_dir, "rev-parse", "--is-inside-work-tree", timeout=4)
-        return res.returncode == 0 and (res.stdout or "").strip().lower() == "true"
+        if res.returncode == 0:
+            return (res.stdout or "").strip().lower() == "true"
+        err_low = f"{res.stderr or ''} {res.stdout or ''}".lower()
+        if "not a git repository" in err_low:
+            return False
+        # Non-zero git error (e.g. corrupt index) inside an actual git repo must propagate as `git_error`, not `not_git`
+        return _has_git_marker_on_disk(ws)
     except Exception:
         return False
 

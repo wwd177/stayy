@@ -45,7 +45,7 @@ from .teams_crypto import (
     unprotect_bytes_dpapi,
 )
 from .teams_orchestrator import NativeTeamsOrchestrator
-from .teams_snapshot import read_snapshot_detail, revert_turn_snapshot
+from .teams_snapshot import _normalize_rel_key, read_snapshot_detail, revert_turn_snapshot
 from .teams_store import BUILTIN_AGENT_IDS, NativeTeamsStore
 from .teams_workspace import is_safe_directory_no_reparse
 
@@ -356,6 +356,7 @@ def _project_agent_offline(
         out["isApiAdapter"] = adapter in {"openai_api", "gemini_api"}
         out["isBuiltin"] = aid in BUILTIN_AGENT_IDS
         out["sharedFromStayy"] = bool(agent.get("sharedFromStayy"))
+        out["hasOwnApiKey"] = bool(own_key or cred_ref)
     return out
 
 
@@ -667,6 +668,7 @@ class SuperTeamsNativeService:
         self._event_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._state_coalesce_handle: asyncio.TimerHandle | None = None
         self._idempotency_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._session_trusted_workspaces: set[str] = set()
 
         if embedded_mode is not None:
             self._embedded_mode = bool(embedded_mode)
@@ -794,6 +796,7 @@ class SuperTeamsNativeService:
             "pid_alive": running_native,
             "busy_count": int(self._cached_busy_count),
             "mode": mode,
+            "last_error": self._daemon_last_error,
         }
 
     @staticmethod
@@ -861,9 +864,14 @@ class SuperTeamsNativeService:
             try:
                 active_ws = self._active_workspace_fn()
                 if active_ws and str(active_ws).strip():
+                    safe_active = is_safe_directory_no_reparse(str(active_ws))
+                    if safe_active:
+                        self._session_trusted_workspaces.add(safe_active)
                     raw_roots.insert(0, str(active_ws))
             except Exception:
                 pass
+        for hist_ws in sorted(self._session_trusted_workspaces):
+            raw_roots.append(hist_ws)
         if not raw_roots and self._store is not None:
             def_ws = str(self._store.get_state().get("settings", {}).get("defaultWorkspace") or "").strip()
             if def_ws:
@@ -946,6 +954,8 @@ class SuperTeamsNativeService:
                 pass
 
     def _on_orchestrator_event(self, channel: str, payload: dict[str, Any]) -> None:
+        if self._daemon_stopping or self._embedded_runtime is None:
+            return
         if not isinstance(payload, dict):
             return
         if channel == "app:state-changed":
@@ -956,8 +966,12 @@ class SuperTeamsNativeService:
             if self._state_coalesce_handle is not None:
                 return
 
+            expected_gen = self._daemon_gen
+
             def _flush_state_changed() -> None:
                 self._state_coalesce_handle = None
+                if self._daemon_stopping or self._daemon_gen != expected_gen or self._embedded_runtime is None:
+                    return
                 if self._orchestrator is not None:
                     self._cached_busy_count = len(self._orchestrator.get_busy_chat_ids())
                 self._publish_bus_event("state_changed", {})
@@ -1050,12 +1064,14 @@ class SuperTeamsNativeService:
                     "message": "内置团队群聊引擎启动已被停止指令取消",
                 }
 
+            trusted_ws_map, _ = self._build_trusted_workspaces()
+            store_roots = [ent["path"] for ent in trusted_ws_map.values()] or list(self._allowed_workspace_roots)
             try:
                 store = await asyncio.to_thread(
                     NativeTeamsStore,
                     data_dir,
                     master_key_bytes=master_key_bytes,
-                    allowed_workspace_roots=list(self._allowed_workspace_roots),
+                    allowed_workspace_roots=store_roots,
                     config=self._config,
                     agent_registry=self._agent_registry,
                 )
@@ -1083,6 +1099,7 @@ class SuperTeamsNativeService:
                 config=self._config,
                 agent_registry=self._agent_registry,
                 adapter_invoker=self._adapter_invoker,
+                allow_agent_write_fn=self._allow_agent_write_fn,
             )
             self._daemon_last_error = ""
             self._embedded_runtime = {
@@ -1128,12 +1145,36 @@ class SuperTeamsNativeService:
             self._orchestrator = None
             if orch is not None:
                 await orch.stop_all()
+            if self._state_coalesce_handle is not None:
+                try:
+                    self._state_coalesce_handle.cancel()
+                except Exception:
+                    pass
+                self._state_coalesce_handle = None
+            self._idempotency_cache.clear()
             if self._store is not None:
                 try:
-                    await asyncio.to_thread(self._store.save_now)
+                    await asyncio.shield(asyncio.to_thread(self._store.save_now))
                 except Exception:
                     pass
             self._store = None
+
+    async def abort_all_active_runs(self) -> int:
+        """Immediately cancel all active team orchestrations without tearing down the native engine."""
+        orch = self._orchestrator
+        if orch is None:
+            return 0
+        busy_ids = orch.get_busy_chat_ids()
+        if not busy_ids:
+            return 0
+        await orch.stop_all()
+        self._cached_busy_count = 0
+        if self._store is not None:
+            try:
+                await asyncio.shield(asyncio.to_thread(self._store.save_now))
+            except Exception:
+                pass
+        return len(busy_ids)
 
     async def restart_embedded_daemon(self) -> dict[str, Any]:
         if not self._embedded_mode:
@@ -1985,6 +2026,19 @@ class SuperTeamsNativeService:
             if not ok_ready or self._store is None:
                 return {"ok": False, "error_code": err_code, "message": err_msg}
             try:
+                chat_obj = self._store.get_chat(cid)
+                if chat_obj is None:
+                    return {"ok": False, "error_code": "chat_not_found", "message": "会话不存在"}
+                target_msg = next(
+                    (m for m in (chat_obj.get("messages") or []) if isinstance(m, dict) and m.get("id") == mid),
+                    None,
+                )
+                if isinstance(target_msg, dict) and target_msg.get("streaming") is True:
+                    return {
+                        "ok": False,
+                        "error_code": "message_streaming",
+                        "message": "消息正在流式生成中，请先停止当前回合再删除",
+                    }
                 updated = self._store.delete_message(cid, mid)
                 self._on_orchestrator_event("app:state-changed", {})
                 return {"ok": True, "deletedMessageId": mid, "totalMessages": len(updated.get("messages") or [])}
@@ -2278,10 +2332,10 @@ class SuperTeamsNativeService:
                     "error_code": "chat_busy",
                     "message": "当前会话正在运行中，请先停止本轮任务再执行代码回滚",
                 }
-            safe_ws = is_safe_directory_no_reparse(chat.get("workspaceDir"))
+            def_ws = str((self._store.get_state().get("settings") or {}).get("defaultWorkspace") or "").strip()
+            safe_ws = is_safe_directory_no_reparse(chat.get("workspaceDir") or def_ws)
             ws_map, _ = self._build_trusted_workspaces()
-            norm_ws = (safe_ws.lower() if sys.platform == "win32" else safe_ws) if safe_ws else ""
-            if not norm_ws or not any(ent.get("norm") == norm_ws for ent in ws_map.values()):
+            if not safe_ws or not self._is_chat_workspace_trusted(chat, ws_map):
                 return {
                     "ok": False,
                     "error_code": "untrusted_workspace",
@@ -2328,9 +2382,9 @@ class SuperTeamsNativeService:
                 fc = target_msg["fileChanges"]
                 fc["reverted"] = bool(rv.get("fullyReverted"))
                 fc["partiallyReverted"] = bool(rv.get("partiallyReverted"))
-                restored_set = set(rv.get("restoredFiles") or [])
+                restored_set = {_normalize_rel_key(str(p)) for p in (rv.get("restoredFiles") or [])}
                 for f in fc.get("files") or []:
-                    if isinstance(f, dict) and f.get("relPath") in restored_set:
+                    if isinstance(f, dict) and _normalize_rel_key(str(f.get("relPath") or "")) in restored_set:
                         f["itemReverted"] = True
                 self._store.save_now()
             self._on_orchestrator_event("app:state-changed", {})

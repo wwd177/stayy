@@ -294,6 +294,7 @@ export function syncDrawerNavHighlight(): void {
 export function setDrawerMode(mode: 'single' | 'teams'): void {
   state.drawerMode = mode === 'teams' ? 'teams' : 'single';
   syncDrawerNavHighlight();
+  actions.syncSuperTeamsSubscription();
   if (state.drawerMode === 'teams' && !state.superTeamsState) {
     safeWsSend({ type: 'st_state' }, true);
   }
@@ -312,6 +313,7 @@ export function openDrawer(): void {
   $('sidebarDrawer')?.classList.add('show');
   $('drawerBackdrop')?.classList.add('show');
   syncDrawerNavHighlight();
+  actions.syncSuperTeamsSubscription();
   hapticTick(8);
   safeWsSend({ type: 'list_conversations' }, true);
   if (!state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled)) {
@@ -326,6 +328,7 @@ export function closeDrawer(): void {
   $('drawerBackdrop')?.classList.remove('show');
   const chatScroll = $('chatScroll');
   if (chatScroll) chatScroll.style.overflowY = 'auto';
+  actions.syncSuperTeamsSubscription();
 }
 
 export function initDrawerSwipeGestures(): void {
@@ -471,7 +474,7 @@ export function openConversationOrQueue(cid: string, store: string): void {
       type: 'select_conversation',
       conversation_id: cid,
       store: store || 'auto',
-      max_messages: 200,
+      max_messages: 80,
     })
   );
 }
@@ -921,6 +924,7 @@ export function enterHomeView(): void {
     syncAppChromeState();
   }
   syncDrawerNavHighlight();
+  renderConvList();
 }
 
 export function activateEngineEntry(engineKey: string, fromSidebarTap = false): void {
@@ -940,6 +944,7 @@ export function activateEngineEntry(engineKey: string, fromSidebarTap = false): 
     x.classList.toggle('active', (x as HTMLElement).dataset.f === targetStore);
   });
   $('drawerFilterBox')?.classList.add('show');
+  $('sidebarDrawer')?.classList.add('has-filter');
   $('drawerSearchToggleBtn')?.classList.add('active');
   renderConvList();
   const convList = $('convList');
@@ -2124,18 +2129,32 @@ export function renderConvList(): void {
       emptyBox.style.cssText =
         'text-align:center;color:var(--text-muted);padding:24px 12px;font-size:13px;display:flex;flex-direction:column;align-items:center;gap:12px';
       const emptyMsg = document.createElement('span');
-      emptyMsg.textContent = stState ? '暂无匹配的团队群聊' : '正在加载内置团队群聊...';
+      const wsOnline = Boolean(state.ws && state.ws.readyState === 1);
+      const stSupported = !state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled);
+      if (!stSupported) {
+        emptyMsg.textContent = '当前电脑端网关暂不支持内置团队群聊';
+      } else if (!stState && !wsOnline) {
+        emptyMsg.textContent = '尚未连接电脑端网关，连接后自动同步团队群聊';
+      } else if (stState && stState.ok === false) {
+        emptyMsg.textContent = stState.message || '内置团队群聊引擎暂不可用';
+      } else if (stState) {
+        emptyMsg.textContent = q ? '暂无匹配的团队群聊' : '暂无团队群聊会话';
+      } else {
+        emptyMsg.textContent = '正在加载内置团队群聊...';
+      }
       emptyBox.appendChild(emptyMsg);
-      const createBtn = document.createElement('button');
-      createBtn.type = 'button';
-      createBtn.className = 'pill-btn is-primary';
-      createBtn.style.cssText = 'padding:7px 14px';
-      createBtn.textContent = '+ 新建团队群聊';
-      createBtn.onclick = () => {
-        closeDrawer();
-        actions.openSuperTeamsChat('', true);
-      };
-      emptyBox.appendChild(createBtn);
+      if (stSupported && (stState?.online || wsOnline)) {
+        const createBtn = document.createElement('button');
+        createBtn.type = 'button';
+        createBtn.className = 'pill-btn is-primary';
+        createBtn.style.cssText = 'padding:7px 14px';
+        createBtn.textContent = '+ 新建团队群聊';
+        createBtn.onclick = () => {
+          closeDrawer();
+          actions.openSuperTeamsChat('', true);
+        };
+        emptyBox.appendChild(createBtn);
+      }
       listEl.appendChild(emptyBox);
       updateDrawerFadeMask();
       return;
@@ -2152,8 +2171,10 @@ export function renderConvList(): void {
         listEl.appendChild(gEl);
       }
       const item = document.createElement('div');
-      item.className = 'conv-item' + (chat.id === state.superTeamsActiveChatId ? ' active' : '');
+      item.className = 'conv-item is-team-conv' + (chat.id === state.superTeamsActiveChatId ? ' active' : '');
       item.dataset.stChatId = chat.id;
+      item.tabIndex = 0;
+      item.setAttribute('role', 'button');
 
       const topDiv = document.createElement('div');
       topDiv.className = 'conv-item-top';
@@ -2172,6 +2193,14 @@ export function renderConvList(): void {
 
       const rightWrap = document.createElement('div');
       rightWrap.style.cssText = 'display:flex;align-items:center;gap:5px;flex-shrink:0';
+      const unreadNum = Number(chat.unread || 0);
+      if (unreadNum > 0) {
+        const uBadge = document.createElement('span');
+        uBadge.className = 'drawer-team-unread';
+        uBadge.textContent = unreadNum > 99 ? '99+' : String(unreadNum);
+        uBadge.title = `${unreadNum} 条未读消息`;
+        rightWrap.appendChild(uBadge);
+      }
       if (chat.busy) {
         const rTag = document.createElement('span');
         rTag.className = 'conv-tag run';
@@ -2193,10 +2222,17 @@ export function renderConvList(): void {
         prev.textContent = chat.lastPreview;
         item.appendChild(prev);
       }
-      item.onclick = () => {
+      const openTeamChat = () => {
         closeDrawer();
         actions.openSuperTeamsChat(chat.id, false);
       };
+      item.onclick = openTeamChat;
+      item.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          openTeamChat();
+        }
+      });
       listEl.appendChild(item);
     });
     requestAnimationFrame(updateDrawerFadeMask);
@@ -2274,6 +2310,8 @@ export function renderConvList(): void {
     const btn = document.createElement('div');
     btn.className = 'conv-item' + (it.conversation_id === state.activeConvId ? ' active' : '');
     btn.dataset.cid = it.conversation_id || '';
+    btn.tabIndex = 0;
+    btn.setAttribute('role', 'button');
 
     const slotCand = `${it.store}:${it.conversation_id}`;
     const isUnread = state.slotsOverview.unread.some(
@@ -2343,6 +2381,12 @@ export function renderConvList(): void {
     btn.onclick = () => {
       openConversationOrQueue(it.conversation_id, it.store);
     };
+    btn.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        openConversationOrQueue(it.conversation_id, it.store);
+      }
+    });
     listEl.appendChild(btn);
   });
   requestAnimationFrame(updateDrawerFadeMask);
@@ -2599,12 +2643,21 @@ export function initNavigationBindings(): void {
   });
   $('drawerModeSingleBtn')?.addEventListener('click', () => setDrawerMode('single'));
   $('drawerModeTeamsBtn')?.addEventListener('click', () => setDrawerMode('teams'));
+  $('drawerModeSeg')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      const nextMode = state.drawerMode === 'teams' ? 'single' : 'teams';
+      setDrawerMode(nextMode);
+      $(nextMode === 'teams' ? 'drawerModeTeamsBtn' : 'drawerModeSingleBtn')?.focus();
+    }
+  });
 
   $('drawerSearchToggleBtn')?.addEventListener('click', () => {
     const box = $('drawerFilterBox');
     if (!box) return;
     const open = !box.classList.contains('show');
     box.classList.toggle('show', open);
+    $('sidebarDrawer')?.classList.toggle('has-filter', open);
     $('drawerSearchToggleBtn')?.classList.toggle('active', open);
     if (open) ($('convSearchInput') as HTMLInputElement | null)?.focus();
   });

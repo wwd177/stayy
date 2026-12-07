@@ -2973,6 +2973,13 @@ class LauncherApp:
                 self._ecosystem_health = dict(chk["ecosystem"])
             elif not chk or not chk.get("ok"):
                 self._ecosystem_health = {}
+            if chk and chk.get("ok"):
+                try:
+                    self._active_ws_clients = max(0, int(chk.get("clients") or 0))
+                except (TypeError, ValueError):
+                    self._active_ws_clients = 0
+            else:
+                self._active_ws_clients = 0
             if chk and chk.get("ok") and chk.get("state_corrupted") is True:
                 self._active_pair_code = ""
                 if not bool(getattr(self, "_auth_state_corrupted", False)):
@@ -3004,6 +3011,7 @@ class LauncherApp:
                     self._post_ui(self._render_inline_qr)
         else:
             self._ecosystem_health = {}
+            self._active_ws_clients = 0
         srv_alive = self._server_proc is not None and self._server_proc.poll() is None
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
 
@@ -3052,14 +3060,18 @@ class LauncherApp:
                             ).start()
                 if self._tunnel_started_mono > 0.0 and (now_m - self._tunnel_started_mono) >= 35.0:
                     self._tunnel_consecutive_restarts = 0
-                if (
+                active_ws_clients = max(0, int(getattr(self, "_active_ws_clients", 0) or 0))
+                if active_ws_clients > 0:
+                    # 已有活跃手机/浏览器 WebSocket 在线且本地 Edge 就绪，绝不因本机代理回环抖动误杀隧道
+                    self._tunnel_e2e_fail_count = 0
+                elif (
                     self._tunnel_url
                     and self._tunnel_started_mono > 0.0
                     and (now_m - self._tunnel_started_mono) >= 25.0
                     and (self._tunnel_last_e2e_check_mono == 0.0 or (now_m - self._tunnel_last_e2e_check_mono) >= 90.0)
                 ):
                     self._tunnel_last_e2e_check_mono = now_m
-                    ok_e2e = probe_tunnel_e2e_ping(self._tunnel_url, "stayy", timeout=6.0)
+                    ok_e2e = probe_tunnel_e2e_ping(self._tunnel_url, "stayy", timeout=8.0)
                     self._tunnel_e2e_fail_count = 0 if ok_e2e else (self._tunnel_e2e_fail_count + 1)
             else:
                 if self._tunnel_started_mono > 0.0 and (now_m - self._tunnel_started_mono) >= 18.0:
@@ -3073,9 +3085,10 @@ class LauncherApp:
             if not tun_alive:
                 self._pending_named_tunnel_url = ""
 
+        e2e_fail_threshold = 6 if tun_ready else 3
         tun_zombie = tun_alive and (
             (self._tunnel_unready_since_mono > 0.0 and (now_m - self._tunnel_unready_since_mono) >= 30.0)
-            or self._tunnel_e2e_fail_count >= 3
+            or self._tunnel_e2e_fail_count >= e2e_fail_threshold
         )
 
         need_srv_heal = (

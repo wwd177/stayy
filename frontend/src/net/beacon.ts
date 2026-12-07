@@ -153,11 +153,13 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
   // Fast path: ALWAYS try this host's own verified endpoints first (on reconnect too!),
   // so another host added onto this PWA shell won't probe the host shell's foreign beacon and wipe its key.
   if (activeProf && profileCandidates.length > 0 && state.expectedHostId) {
+    const hasOnlyQuickTunnel = profileCandidates.every((c) => c.kind === 'tunnel');
+    const fastTimeoutMs = forceFresh ? (hasOnlyQuickTunnel ? 1800 : 2800) : 3200;
     try {
       const fastRes = await resolveTwoPhaseEndpoint({
         candidates: profileCandidates,
         expectedHostId: state.expectedHostId,
-        timeoutMs: forceFresh ? 4200 : 3200,
+        timeoutMs: fastTimeoutMs,
       });
       return {
         origin: fastRes.winner.origin,
@@ -212,8 +214,14 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
           ...(beaconEndpoints.tunnelUrl ? { tunnelUrl: beaconEndpoints.tunnelUrl } : {}),
           ...(beaconEndpoints.lanUrl ? { lanUrl: beaconEndpoints.lanUrl } : {}),
         };
+        const prevLastWorking = activeProf?.lastWorkingUrl || '';
+        const isStaleQuickTunnelLast =
+          forceFresh &&
+          Boolean(prevLastWorking) &&
+          prevLastWorking.toLowerCase().includes('.trycloudflare.com') &&
+          prevLastWorking.replace(/\/$/, '') !== (beaconEndpoints.tunnelUrl || '');
         const candidates: ConnectionCandidate[] = [
-          ...collectHostCandidates(mergedEndpoints, activeProf?.lastWorkingUrl || ''),
+          ...collectHostCandidates(mergedEndpoints, isStaleQuickTunnelLast ? '' : prevLastWorking),
         ];
         if (!candidates.length) throw new Error('EMPTY');
 
@@ -245,12 +253,12 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
       tryEnvelopePromise(
         fetchJsonWithTimeout<BeaconEnvelope>(
           `https://${owner.toLowerCase()}.github.io/${repo}/beacon.json?_t=${Date.now()}`,
-          6500
+          7500
         )
       )
     );
   }
-  sourcePromises.push(tryEnvelopePromise(fetchJsonWithTimeout<BeaconEnvelope>(`./beacon.json?_t=${Date.now()}`, 6500)));
+  sourcePromises.push(tryEnvelopePromise(fetchJsonWithTimeout<BeaconEnvelope>(`./beacon.json?_t=${Date.now()}`, 7500)));
 
   if (state.beaconRepo) {
     const beaconBranch = (document.documentElement.getAttribute('data-beacon-branch') || 'gh-pages').trim() || 'gh-pages';
@@ -259,7 +267,7 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
       tryEnvelopePromise(
         fetchJsonWithTimeout<BeaconEnvelope>(
           `https://raw.githubusercontent.com/${state.beaconRepo}/${branchPath}/beacon.json?_t=${Date.now()}`,
-          6500
+          7500
         )
       )
     );
@@ -267,7 +275,7 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
       tryEnvelopePromise(
         fetchJsonWithTimeout<{ content?: string }>(
           `https://api.github.com/repos/${state.beaconRepo}/contents/beacon.json?ref=${encodeURIComponent(beaconBranch)}&_t=${Date.now()}`,
-          6500,
+          7500,
           { Accept: 'application/vnd.github.v3+json' }
         ).then((meta) => JSON.parse(atob(String(meta.content || '').replace(/\s+/g, ''))) as BeaconEnvelope)
       )
