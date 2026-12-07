@@ -487,6 +487,8 @@ class ConversationsMixin:
             slot_is_running = slot_key in self._slot_inflight
             self._active_slot = slot_key
             self._unread_slots.pop(slot_key, None)
+            if hasattr(self, "_prune_inactive_slots"):
+                self._prune_inactive_slots()
             prev_ovr = str((self._slot_meta.get(slot_key) or {}).get("model_override") or "")
             self._slot_meta[slot_key] = {
                 "conversation_id": detail.conversation_id,

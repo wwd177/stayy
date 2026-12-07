@@ -219,6 +219,7 @@ class _PtyBackend:
             self._h_pc: Any = None
             self._h_proc: Any = None
             self._h_thread: Any = None
+            self._deferred_win32_handles: list[Any] = []
             self._spawn_win32_conpty(cwd, cols, rows, clean_env)
         else:  # pragma: no cover
             self._master_fd: int = -1
@@ -363,6 +364,20 @@ class _PtyBackend:
         self._posix_exit_code = None
         self.pid = int(proc.pid)
 
+    def _release_win32_io(self) -> None:
+        handles_to_close: list[Any] = []
+        with self._cond:
+            self._io_in_use = max(0, self._io_in_use - 1)
+            if self._io_in_use == 0:
+                if self._closed and self._deferred_win32_handles:
+                    handles_to_close = list(self._deferred_win32_handles)
+                    self._deferred_win32_handles.clear()
+                self._cond.notify_all()
+        for h in handles_to_close:
+            if _valid_h(h):
+                with contextlib.suppress(Exception):
+                    _k32.CloseHandle(h)
+
     def _release_posix_io(self) -> None:  # pragma: no cover
         fd_to_close = -1
         with self._cond:
@@ -389,10 +404,7 @@ class _PtyBackend:
                 written = wintypes.DWORD(0)
                 return bool(_k32.WriteFile(h_in, buf, len(data), ctypes.byref(written), None))
             finally:
-                with self._cond:
-                    self._io_in_use -= 1
-                    if self._io_in_use <= 0:
-                        self._cond.notify_all()
+                self._release_win32_io()
         with self._cond:  # pragma: no cover
             if self._closing or self._closed or self._master_fd < 0:
                 return False
@@ -466,10 +478,7 @@ class _PtyBackend:
                     return None if v == 259 else v
                 return None
             finally:
-                with self._cond:
-                    self._io_in_use -= 1
-                    if self._io_in_use <= 0:
-                        self._cond.notify_all()
+                self._release_win32_io()
         with self._cond:  # pragma: no cover
             if self._posix_exit_code is not None:
                 return self._posix_exit_code
@@ -518,6 +527,10 @@ class _PtyBackend:
                 h_in, self._h_in_write = self._h_in_write, None
                 h_proc, self._h_proc = self._h_proc, None
                 h_thread, self._h_thread = self._h_thread, None
+                if not drained:
+                    for dh in (h_in, h_thread, h_proc):
+                        if _valid_h(dh):
+                            self._deferred_win32_handles.append(dh)
 
             # ClosePseudoConsole is always safe here because resize() ran inside self._cond
             if _valid_h(h_pc):

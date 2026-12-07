@@ -238,6 +238,18 @@ class AdminApiMixin:
         # Strip queued follow-ups owned by this revoked session & stop any inflight chat turns it started
         await self._abort_chat_turns_matching(target_sid=clean_sid)
 
+        if hasattr(self, "_st_subscribers"):
+            st_changed = False
+            for tcli in targets:
+                if tcli in self._st_subscribers:
+                    self._st_subscribers.discard(tcli)
+                    st_changed = True
+            if st_changed and not self._st_subscribers and hasattr(self, "_stop_super_teams_sse"):
+                try:
+                    await self._stop_super_teams_sse(force=False)
+                except Exception:
+                    pass
+
         closed_ok, matched_cnt = await self._close_tracked_clients(
             targets, code=4001, reason="Revoked"
         )
@@ -391,6 +403,18 @@ class AdminApiMixin:
             except Exception as exc:
                 cleanup_ok = False
                 logger.warning("Failed to cancel AI Cleaner plans during revoke_all: %s", exc)
+        if hasattr(self, "_stop_super_teams_sse"):
+            try:
+                await self._stop_super_teams_sse(force=True)
+            except Exception as exc:
+                cleanup_ok = False
+                logger.warning("Failed to stop Super Teams relay during revoke_all: %s", exc)
+        if hasattr(self, "super_teams_service") and hasattr(self.super_teams_service, "abort_all_active_runs"):
+            try:
+                await asyncio.wait_for(self.super_teams_service.abort_all_active_runs(), timeout=3.0)
+            except Exception as exc:
+                cleanup_ok = False
+                logger.warning("Failed to abort active Super Teams runs during revoke_all: %s", exc)
         if hasattr(self.sessions, "shutdown_all"):
             try:
                 has_custom_shutdown = "shutdown_all" in getattr(self.sessions, "__dict__", {})
@@ -701,6 +725,16 @@ class AdminApiMixin:
                     lim = 50
                 entries = await asyncio.to_thread(self.audit_logger.tail, lim)
                 status, reason, payload = 200, "OK", {"ok": True, "entries": entries}
+            elif method == "POST" and raw_path == "/admin/shutdown":
+                self.audit_logger.record(
+                    "admin_shutdown",
+                    actor_ip=admin_peer_ip,
+                    details={"pid": os.getpid()},
+                )
+                stop_ev = getattr(self, "_run_stop_event", None)
+                if stop_ev is not None:
+                    stop_ev.set()
+                status, reason, payload = 200, "OK", {"ok": True, "stopping": True}
             elif method == "POST" and raw_path == "/admin/revoke":
                 rev_all = await self._revoke_all_tokens_detailed(actor_ip=admin_peer_ip)
                 if rev_all["ok"]:

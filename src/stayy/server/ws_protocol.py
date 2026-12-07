@@ -1972,6 +1972,7 @@ class WsProtocolMixin:
                 session.model or "default",
                 override=str(meta.get("model_override") or ""),
             )
+            bstat = self._build_backend_status()
             await self._safe_send(
                 ws,
                 {
@@ -1982,8 +1983,8 @@ class WsProtocolMixin:
                     "auth_epoch": conn_epoch,
                     "server_boot_id": self._server_boot_id,
                     "nav_seq": self._nav_seq,
-                    "capabilities": self._build_capabilities(),
-                    "backend_status": self._build_backend_status(),
+                    "capabilities": self._build_capabilities(backend_status=bstat),
+                    "backend_status": bstat,
                     "agents": self.agent_registry.public_catalog(),
                     "agent_write_enabled": bool(self.config.stayy_allow_agent_write),
                     "slot": slot,

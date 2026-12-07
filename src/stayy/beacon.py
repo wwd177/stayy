@@ -1048,3 +1048,8 @@ def publish_ios_pwa_and_beacon(
         except Exception as exc:
             _record_state("push_failed")
             return (False, "push_failed", f"同步永久入口异常：{exc}")
+        finally:
+            try:
+                _rmtree_force(stage_dir)
+            except Exception:
+                pass

@@ -49,24 +49,39 @@ DEFAULT_SCAN_TIMEOUT_SEC = 180.0
 DEFAULT_PLAN_TTL_SEC = 90.0
 
 
-def _redact_candidate_path(raw_path: str) -> str:
-    """对候选项路径执行严格前缀与用户名脱敏，仅保留移动端可读的末尾结构。"""
+def _redact_candidate_path(raw_path: str, *, extra_home: Path | None = None) -> str:
+    """对候选项路径执行严格前缀与用户名脱敏（兼容双反斜杠转义、含空格用户名与 `/` 根路径），仅保留移动端可读的末尾结构。"""
     raw = str(raw_path or "").strip()
     if not raw:
         return ""
-    home_orig = str(Path.home()).rstrip("\\/")
-    home_norm = os.path.normcase(os.path.abspath(home_orig))
-    norm_raw = os.path.normcase(raw)
-    if norm_raw == home_norm:
-        return "~"
-    if norm_raw.startswith(home_norm + os.sep) or norm_raw.startswith(home_norm + "/"):
-        rel = raw[len(home_orig) :].lstrip("\\/")
-        return f"~\\{rel}" if rel else "~"
-    parts = Path(raw).parts
+    # 将 repr/JSON 双反斜杠（如 C:\\Users\\foo）归一化为单反斜杠再脱敏
+    norm_slashes = re.sub(r"\\{2,}", r"\\", raw)
+    norm_slashes = re.sub(r"/{2,}", "/", norm_slashes)
+
+    candidate_homes: list[str] = []
+    for hp in (extra_home, Path.home()):
+        if hp is None:
+            continue
+        hs = str(hp)
+        if hs and hs not in {"/", "\\"}:
+            hs_clean = hs.rstrip("\\/")
+            if hs_clean and hs_clean not in candidate_homes:
+                candidate_homes.append(hs_clean)
+
+    norm_raw = os.path.normcase(norm_slashes)
+    for home_orig in candidate_homes:
+        home_norm = os.path.normcase(os.path.abspath(home_orig))
+        if norm_raw == home_norm:
+            return "~"
+        if norm_raw.startswith(home_norm + os.sep) or norm_raw.startswith(home_norm + "/"):
+            rel = norm_slashes[len(home_orig) :].lstrip("\\/")
+            return f"~\\{rel}" if rel else "~"
+
+    parts = Path(norm_slashes).parts
     if len(parts) >= 3 and parts[1].lower() in {"users", "home"}:
         drive = parts[0].rstrip("\\/")
         root_seg = parts[1]
-        prefix = f"{drive}\\{root_seg}\\<user>" if drive else f"{root_seg}\\<user>"
+        prefix = f"{drive}\\{root_seg}\\<user>" if drive else f"/{root_seg}/<user>"
         tail = parts[3:]
         if not tail:
             return prefix
@@ -76,33 +91,56 @@ def _redact_candidate_path(raw_path: str) -> str:
     if len(parts) <= 3:
         drive = parts[0].rstrip("\\/")
         rest = "\\".join(parts[1:])
-        return f"{drive}\\{rest}" if rest else drive
+        return f"{drive}\\{rest}" if (drive and rest) else (norm_slashes if not drive else drive)
     drive = parts[0].rstrip("\\/")
-    return f"{drive}\\...\\{parts[-2]}\\{parts[-1]}"
+    return f"{drive}\\...\\{parts[-2]}\\{parts[-1]}" if drive else f"/.../{parts[-2]}/{parts[-1]}"
 
 
-_WIN_ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\\/\s'\"<>|:,;)]+(?:[\\/][^\\/\s'\"<>|:,;)]+)*)"
+_QUOTED_WIN_PATH_RE = re.compile(
+    r"(['\"])([A-Za-z]:(?:\\+|/+)[^'\"\r\n<>|]+?)\1"
 )
-_WIN_USERS_RE = re.compile(r"([A-Za-z]:[\\/][Uu]sers[\\/])[^\\/\s'\"<>|:,;)]+")
-_UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(/[Hh]ome/)[^/\s'\"<>|:,;)]+")
+_QUOTED_UNIX_HOME_RE = re.compile(
+    r"(['\"])(/+[Hh]ome/+[^'\"\r\n<>|]+?)\1"
+)
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z]:(?:\\+|/+)[^\\/\s'\"<>|:,;)]+(?:(?:\\+|/+)[^\\/\s'\"<>|:,;)]+)*)"
+)
+_WIN_USERS_RE = re.compile(r"([A-Za-z]:(?:\\+|/+)[Uu]sers(?:\\+|/+))[^\\/\s'\"<>|:,;)]+")
+_UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(/+[Hh]ome/+)[^/\s'\"<>|:,;)]+")
 
 
-def _redact_text_paths(text: str) -> str:
-    """从任意错误/日志文本中剥离主目录、系统用户名与绝对盘符前缀。"""
+def _redact_text_paths(text: str, *, extra_home: Path | None = None) -> str:
+    """从任意错误/日志文本中剥离主目录、系统用户名与绝对盘符前缀（兼容 Python OSError repr 双反斜杠与含空格用户名）。"""
     out = str(text or "")
     if not out:
         return ""
-    home_orig = str(Path.home()).rstrip("\\/")
-    if home_orig:
-        home_pat = re.escape(home_orig).replace(r"\\", r"[\\/]")
+    for hp in (extra_home, Path.home()):
+        if hp is None:
+            continue
+        home_orig = str(hp)
+        if not home_orig or home_orig in {"/", "\\"}:
+            continue
+        home_clean = home_orig.rstrip("\\/")
+        if not home_clean:
+            continue
+        # 兼容单反斜杠、双/四反斜杠转义及正斜杠
+        home_pat = re.escape(home_clean).replace(r"\\", r"(?:\\+|/+)")
         out = re.sub(
             home_pat + r"(?=$|[\\/\s'\"<>|:,;)])",
             lambda _m: "~",
             out,
             flags=re.IGNORECASE,
         )
-    out = _WIN_ABS_PATH_RE.sub(lambda m: _redact_candidate_path(m.group(1)), out)
+    # 先整体脱敏带引号的路径（完整覆盖如 'C:\\Users\\John Doe\\Desktop\\secrets.txt'）
+    out = _QUOTED_WIN_PATH_RE.sub(
+        lambda m: f"{m.group(1)}{_redact_candidate_path(m.group(2), extra_home=extra_home)}{m.group(1)}",
+        out,
+    )
+    out = _QUOTED_UNIX_HOME_RE.sub(
+        lambda m: f"{m.group(1)}{_redact_candidate_path(m.group(2), extra_home=extra_home)}{m.group(1)}",
+        out,
+    )
+    out = _WIN_ABS_PATH_RE.sub(lambda m: _redact_candidate_path(m.group(1), extra_home=extra_home), out)
     out = _WIN_USERS_RE.sub(r"\1<user>", out)
     out = _UNIX_HOME_RE.sub(r"\1<user>", out)
     return out
@@ -354,6 +392,7 @@ class AiCleanerService:
         self._scan_cancel_event: threading.Event | None = None
         self._cancel_requested: bool = False
         self._pending_plan: dict[str, Any] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         # 原生纯 Python 引擎始终内建就绪
         self._cached_snap: dict[str, Any] = {
@@ -476,9 +515,12 @@ class AiCleanerService:
                 }
 
             scanner = self._build_scanner()
+            scan_fut = asyncio.ensure_future(
+                asyncio.to_thread(scanner.run_scan, target_zone, cancel_event=cancel_ev)
+            )
             try:
                 raw_data, exit_code = await asyncio.wait_for(
-                    asyncio.to_thread(scanner.run_scan, target_zone, cancel_event=cancel_ev),
+                    asyncio.shield(scan_fut),
                     timeout=self.scan_timeout_sec,
                 )
             except ScanCancelledError:
@@ -491,6 +533,10 @@ class AiCleanerService:
                 }
             except asyncio.TimeoutError:
                 cancel_ev.set()
+                try:
+                    await asyncio.wait_for(scan_fut, timeout=2.0)
+                except Exception:
+                    pass
                 return {
                     "ok": False,
                     "error_code": "timeout",
@@ -498,6 +544,13 @@ class AiCleanerService:
                     "zone": target_zone,
                     "message": f"空间体检超时（>{int(self.scan_timeout_sec)}s），已安全停止扫描",
                 }
+            except asyncio.CancelledError:
+                cancel_ev.set()
+                try:
+                    await asyncio.wait_for(scan_fut, timeout=1.5)
+                except Exception:
+                    pass
+                raise
 
             if self._cancel_requested or cancel_ev.is_set():
                 return {
@@ -507,6 +560,16 @@ class AiCleanerService:
                     "zone": target_zone,
                     "message": "已取消本次空间体检扫描",
                 }
+
+            # 清理过时候选，彻底杜绝已进入 72h 保护期的幽灵 candidateId 残留
+            if target_zone is None:
+                self._raw_candidates_by_id.clear()
+            else:
+                stale_ids = [
+                    k for k, v in self._raw_candidates_by_id.items() if str(v.get("zone") or "") == target_zone
+                ]
+                for sid_k in stale_ids:
+                    self._raw_candidates_by_id.pop(sid_k, None)
 
             # 索引最新原始候选项（供 CustomSelection 按 candidateId 冻结，绝不信任客户端传路径）
             for z_rep in raw_data.get("zones") or []:
@@ -525,10 +588,12 @@ class AiCleanerService:
                 self._last_app_version = projected["appVersion"]
             if target_zone is None:
                 self._last_full_scan = projected
+                self._zone_scans.clear()
             else:
                 self._zone_scans[target_zone] = projected
             return {"ok": True, "scan_id": scan_id, "zone": target_zone, "scan": projected}
         finally:
+            cancel_ev.set()
             self._scan_cancel_event = None
             self._active_scan_id = ""
             self._active_zone = None
@@ -553,7 +618,10 @@ class AiCleanerService:
 
     @staticmethod
     async def _terminate_plan_process(plan: dict[str, Any]) -> None:
-        """取消超时句柄，并向后兼容清理测试中可能手工注入的 mock `proc`/`job`。"""
+        """取消超时句柄与 PLANNING 协作取消事件，并向后兼容清理 mock `proc`/`job`。"""
+        plan_cancel_ev = plan.get("cancel_ev")
+        if isinstance(plan_cancel_ev, threading.Event):
+            plan_cancel_ev.set()
         th = plan.get("timeout_handle")
         if th is not None:
             try:
@@ -660,6 +728,7 @@ class AiCleanerService:
             self._busy_kind = "plan"
             plan_id = f"plan-{uuid.uuid4().hex[:10]}"
             planning_done = asyncio.Event()
+            plan_cancel_ev = threading.Event()
             plan_ref: dict[str, Any] = {
                 "plan_id": plan_id,
                 "state": "PLANNING",
@@ -671,6 +740,7 @@ class AiCleanerService:
                 "expires_mono": time.monotonic() + max(15.0, float(timeout_sec)),
                 "timeout_handle": None,
                 "planning_done": planning_done,
+                "cancel_ev": plan_cancel_ev,
                 "rows": [],
                 "frozen_rows": {},
                 "valid_ids": frozenset(),
@@ -697,6 +767,7 @@ class AiCleanerService:
                 extra_protected_norm=active_prot,
                 custom_candidates=selected_raw_cands,
                 running_procs_fn=scanner._get_process_counts,
+                cancel_event=plan_cancel_ev,
             )
 
             if plan_ref.get("aborted_by") or plan_ref.get("state") == "ABORTING":
@@ -736,11 +807,12 @@ class AiCleanerService:
                     {
                         "id": fr.row_id,
                         "title": fr.title[:160],
-                        "pathLabel": _redact_candidate_path(fr.path)[:200],
+                        "pathLabel": _redact_candidate_path(fr.path, extra_home=roots.user_home)[:200],
                         "sizeBytes": fr.size_bytes,
                         "sizeFormatted": format_bytes_compact(fr.size_bytes),
                         "fileCount": fr.file_count,
                         "action": fr.action[:48],
+                        "recycleMode": bool(fr.recycle_mode),
                     }
                 )
 
@@ -748,7 +820,9 @@ class AiCleanerService:
             loop = asyncio.get_running_loop()
 
             def _on_ttl_expire() -> None:
-                asyncio.create_task(self.cancel_daily_safe_plan(plan_id, force=True, reason="expired"))
+                t = asyncio.create_task(self.cancel_daily_safe_plan(plan_id, force=True, reason="expired"))
+                self._bg_tasks.add(t)
+                t.add_done_callback(self._bg_tasks.discard)
 
             async with self._state_lock:
                 if (
@@ -906,8 +980,8 @@ class AiCleanerService:
             skipped_cnt = int(exec_res.get("skippedCount") or 0)
             err_cnt = int(exec_res.get("errorCount") or 0)
 
-            # 只要处理过至少 1 字节或 1 项，就写入脱敏审计
-            if total_freed > 0 or ok_cnt > 0 or aborted_by:
+            # 所有进入实际提交执行的清理（含部分跳过/失败/中断）均写入脱敏审计，确保历史可核查
+            if total_freed > 0 or ok_cnt > 0 or skipped_cnt > 0 or err_cnt > 0 or aborted_by:
                 prev_stats = await asyncio.to_thread(self.read_local_stats_and_history)
                 await asyncio.to_thread(
                     append_cleaner_audit_entry,
@@ -925,6 +999,18 @@ class AiCleanerService:
                 )
                 await asyncio.to_thread(self.read_local_stats_and_history)
 
+            # 清理完成后剔除已处理路径对应的缓存候选项，避免重复勾选陈旧项
+            if ok_cnt > 0:
+                cleaned_norms = {
+                    os.path.normcase(os.path.abspath(str(r.path))) for r in chosen_rows if r.path
+                }
+                for cid_k in [
+                    k
+                    for k, cobj in self._raw_candidates_by_id.items()
+                    if os.path.normcase(os.path.abspath(str(cobj.get("path") or ""))) in cleaned_norms
+                ]:
+                    self._raw_candidates_by_id.pop(cid_k, None)
+
             if aborted_by:
                 return {
                     "ok": False,
@@ -936,6 +1022,11 @@ class AiCleanerService:
 
             status_txt = "partial" if (skipped_cnt > 0 or err_cnt > 0) else "ok"
             exit_code = 3 if status_txt == "partial" else 0
+            recycle_note = (
+                f"（其中 {format_bytes_compact(total_recycled)} 已移入系统回收站）"
+                if total_recycled > 0
+                else ""
+            )
             return {
                 "ok": True,
                 "status": status_txt,
@@ -950,7 +1041,8 @@ class AiCleanerService:
                 "errorCount": err_cnt,
                 "message": f"已完成安全清理：成功 {ok_cnt} 项"
                 + (f"，跳过 {skipped_cnt} 项" if skipped_cnt else "")
-                + f"，释放 {format_bytes_compact(total_freed)}",
+                + (f"，失败 {err_cnt} 项" if err_cnt else "")
+                + f"，释放 {format_bytes_compact(total_freed)}{recycle_note}",
             }
         except asyncio.CancelledError:
             raise
@@ -1078,6 +1170,12 @@ class AiCleanerService:
             self._cancel_requested = True
         if self._scan_cancel_event is not None:
             self._scan_cancel_event.set()
+        if self._scan_lock.locked():
+            try:
+                await asyncio.wait_for(self._scan_lock.acquire(), timeout=1.0)
+                self._scan_lock.release()
+            except Exception:
+                pass
 
     def _read_legacy_local_history(self) -> tuple[int, int, list[dict[str, Any]]]:
         """只读兼容合并旧版 `%LOCALAPPDATA%/AICleaner` 历史战绩与日志，无外部二进制依赖。"""

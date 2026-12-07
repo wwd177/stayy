@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ class AgentRegistry:
         self.codex_cli_path = codex_cli_path
         self.local_app_data = local_app_data
         self.has_pc_ide_sender = has_pc_ide_sender
+        self._lock = threading.RLock()
         self._specs: dict[str, AgentSpec] = {}
         self._desktop_apps: dict[str, dict[str, Any]] = {}
         self.refresh()
@@ -254,11 +256,11 @@ class AgentRegistry:
             )
 
         # 8. Desktop AI Clients (Doubao Desktop, TRAE CN, Gemini Desktop, Grok Bot, WorkBuddy, etc.)
-        self._desktop_apps = discover_desktop_ai_apps(
+        desktop_apps = discover_desktop_ai_apps(
             overrides.get("custom_desktop_apps"),
             local_app_data=self.local_app_data,
         )
-        for app_id, app_info in self._desktop_apps.items():
+        for app_id, app_info in desktop_apps.items():
             specs[f"app:{app_id}"] = AgentSpec(
                 id=app_id,
                 name=app_info["name"],
@@ -276,23 +278,38 @@ class AgentRegistry:
                 internal_meta={"desktop_entry": app_info},
             )
 
-        self._specs = specs
+        with self._lock:
+            self._desktop_apps = desktop_apps
+            self._specs = specs
 
     def get_agent(self, store_or_id: str) -> AgentSpec | None:
-        return self._specs.get(store_or_id)
+        with self._lock:
+            return self._specs.get(store_or_id)
+
+    def get_spec(self, store_or_id: str) -> AgentSpec | None:
+        return self.get_agent(store_or_id)
+
+    def list_specs(self) -> list[AgentSpec]:
+        with self._lock:
+            return list(self._specs.values())
 
     def native_chat_stores(self) -> set[str]:
+        with self._lock:
+            vals = list(self._specs.values())
         return {
             s.store
-            for s in self._specs.values()
+            for s in vals
             if s.kind in {"native_cli", "openai_api"} and (s.configured or s.store in {"ide", "codex", "cli"})
         }
 
     def all_known_chat_stores(self) -> set[str]:
-        return {s.store for s in self._specs.values() if s.kind in {"native_cli", "openai_api"}}
+        with self._lock:
+            vals = list(self._specs.values())
+        return {s.store for s in vals if s.kind in {"native_cli", "openai_api"}}
 
     def desktop_app_entry(self, app_id: str) -> dict[str, Any] | None:
-        return self._desktop_apps.get((app_id or "").strip().lower())
+        with self._lock:
+            return self._desktop_apps.get((app_id or "").strip().lower())
 
     def launch_desktop_app(
         self,
@@ -315,4 +332,6 @@ class AgentRegistry:
 
     def public_catalog(self) -> list[dict[str, Any]]:
         """Return strictly sanitized agent list for mobile clients (ZERO API keys or local exe paths)."""
-        return [spec.to_public_dict() for spec in self._specs.values()]
+        with self._lock:
+            vals = list(self._specs.values())
+        return [spec.to_public_dict() for spec in vals]

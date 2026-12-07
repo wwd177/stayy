@@ -3,14 +3,38 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 import re
 import sys
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+
+    class _CAT_GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_ulong),
+            ("Data2", ctypes.c_ushort),
+            ("Data3", ctypes.c_ushort),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    _cat_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _cat_ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    _cat_shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(_CAT_GUID),
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _cat_shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    _cat_ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    _cat_ole32.CoTaskMemFree.restype = None
 
 # 8 大内置 AI 专区标识
 VALID_ZONE_SLUGS: frozenset[str] = frozenset(
@@ -284,34 +308,25 @@ def _resolve_windows_downloads_dir(user_home: Path) -> Path:
     """解析 Windows 真实下载目录（支持用户将 Downloads 迁移至非系统盘）。"""
     if sys.platform == "win32":
         try:
-            import uuid as _uuid
-
-            class _GUID(ctypes.Structure):
-                _fields_ = [
-                    ("Data1", ctypes.c_ulong),
-                    ("Data2", ctypes.c_ushort),
-                    ("Data3", ctypes.c_ushort),
-                    ("Data4", ctypes.c_ubyte * 8),
-                ]
-
-            u = _uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}")
-            guid = _GUID(
+            u = uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}")
+            guid = _CAT_GUID(
                 u.time_low,
                 u.time_mid,
                 u.time_hi_version,
                 (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]),
             )
-            p_path = ctypes.c_wchar_p()
-            shell32 = ctypes.windll.shell32
-            ole32 = ctypes.windll.ole32
-            hr = shell32.SHGetKnownFolderPath(
-                ctypes.byref(guid), 0, None, ctypes.byref(p_path)
-            )
-            if hr == 0 and p_path.value:
-                res = Path(p_path.value)
-                ole32.CoTaskMemFree(p_path)
-                if res.is_dir():
-                    return res
+            p_path = ctypes.c_void_p()
+            hr = _cat_shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(p_path))
+            if hr == 0:
+                try:
+                    raw_val = ctypes.wstring_at(p_path.value) if p_path.value else ""
+                finally:
+                    if p_path.value:
+                        _cat_ole32.CoTaskMemFree(p_path)
+                if raw_val:
+                    res = Path(raw_val)
+                    if res.is_dir():
+                        return res
         except Exception:
             pass
     return user_home / "Downloads"
@@ -458,8 +473,31 @@ def format_bytes_compact(size_bytes: int) -> str:
     return "0 B"
 
 
+def normalize_path_key(path: Path | str) -> str:
+    """生成用于安全前缀比较的规范化路径键（兼容 `C:\\` 与 `/` 根路径，不产生双斜杠失效）。"""
+    norm = os.path.normcase(os.path.abspath(str(path)))
+    if len(norm) > 1 and not (len(norm) == 3 and norm[1] == ":" and norm[2] in ("\\", "/")):
+        norm = norm.rstrip("\\/")
+    return norm
+
+
+def is_norm_path_under(norm_path: str, norm_roots: frozenset[str]) -> bool:
+    """判断规范化路径是否等于或位于任一规范化保护根目录下（精确兼容根路径）。"""
+    if not norm_roots or not norm_path:
+        return False
+    for root in norm_roots:
+        if not root:
+            continue
+        if norm_path == root:
+            return True
+        prefix = root if root.endswith(os.sep) else (root + os.sep)
+        if norm_path.startswith(prefix):
+            return True
+    return False
+
+
 def build_hard_protected_roots(roots: ResolvedCleanerRoots) -> frozenset[str]:
-    """构建全局红区硬保护目录规范化集合（绝不允许任何动作删改）。"""
+    """构建全局红区硬保护目录规范化集合（含红区自身联接真实目标，绝不允许任何动作删改）。"""
     protected = [
         roots.user_home / ".gemini" / "antigravity" / "conversations",
         roots.user_home / ".gemini" / "antigravity" / "scratch",
@@ -470,6 +508,13 @@ def build_hard_protected_roots(roots: ResolvedCleanerRoots) -> frozenset[str]:
         roots.user_home / ".claude",
         roots.user_home / ".ssh",
     ]
+    extra_real: list[Path] = []
+    for base_p in protected:
+        try:
+            if os.path.lexists(base_p):
+                extra_real.append(Path(os.path.realpath(base_p)))
+        except OSError:
+            pass
     # 若 ~/.codex 下存在指向外部目录的联接/符号链接，也将真实目标纳入硬保护
     codex_dir = roots.user_home / ".codex"
     if codex_dir.is_dir():
@@ -481,18 +526,14 @@ def build_hard_protected_roots(roots: ResolvedCleanerRoots) -> frozenset[str]:
                         attrs = getattr(st, "st_file_attributes", 0)
                         if ent.is_symlink() or (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
                             real_t = Path(os.path.realpath(ent.path))
-                            protected.append(real_t)
+                            extra_real.append(real_t)
                     except OSError:
                         continue
         except OSError:
             pass
-    return frozenset(os.path.normcase(os.path.abspath(str(p))) for p in protected)
+    return frozenset(normalize_path_key(p) for p in (*protected, *extra_real))
 
 
 def is_under_protected_roots(path: Path, protected_norm: frozenset[str]) -> bool:
     """判断路径是否位于红区硬保护目录或其子路径内。"""
-    norm = os.path.normcase(os.path.abspath(str(path)))
-    for root in protected_norm:
-        if norm == root or norm.startswith(root + os.sep):
-            return True
-    return False
+    return is_norm_path_under(normalize_path_key(path), protected_norm)

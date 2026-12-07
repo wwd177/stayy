@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import http.client
 import ipaddress
 import json
@@ -23,6 +24,22 @@ from ..desktop_tools import ALLOWED_IMAGE_EXTS, is_safe_outbound_file, is_sensit
 from .base import AgentRunResult, AgentTurnCallbacks
 
 logger = logging.getLogger(__name__)
+
+
+_TUN_FAKEIP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_domain_candidate(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h or "." not in h:
+        return False
+    if h in {"localhost", "metadata.google.internal"} or h.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        return True
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -90,9 +107,12 @@ def validate_llm_endpoint_url(
 
     if scheme != "https":
         return False, "公网 OpenAI 兼容端点必须使用 HTTPS 协议", [], False
+    if parsed.username or parsed.password:
+        return False, "API 接口地址禁止包含内嵌用户名或密码", [], False
     if host.lower() in {"metadata.google.internal"}:
         return False, "禁止指向元数据主机名", [], False
 
+    allow_tun_fakeip = _is_public_domain_candidate(host)
     port = explicit_port or 443
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -108,7 +128,12 @@ def validate_llm_endpoint_url(
             ip_obj = ipaddress.ip_address(ip_s)
         except ValueError:
             return False, "API 解析地址无效", [], False
-        if (
+        is_allowed_fakeip = (
+            allow_tun_fakeip
+            and isinstance(ip_obj, ipaddress.IPv4Address)
+            and ip_obj in _TUN_FAKEIP_NET
+        )
+        if not is_allowed_fakeip and (
             not ip_obj.is_global
             or ip_obj.is_private
             or ip_obj.is_loopback
@@ -127,34 +152,49 @@ def validate_llm_endpoint_url(
 class _PinnedHttpConn(http.client.HTTPConnection):
     def __init__(self, host: str, *, pinned_ips: list[str], port: int, timeout: float = 30.0) -> None:
         self._pinned_ips = pinned_ips
+        self._abort_lock = threading.Lock()
+        self._aborted = False
+        self._connecting_sock: socket.socket | None = None
         super().__init__(host, port=port, timeout=timeout)
 
+    def abort(self) -> None:
+        with self._abort_lock:
+            self._aborted = True
+            socks = [self._connecting_sock, self.sock]
+            self._connecting_sock = None
+        for s in socks:
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def connect(self) -> None:
         last_exc: Exception | None = None
         for ip_addr in self._pinned_ips:
-            try:
-                self.sock = socket.create_connection((ip_addr, self.port), self.timeout, self.source_address)
-                return
-            except Exception as exc:
-                last_exc = exc
-        if last_exc is not None:
-            raise last_exc
-        raise OSError("No pinned loopback IPs available")
-
-
-class _PinnedHttpsConn(http.client.HTTPSConnection):
-    def __init__(self, host: str, *, pinned_ips: list[str], port: int, timeout: float = 30.0) -> None:
-        self._pinned_ips = pinned_ips
-        ctx = ssl.create_default_context()
-        super().__init__(host, port=port, timeout=timeout, context=ctx)
-
-    def connect(self) -> None:
-        last_exc: Exception | None = None
-        for ip_addr in self._pinned_ips:
+            with self._abort_lock:
+                if self._aborted:
+                    raise OSError("Connection aborted")
             raw = None
             try:
                 raw = socket.create_connection((ip_addr, self.port), self.timeout, self.source_address)
-                self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                with self._abort_lock:
+                    if self._aborted:
+                        try:
+                            raw.close()
+                        except OSError:
+                            pass
+                        raise OSError("Connection aborted")
+                    self.sock = raw
+                    self._connecting_sock = None
                 return
             except Exception as exc:
                 last_exc = exc
@@ -163,6 +203,83 @@ class _PinnedHttpsConn(http.client.HTTPSConnection):
                         raw.close()
                     except OSError:
                         pass
+                with self._abort_lock:
+                    if self._aborted:
+                        raise OSError("Connection aborted") from exc
+        if last_exc is not None:
+            raise last_exc
+        raise OSError("No pinned loopback IPs available")
+
+
+class _PinnedHttpsConn(http.client.HTTPSConnection):
+    def __init__(self, host: str, *, pinned_ips: list[str], port: int, timeout: float = 30.0) -> None:
+        self._pinned_ips = pinned_ips
+        self._abort_lock = threading.Lock()
+        self._aborted = False
+        self._connecting_sock: socket.socket | None = None
+        ctx = ssl.create_default_context()
+        super().__init__(host, port=port, timeout=timeout, context=ctx)
+
+    def abort(self) -> None:
+        with self._abort_lock:
+            self._aborted = True
+            socks = [self._connecting_sock, self.sock]
+            self._connecting_sock = None
+        for s in socks:
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def connect(self) -> None:
+        last_exc: Exception | None = None
+        for ip_addr in self._pinned_ips:
+            with self._abort_lock:
+                if self._aborted:
+                    raise OSError("Connection aborted")
+            raw = None
+            try:
+                raw = socket.create_connection((ip_addr, self.port), self.timeout, self.source_address)
+                with self._abort_lock:
+                    if self._aborted:
+                        try:
+                            raw.close()
+                        except OSError:
+                            pass
+                        raise OSError("Connection aborted")
+                    self._connecting_sock = raw
+                wrapped = self._context.wrap_socket(raw, server_hostname=self.host)
+                with self._abort_lock:
+                    self._connecting_sock = None
+                    if self._aborted:
+                        try:
+                            wrapped.close()
+                        except OSError:
+                            pass
+                        raise OSError("Connection aborted")
+                    self.sock = wrapped
+                return
+            except Exception as exc:
+                last_exc = exc
+                with self._abort_lock:
+                    self._connecting_sock = None
+                if raw is not None:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                with self._abort_lock:
+                    if self._aborted:
+                        raise OSError("Connection aborted") from exc
         if last_exc is not None:
             raise last_exc
         raise OSError("No pinned HTTPS IPs available")
@@ -341,7 +458,11 @@ def _build_openai_user_content(
             text_notes.append(f"[附件 {p.name}：二进制文件，云端 API 无法直接读取内容]")
             continue
         try:
-            decoded = chunk[:_MAX_API_INLINE_TEXT_BYTES].decode("utf-8", errors="strict")
+            # 增量解码器在截断边界处保留完整多字节 UTF-8 字符，避免切中汉字中间误报乱码
+            decoded = codecs.getincrementaldecoder("utf-8")(errors="strict").decode(
+                chunk[:_MAX_API_INLINE_TEXT_BYTES],
+                final=(total_sz <= _MAX_API_INLINE_TEXT_BYTES),
+            )
         except UnicodeDecodeError:
             decoded = chunk[:_MAX_API_INLINE_TEXT_BYTES].decode("utf-8", errors="replace")
             # Reject high-entropy non-UTF8 files where replacement ratio indicates binary data
@@ -447,6 +568,13 @@ async def run_openai_compat_turn(
             c = active_conn[0]
             active_conn[0] = None
         if c is not None:
+            abort_fn = getattr(c, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                    return
+                except Exception:
+                    pass
             try:
                 sock = getattr(c, "sock", None)
                 if sock is not None:

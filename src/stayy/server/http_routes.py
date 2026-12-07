@@ -77,20 +77,16 @@ class HttpRoutesMixin:
             return template
 
         static_dir = self._resolve_static_dir()
-        required_shell = ["/", "/index.html"]
-        hasher = hashlib.sha256()
-
+        meta_sig: list[tuple[str, int, int]] = []
         html_file = static_dir / "index.html"
         if html_file.is_file() and not html_file.is_symlink() and not _is_reparse_or_link(html_file):
             try:
-                html_bytes = html_file.read_bytes()
-                hasher.update(b"index.html\x00")
-                hasher.update(len(html_bytes).to_bytes(8, "big"))
-                hasher.update(html_bytes)
+                hst = os.lstat(html_file)
+                meta_sig.append(("index.html", int(hst.st_mtime_ns), int(hst.st_size)))
             except OSError:
                 pass
-
         assets_dir_path = static_dir / "assets"
+        asset_entries: list[Path] = []
         if assets_dir_path.is_dir() and not assets_dir_path.is_symlink() and not _is_reparse_or_link(assets_dir_path):
             try:
                 resolved_root = assets_dir_path.resolve(strict=True)
@@ -102,12 +98,37 @@ class HttpRoutesMixin:
                     resolved_item = item.resolve(strict=True)
                     if resolved_item.parent != resolved_root:
                         continue
-                    asset_bytes = resolved_item.read_bytes()
-                    rel_url = f"/assets/{item.name}"
-                    required_shell.append(rel_url)
-                    hasher.update(rel_url.encode("utf-8") + b"\x00")
-                    hasher.update(len(asset_bytes).to_bytes(8, "big"))
-                    hasher.update(asset_bytes)
+                    ast = os.lstat(resolved_item)
+                    meta_sig.append((f"assets/{item.name}", int(ast.st_mtime_ns), int(ast.st_size)))
+                    asset_entries.append(resolved_item)
+            except OSError:
+                pass
+
+        cache_sig = (str(static_dir), template, tuple(meta_sig))
+        cached_sw = getattr(self, "_direct_sw_js_cache", None)
+        if isinstance(cached_sw, tuple) and len(cached_sw) == 2 and cached_sw[0] == cache_sig:
+            return str(cached_sw[1])
+
+        required_shell = ["/", "/index.html"]
+        hasher = hashlib.sha256()
+
+        if html_file.is_file() and not html_file.is_symlink() and not _is_reparse_or_link(html_file):
+            try:
+                html_bytes = html_file.read_bytes()
+                hasher.update(b"index.html\x00")
+                hasher.update(len(html_bytes).to_bytes(8, "big"))
+                hasher.update(html_bytes)
+            except OSError:
+                pass
+
+        for resolved_item in asset_entries:
+            try:
+                asset_bytes = resolved_item.read_bytes()
+                rel_url = f"/assets/{resolved_item.name}"
+                required_shell.append(rel_url)
+                hasher.update(rel_url.encode("utf-8") + b"\x00")
+                hasher.update(len(asset_bytes).to_bytes(8, "big"))
+                hasher.update(asset_bytes)
             except OSError:
                 pass
 
@@ -118,6 +139,7 @@ class HttpRoutesMixin:
             f"const REQUIRED_SHELL = {json.dumps(required_shell)};",
             1,
         )
+        self._direct_sw_js_cache = (cache_sig, sw_js)
         return sw_js
 
     def _host_label(self) -> str:

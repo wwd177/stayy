@@ -2064,8 +2064,18 @@ class ChatRuntimeMixin:
                         await self._broadcast_slots_overview()
                 break
             finally:
+                self._cancelled_reply_ids.discard(reply_id)
+                cur_mid = str(inflight_state.get("msg_id") or "")
+                if cur_mid:
+                    self._cancelled_reply_ids.discard(cur_mid)
+                if len(self._cancelled_reply_ids) > 512:
+                    drop_cnt = len(self._cancelled_reply_ids) - 256
+                    for old_id in list(self._cancelled_reply_ids)[:drop_cnt]:
+                        self._cancelled_reply_ids.discard(old_id)
                 if not handed_off_next and self._slot_inflight.get(chat_slot) is inflight_state:
                     self._slot_inflight.pop(chat_slot, None)
+                if hasattr(self, "_prune_inactive_slots"):
+                    self._prune_inactive_slots()
 
     async def _send_sys_reply(
         self, slot_key: str, text: str, model: str = "", images: list[dict] | None = None
@@ -2163,6 +2173,8 @@ class ChatRuntimeMixin:
             self._active_slot = new_slot
             self._slot_history[new_slot] = []
             self._slot_meta[new_slot] = {"conversation_id": "", "title": "Stayy", "store": prev_store}
+            if hasattr(self, "_prune_inactive_slots"):
+                self._prune_inactive_slots()
             self._ide_watch_sig = ("", "", 0, 0)
             await self._broadcast(
                 {"type": "clear_history", "nav_seq": nav_token, "slot": new_slot, "target_store": prev_store}

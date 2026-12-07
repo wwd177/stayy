@@ -132,7 +132,7 @@ def _install_fake_recycle_bin(monkeypatch: pytest.MonkeyPatch, recycle_dir: Path
     recycle_dir.mkdir(parents=True, exist_ok=True)
     recycled: list[Path] = []
 
-    def _fake_recycle(path: Path, *, recycle_override: Any = None) -> tuple[bool, str]:
+    def _fake_recycle(path: Path, *, recycle_override: Any = None, **_kwargs: Any) -> tuple[bool, str]:
         if recycle_override is not None:
             return recycle_override(path)
         if not path.exists():

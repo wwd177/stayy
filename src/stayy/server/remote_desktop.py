@@ -121,24 +121,38 @@ class RemoteDesktopMixin:
             else Path("__missing__")
         )
         ide_root = self.ide_store_dir if self.ide_store_dir is not None else _default_ide_dir()
-        ide_avail = bool(
-            self._pc_window_sender is not None
-            or ide_exe.is_file()
-            or (ide_root / "brain").is_dir()
-        )
-        codex_cli = self._codex_cli_override or find_codex_cli_executable()
-        codex_avail = bool(codex_cli is not None)
         resolve_fn = wp_attr("resolve_agy_executable", resolve_agy_executable)
         agy_exe = resolve_fn(self.config.agy_executable)
-        cli_avail = bool(shutil.which(agy_exe) or Path(agy_exe).is_file())
+        cache_key = (
+            str(ide_exe),
+            str(ide_root),
+            str(self._codex_cli_override or ""),
+            str(agy_exe),
+        )
+        now_m = time.monotonic()
+        cached = getattr(self, "_backend_status_probe_cache", None)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and cached[0] == cache_key
+            and (now_m - float(cached[1])) < 15.0
+        ):
+            ide_disk_avail, codex_avail, cli_avail = cached[2]
+        else:
+            ide_disk_avail = bool(ide_exe.is_file() or (ide_root / "brain").is_dir())
+            codex_cli = self._codex_cli_override or find_codex_cli_executable()
+            codex_avail = bool(codex_cli is not None)
+            cli_avail = bool(shutil.which(agy_exe) or Path(agy_exe).is_file())
+            self._backend_status_probe_cache = (cache_key, now_m, (ide_disk_avail, codex_avail, cli_avail))
+        ide_avail = bool(self._pc_window_sender is not None or ide_disk_avail)
         return {
             "ide_available": ide_avail,
             "codex_available": codex_avail,
             "cli_available": cli_avail,
         }
 
-    def _build_capabilities(self) -> dict[str, Any]:
-        bstat = self._build_backend_status()
+    def _build_capabilities(self, *, backend_status: dict[str, bool] | None = None) -> dict[str, Any]:
+        bstat = backend_status if backend_status is not None else self._build_backend_status()
         plat = getattr(self, "_platform", None)
         plat_desk_ok = True if plat is None else bool(getattr(plat, "supports_desktop_control", True))
         plat_clip_ok = True if plat is None else bool(getattr(plat, "supports_clipboard", True))

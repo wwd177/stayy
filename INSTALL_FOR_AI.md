@@ -2,7 +2,7 @@
 
 If you are an AI coding agent deploying **Stayy** on a user's **Windows** workstation, follow these deterministic steps.
 
-> **Platform Scope**: Stayy's full feature set (Antigravity IDE UIA inspection, 3.2× fast screen capture & input, desktop Glassmorphic launcher, and `.lnk` shortcut creation) is built for **Windows 10 / 11**. macOS and Linux are not currently supported for desktop host hosting.
+> **Platform Scope**: Stayy's full desktop feature set (Antigravity IDE UIA inspection, `STF1` binary streaming + `3.2×` fast screen capture & input, Win32 native tray, desktop Glassmorphic launcher, and `.lnk` shortcut creation) is built for **Windows 10 / 11**. **Linux Headless** hosts are also supported via `--headless` (and `scripts/install_linux_headless.sh`) for remote AI coding, whitelisted tasks, Git operations, and opt-in PTY terminal access.
 
 ---
 

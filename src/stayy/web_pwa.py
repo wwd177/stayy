@@ -9,6 +9,7 @@ import os
 import secrets
 import sys
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -314,8 +315,10 @@ class WebPwaServer(
             }
         }
         self._unread_slots: dict[str, dict[str, Any]] = {}
+        self._slot_last_touched: dict[str, float] = {DEFAULT_SLOT_KEY: time.monotonic()}
         self._processed_client_ids: OrderedDict[str, float] = OrderedDict()
         self._cancelled_reply_ids: set[str] = set()
+        self._run_stop_event: asyncio.Event | None = None
         self._server_boot_id: str = uuid.uuid4().hex[:12]
         self._nav_seq: int = 0
         self._watch_gen: int = 0
@@ -473,6 +476,35 @@ class WebPwaServer(
     def access_token(self, value: str) -> None:
         self.auth.access_token = (value or "").strip()
 
+    def _prune_inactive_slots(self, max_slots: int = 128) -> None:
+        """Evict oldest idle, non-active slots so long-running servers keep memory bounded."""
+        cur_slot = getattr(self, "_active_slot", DEFAULT_SLOT_KEY)
+        self._slot_last_touched[cur_slot] = time.monotonic()
+        if len(self._slot_history) <= max_slots and len(self._slot_meta) <= max_slots:
+            return
+        protected = {DEFAULT_SLOT_KEY, cur_slot} | set(self._slot_inflight.keys())
+        candidates = sorted(
+            (k for k in (set(self._slot_history.keys()) | set(self._slot_meta.keys())) if k not in protected),
+            key=lambda k: self._slot_last_touched.get(k, 0.0),
+        )
+        excess = max(len(self._slot_history), len(self._slot_meta)) - max_slots
+        sess_map = getattr(self.sessions, "_sessions", None)
+        removed = 0
+        for sk in candidates:
+            if removed >= excess:
+                break
+            if isinstance(sess_map, dict):
+                s_obj = sess_map.get(f"pwa:{sk}")
+                if s_obj is not None and getattr(s_obj, "is_running", False):
+                    continue
+                sess_map.pop(f"pwa:{sk}", None)
+            self._slot_history.pop(sk, None)
+            self._slot_meta.pop(sk, None)
+            self._slot_local_turns.pop(sk, None)
+            self._unread_slots.pop(sk, None)
+            self._slot_last_touched.pop(sk, None)
+            removed += 1
+
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         logger.info(
             "Starting Stayy server at http://%s:%d (LAN: http://%s:%d)",
@@ -552,10 +584,8 @@ class WebPwaServer(
                     st_boot = asyncio.create_task(self.super_teams_service.start_embedded_daemon())
                     self._tasks.add(st_boot)
                     st_boot.add_done_callback(self._tasks.discard)
-                if stop_event is not None:
-                    await stop_event.wait()
-                else:
-                    await asyncio.Future()
+                self._run_stop_event = stop_event if stop_event is not None else asyncio.Event()
+                await self._run_stop_event.wait()
         finally:
             self._shutting_down = True
             shutting_down = True
@@ -632,13 +662,18 @@ class WebPwaServer(
             except Exception as exc:
                 logger.warning("Super Teams SSE shutdown wait error: %s", exc)
             try:
-                await asyncio.wait_for(self.super_teams_service.stop_embedded_daemon(), timeout=3.0)
+                await asyncio.wait_for(self.super_teams_service.stop_embedded_daemon(), timeout=5.0)
             except Exception as exc:
                 logger.warning("Super Teams embedded daemon shutdown wait error: %s", exc)
             try:
-                await asyncio.wait_for(self.ai_cleaner_service.shutdown(), timeout=2.0)
+                await asyncio.wait_for(self.ai_cleaner_service.shutdown(), timeout=2.5)
             except Exception as exc:
                 logger.warning("AI Cleaner shutdown wait error: %s", exc)
+            if hasattr(self.sessions, "shutdown_all"):
+                try:
+                    await asyncio.wait_for(self.sessions.shutdown_all(), timeout=3.0)
+                except Exception as exc:
+                    logger.warning("Sessions shutdown wait error: %s", exc)
             try:
                 await asyncio.wait_for(self.task_runner.cancel_all(reason="server_shutdown"), timeout=3.0)
             except Exception as exc:

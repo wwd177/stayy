@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -23,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ..agents.base import is_path_safe_no_reparse
 from ..agents.cli_adapters import (
@@ -30,8 +30,10 @@ from ..agents.cli_adapters import (
     discover_dsh_installation,
     discover_workbuddy_installation,
 )
+from ..auth import restrict_directory_to_current_user, restrict_file_to_current_user
+from ..config import resolve_agy_executable
 from ..desktop_tools import find_codex_cli_executable
-from .teams_crypto import CredentialVault
+from .teams_crypto import CredentialVault, atomic_replace_with_retry
 
 MAX_STATE_FILE_BYTES = 32 * 1024 * 1024
 
@@ -89,12 +91,9 @@ def _discover_local_env(
     dsh_info = discover_dsh_installation(la)
     wb_info = discover_workbuddy_installation(la)
     cop_info = discover_copilot_installation(la)
-    agy_exe = ""
-    if config is not None and getattr(config, "agy_executable", ""):
-        cand = str(config.agy_executable)
-        agy_exe = shutil.which(cand) or (cand if Path(cand).is_file() else "")
-    else:
-        agy_exe = shutil.which("agy") or ""
+    agy_raw = str(getattr(config, "agy_executable", "") or "agy") if config is not None else "agy"
+    resolved_agy = resolve_agy_executable(agy_raw)
+    agy_exe = shutil.which(resolved_agy) or (resolved_agy if Path(resolved_agy).is_file() else "")
 
     preferred_ws = ""
     for raw_r in (allowed_workspace_roots or []):
@@ -541,6 +540,42 @@ class NativeTeamsStore:
                 except Exception:
                     pass
 
+            # 确保 Stayy 自动共享成员均有对应的私聊会话入口
+            for shared_ag in agents:
+                if not isinstance(shared_ag, dict) or not shared_ag.get("sharedFromStayy"):
+                    continue
+                sid_ag = str(shared_ag.get("id") or "")
+                if not sid_ag:
+                    continue
+                dm_id = f"dm-{sid_ag}"
+                if self.get_chat(dm_id) is None:
+                    now_dm = int(time.time() * 1000)
+                    self._state.setdefault("chats", []).append(
+                        {
+                            "id": dm_id,
+                            "type": "dm",
+                            "agentId": sid_ag,
+                            "name": str(shared_ag.get("name") or sid_ag),
+                            "pinned": False,
+                            "readOnly": True,
+                            "workspaceDir": self._state.get("settings", {}).get("defaultWorkspace", ""),
+                            "unread": 0,
+                            "updatedAt": now_dm,
+                            "messages": [
+                                {
+                                    "id": f"msg-welcome-{sid_ag}-{now_dm}",
+                                    "role": "system",
+                                    "content": f"现在可以开始与 {shared_ag.get('name') or sid_ag} 私聊了。",
+                                    "timestamp": now_dm,
+                                }
+                            ],
+                            "agentSessions": {},
+                            "lastSeenIndex": {},
+                            "tasks": [],
+                        }
+                    )
+                    changed = True
+
             if changed:
                 self.save_now()
 
@@ -563,21 +598,28 @@ class NativeTeamsStore:
             return None
 
     def save_now(self) -> None:
-        """Persist state atomically with `_integritySha1`, stripping all plaintext `apiKey` & runtime `_` fields."""
+        """Persist state atomically with `_integritySha1` (zero deepcopy of chats, ACL-restricted, retry-safe)."""
         with self._lock:
             self._save_seq += 1
             now_ms = int(time.time() * 1000)
             self._state["_saveSeq"] = self._save_seq
             self._state["_savedAt"] = now_ms
 
-            disk_obj = copy.deepcopy(self._state)
-            disk_obj.pop("_integritySha1", None)
-
-            for ag in disk_obj.get("agents", []):
+            sanitized_agents: list[Any] = []
+            for ag in self._state.get("agents", []):
                 if isinstance(ag, dict):
-                    ag["apiKey"] = ""
-                    for priv_k in [k for k in ag.keys() if k.startswith("_")]:
-                        ag.pop(priv_k, None)
+                    sanitized_agents.append(
+                        {
+                            k: ("" if k == "apiKey" else v)
+                            for k, v in ag.items()
+                            if not str(k).startswith("_")
+                        }
+                    )
+                else:
+                    sanitized_agents.append(ag)
+
+            disk_obj = {k: v for k, v in self._state.items() if k != "_integritySha1"}
+            disk_obj["agents"] = sanitized_agents
 
             digest = compute_state_body_digest(disk_obj)
             disk_obj["_integritySha1"] = digest
@@ -585,14 +627,18 @@ class NativeTeamsStore:
 
             raw_text = json.dumps(disk_obj, ensure_ascii=False, indent=2)
             self.data_dir.mkdir(parents=True, exist_ok=True)
+            restrict_directory_to_current_user(self.data_dir)
             tmp_path = self.data_dir / f"agent-wechat-state.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
             tmp_path.write_text(raw_text, encoding="utf-8")
+            restrict_file_to_current_user(tmp_path)
             if self.state_path.is_file():
                 try:
                     shutil.copyfile(self.state_path, self.bak_path)
+                    restrict_file_to_current_user(self.bak_path)
                 except OSError:
                     pass
-            tmp_path.replace(self.state_path)
+            atomic_replace_with_retry(tmp_path, self.state_path)
+            restrict_file_to_current_user(self.state_path)
             self._dirty = False
 
     def schedule_save(self) -> None:
@@ -705,7 +751,15 @@ class NativeTeamsStore:
             msgs = chat.setdefault("messages", [])
             msgs.append(msg)
             if len(msgs) > 500:
-                del msgs[:-500]
+                overflow = len(msgs) - 500
+                del msgs[:overflow]
+                lsi = chat.get("lastSeenIndex")
+                if isinstance(lsi, dict):
+                    for k, idx in list(lsi.items()):
+                        try:
+                            lsi[k] = max(0, int(idx) - overflow)
+                        except (TypeError, ValueError):
+                            lsi[k] = 0
             chat["updatedAt"] = int(msg.get("timestamp") or int(time.time() * 1000))
             self.save_now()
             return msg
@@ -736,12 +790,43 @@ class NativeTeamsStore:
             chat = self.get_chat(chat_id)
             if chat is None:
                 raise KeyError("会话不存在")
-            chat["messages"] = [
-                m for m in chat.get("messages", []) if not (isinstance(m, dict) and m.get("id") == message_id)
+            old_msgs = chat.get("messages", [])
+            del_indices = [
+                i for i, m in enumerate(old_msgs) if isinstance(m, dict) and m.get("id") == message_id
             ]
+            chat["messages"] = [
+                m for m in old_msgs if not (isinstance(m, dict) and m.get("id") == message_id)
+            ]
+            if del_indices:
+                lsi = chat.get("lastSeenIndex")
+                if isinstance(lsi, dict):
+                    for k, raw_idx in list(lsi.items()):
+                        try:
+                            cur_i = int(raw_idx)
+                        except (TypeError, ValueError):
+                            lsi[k] = 0
+                            continue
+                        shift = sum(1 for di in del_indices if di < cur_i)
+                        lsi[k] = max(0, min(len(chat["messages"]), cur_i - shift))
             chat["updatedAt"] = int(time.time() * 1000)
             self.save_now()
             return chat
+
+    @staticmethod
+    def _effective_api_origin(adapter: str, raw_url: str) -> tuple[str, str, int | None]:
+        default_url = (
+            "https://generativelanguage.googleapis.com/v1beta"
+            if adapter == "gemini_api"
+            else "https://api.openai.com/v1"
+        )
+        try:
+            u = urlparse((raw_url or "").strip() or default_url)
+            scheme = (u.scheme or "").lower()
+            host = (u.hostname or "").lower()
+            port = u.port or (443 if scheme == "https" else (80 if scheme == "http" else None))
+            return (scheme, host, port)
+        except Exception:
+            return ("", (raw_url or "").strip().lower(), None)
 
     def upsert_agent(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -769,6 +854,9 @@ class NativeTeamsStore:
                 }
                 self._state.setdefault("agents", []).append(target)
 
+            old_adapter = str(target.get("adapter") or "openai_api")
+            old_origin = self._effective_api_origin(old_adapter, str(target.get("baseUrl") or ""))
+
             for key in (
                 "name",
                 "role",
@@ -786,14 +874,21 @@ class NativeTeamsStore:
             if "enabled" in patch and not patch["enabled"]:
                 target["_userDisabled"] = True
 
+            new_origin = self._effective_api_origin(
+                str(target.get("adapter") or old_adapter),
+                str(target.get("baseUrl") or ""),
+            )
+            has_new_key = isinstance(patch.get("apiKey"), str) and bool(patch["apiKey"].strip())
+            origin_changed = existing is not None and "baseUrl" in patch and old_origin != new_origin
+
             cred_ref = str(target.get("credentialRef") or f"agent-{aid}")
-            if patch.get("clearApiKey") is True:
+            if patch.get("clearApiKey") is True or (origin_changed and not has_new_key):
                 if target.get("credentialRef"):
                     self.vault.delete_secret(str(target["credentialRef"]))
                 target["apiKey"] = ""
                 target.pop("credentialRef", None)
-            elif isinstance(patch.get("apiKey"), str) and patch["apiKey"].strip():
-                clean_key = patch["apiKey"].strip()
+            elif has_new_key:
+                clean_key = str(patch["apiKey"]).strip()
                 target["credentialRef"] = cred_ref
                 self.vault.set_secret(cred_ref, clean_key)
                 target["apiKey"] = clean_key

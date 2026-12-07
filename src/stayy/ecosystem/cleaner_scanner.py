@@ -37,11 +37,74 @@ from .cleaner_catalog import (
     ZoneDefinition,
     build_hard_protected_roots,
     format_bytes_compact,
+    is_norm_path_under,
     is_semantic_sensitive_name,
     is_semantic_sensitive_path,
     is_under_protected_roots,
     make_candidate_id,
+    normalize_path_key,
 )
+
+if sys.platform == "win32":
+
+    class _SCAN_PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class _SCAN_SHQUERYRBINFO(ctypes.Structure):
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("i64Size", ctypes.c_int64),
+            ("i64NumItems", ctypes.c_int64),
+        ]
+
+    class _SCAN_WIN32_FIND_DATAW(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("dwReserved0", wintypes.DWORD),
+            ("dwReserved1", wintypes.DWORD),
+            ("cFileName", wintypes.WCHAR * 260),
+            ("cAlternateFileName", wintypes.WCHAR * 14),
+        ]
+
+    _scan_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _scan_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+    _scan_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _scan_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _scan_k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_SCAN_PROCESSENTRY32W)]
+    _scan_k32.Process32FirstW.restype = wintypes.BOOL
+    _scan_k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_SCAN_PROCESSENTRY32W)]
+    _scan_k32.Process32NextW.restype = wintypes.BOOL
+    _scan_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _scan_k32.CloseHandle.restype = wintypes.BOOL
+    _scan_k32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SCAN_WIN32_FIND_DATAW)]
+    _scan_k32.FindFirstFileW.restype = wintypes.HANDLE
+    _scan_k32.FindClose.argtypes = [wintypes.HANDLE]
+    _scan_k32.FindClose.restype = wintypes.BOOL
+    _scan_k32.GetLogicalDrives.argtypes = []
+    _scan_k32.GetLogicalDrives.restype = wintypes.DWORD
+    _scan_k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _scan_k32.GetDriveTypeW.restype = wintypes.UINT
+    _scan_shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SCAN_SHQUERYRBINFO)]
+    _scan_shell32.SHQueryRecycleBinW.restype = ctypes.c_long
 
 
 class ScanCancelledError(Exception):
@@ -61,60 +124,48 @@ class MeasureStats:
     access_denied_count: int = 0
     io_error_count: int = 0
     newest_write_ts: float = 0.0
+    has_semantic_asset: bool = False
     skipped_reasons: dict[str, int] = field(default_factory=dict)
 
     def add_skip(self, reason: str, count: int = 1) -> None:
         self.skipped_reasons[reason] = self.skipped_reasons.get(reason, 0) + count
 
 
+def _dir_may_intersect_roots(dir_norm: str, roots_norm: frozenset[str]) -> bool:
+    if not roots_norm:
+        return False
+    dir_prefix = dir_norm if dir_norm.endswith(os.sep) else (dir_norm + os.sep)
+    for r in roots_norm:
+        if not r:
+            continue
+        r_prefix = r if r.endswith(os.sep) else (r + os.sep)
+        if dir_norm == r or dir_norm.startswith(r_prefix) or r.startswith(dir_prefix):
+            return True
+    return False
+
+
 def snapshot_running_processes_counts() -> dict[str, int]:
-    """高速获取当前运行进程名计数字典（小写且不含 .exe 后缀）。"""
+    """高速获取当前运行进程名计数字典（小写且不含 .exe 后缀，线程安全无全局 windll 原型竞态）。"""
     counts: dict[str, int] = {}
     if sys.platform == "win32":
         try:
-            # 直接调用 Win32 CreateToolhelp32Snapshot，避免启动 tasklist/powershell 子进程
             TH32CS_SNAPPROCESS = 0x00000002
             INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-            class _PROCESSENTRY32W(ctypes.Structure):
-                _fields_ = [
-                    ("dwSize", wintypes.DWORD),
-                    ("cntUsage", wintypes.DWORD),
-                    ("th32ProcessID", wintypes.DWORD),
-                    ("th32DefaultHeapID", ctypes.c_size_t),
-                    ("th32ModuleID", wintypes.DWORD),
-                    ("cntThreads", wintypes.DWORD),
-                    ("th32ParentProcessID", wintypes.DWORD),
-                    ("pcPriClassBase", ctypes.c_long),
-                    ("dwFlags", wintypes.DWORD),
-                    ("szExeFile", wintypes.WCHAR * 260),
-                ]
-
-            k32 = ctypes.windll.kernel32
-            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-            k32.Process32FirstW.restype = wintypes.BOOL
-            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-            k32.Process32NextW.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-
-            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            snap = _scan_k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
             if snap and snap != INVALID_HANDLE_VALUE:
                 try:
-                    pe = _PROCESSENTRY32W()
-                    pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-                    ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+                    pe = _SCAN_PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(_SCAN_PROCESSENTRY32W)
+                    ok = _scan_k32.Process32FirstW(snap, ctypes.byref(pe))
                     while ok:
                         raw = str(pe.szExeFile or "").strip().lower()
                         if raw:
                             stem = raw[:-4] if raw.endswith(".exe") else raw
                             counts[stem] = counts.get(stem, 0) + 1
-                        ok = k32.Process32NextW(snap, ctypes.byref(pe))
+                        ok = _scan_k32.Process32NextW(snap, ctypes.byref(pe))
                     return counts
                 finally:
-                    k32.CloseHandle(snap)
+                    _scan_k32.CloseHandle(snap)
         except Exception:
             pass
         return counts
@@ -243,22 +294,9 @@ def _query_recycle_bin_stats() -> dict[str, Any]:
     if sys.platform != "win32":
         return {"available": False, "bytes": 0, "items": 0, "formatted": "0 B"}
     try:
-
-        class _SHQUERYRBINFO(ctypes.Structure):
-            if ctypes.sizeof(ctypes.c_void_p) == 4:
-                _pack_ = 4
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("i64Size", ctypes.c_int64),
-                ("i64NumItems", ctypes.c_int64),
-            ]
-
-        info = _SHQUERYRBINFO()
-        info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
-        shell32 = ctypes.windll.shell32
-        shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
-        shell32.SHQueryRecycleBinW.restype = ctypes.c_long
-        hr = shell32.SHQueryRecycleBinW(None, ctypes.byref(info))
+        info = _SCAN_SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(_SCAN_SHQUERYRBINFO)
+        hr = _scan_shell32.SHQueryRecycleBinW(None, ctypes.byref(info))
         if hr == 0:
             sz = max(0, int(info.i64Size))
             cnt = max(0, int(info.i64NumItems))
@@ -277,35 +315,15 @@ def _probe_root_file_size(path: Path) -> tuple[str, int]:
     """O(1) 探测系统核心单文件（如 hiberfil.sys / pagefile.sys），不打开句柄。"""
     if sys.platform == "win32":
         try:
-
-            class _WIN32_FIND_DATAW(ctypes.Structure):
-                _fields_ = [
-                    ("dwFileAttributes", wintypes.DWORD),
-                    ("ftCreationTime", wintypes.FILETIME),
-                    ("ftLastAccessTime", wintypes.FILETIME),
-                    ("ftLastWriteTime", wintypes.FILETIME),
-                    ("nFileSizeHigh", wintypes.DWORD),
-                    ("nFileSizeLow", wintypes.DWORD),
-                    ("dwReserved0", wintypes.DWORD),
-                    ("dwReserved1", wintypes.DWORD),
-                    ("cFileName", wintypes.WCHAR * 260),
-                    ("cAlternateFileName", wintypes.WCHAR * 14),
-                ]
-
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_WIN32_FIND_DATAW)]
-            k32.FindFirstFileW.restype = wintypes.HANDLE
-            k32.FindClose.argtypes = [wintypes.HANDLE]
-            k32.FindClose.restype = wintypes.BOOL
-            fd = _WIN32_FIND_DATAW()
+            fd = _SCAN_WIN32_FIND_DATAW()
             INVALID_HANDLE = ctypes.c_void_p(-1).value
-            h = k32.FindFirstFileW(str(path), ctypes.byref(fd))
+            h = _scan_k32.FindFirstFileW(str(path), ctypes.byref(fd))
             if h and h != INVALID_HANDLE:
                 try:
                     size = (int(fd.nFileSizeHigh) << 32) | int(fd.nFileSizeLow)
                     return "ok", max(0, size)
                 finally:
-                    k32.FindClose(h)
+                    _scan_k32.FindClose(h)
             err = int(ctypes.get_last_error())
             if err in {5, 32}:  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
                 return "access_denied", 0
@@ -327,12 +345,11 @@ def _list_fixed_drives() -> list[Path]:
         return [Path("/")]
     drives: list[Path] = []
     try:
-        k32 = ctypes.windll.kernel32
-        mask = int(k32.GetLogicalDrives())
+        mask = int(_scan_k32.GetLogicalDrives())
         for idx in range(26):
             if mask & (1 << idx):
                 root = f"{chr(65 + idx)}:\\"
-                if int(k32.GetDriveTypeW(root)) == 3:  # DRIVE_FIXED
+                if int(_scan_k32.GetDriveTypeW(root)) == 3:  # DRIVE_FIXED
                     drives.append(Path(root))
     except Exception:
         pass
@@ -363,17 +380,20 @@ class NativeCleanerScanner:
             return frozenset()
         try:
             items = self._protected_paths_fn() or set()
-            return frozenset(os.path.normcase(os.path.abspath(str(p))) for p in items)
+            return frozenset(normalize_path_key(p) for p in items if str(p or "").strip())
         except Exception:
             return frozenset()
 
-    def _is_simulated_denied(self, path: Path) -> bool:
+    def _is_simulated_denied(self, path: Path | str) -> bool:
         if not self.roots.simulate_access_denied_norm:
             return False
-        norm = os.path.normcase(os.path.abspath(str(path)))
-        return any(
-            norm == d or norm.startswith(d + os.sep) for d in self.roots.simulate_access_denied_norm
-        )
+        sim_norm = frozenset(normalize_path_key(p) for p in self.roots.simulate_access_denied_norm if p)
+        return is_norm_path_under(normalize_path_key(path), sim_norm)
+
+    @staticmethod
+    def _record_measure_errors(counters: dict[str, int], ms: MeasureStats) -> None:
+        counters["access_denied"] += ms.access_denied_count
+        counters["io_errors"] += ms.io_error_count
 
     def _check_cancel(self, cancel_event: threading.Event | None) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -428,15 +448,25 @@ class NativeCleanerScanner:
             return st_out
 
         cutoff_ts = time.time() - max(0, int(min_age_days)) * 86400.0
+        all_protected = self._hard_protected | frozenset(
+            normalize_path_key(p) for p in extra_protected_norm if p
+        )
+        sim_norm = frozenset(normalize_path_key(p) for p in self.roots.simulate_access_denied_norm if p)
         stack: list[tuple[Path, int]] = [(root_dir, 0)]
         step_counter = 0
 
         while stack:
             cur_dir, depth = stack.pop()
             self._check_cancel(cancel_event)
-            if self._is_simulated_denied(cur_dir):
+            cur_norm = normalize_path_key(cur_dir)
+            if sim_norm and is_norm_path_under(cur_norm, sim_norm):
                 st_out.access_denied_count += 1
                 continue
+            if is_norm_path_under(cur_norm, all_protected):
+                st_out.add_skip("SkippedProtected")
+                continue
+            check_prot = _dir_may_intersect_roots(cur_norm, all_protected)
+            check_sim = _dir_may_intersect_roots(cur_norm, sim_norm)
             try:
                 it = os.scandir(cur_dir)
             except PermissionError:
@@ -451,8 +481,7 @@ class NativeCleanerScanner:
                     step_counter += 1
                     if (step_counter & 63) == 0:
                         self._check_cancel(cancel_event)
-                    ent_path = Path(ent.path)
-                    if self._is_simulated_denied(ent_path):
+                    if check_sim and is_norm_path_under(normalize_path_key(ent.path), sim_norm):
                         st_out.access_denied_count += 1
                         continue
                     try:
@@ -478,7 +507,7 @@ class NativeCleanerScanner:
 
                     if stat.S_ISDIR(lst.st_mode):
                         if not include_dirs_only and depth < max_depth:
-                            stack.append((ent_path, depth + 1))
+                            stack.append((Path(ent.path), depth + 1))
                         continue
                     if not stat.S_ISREG(lst.st_mode):
                         continue
@@ -489,9 +518,7 @@ class NativeCleanerScanner:
                     if wt > st_out.newest_write_ts:
                         st_out.newest_write_ts = wt
 
-                    if is_under_protected_roots(ent_path, extra_protected_norm) or is_under_protected_roots(
-                        ent_path, self._hard_protected
-                    ):
+                    if check_prot and is_norm_path_under(normalize_path_key(ent.path), all_protected):
                         st_out.add_skip("SkippedProtected")
                         continue
                     attrs = getattr(lst, "st_file_attributes", 0)
@@ -504,6 +531,11 @@ class NativeCleanerScanner:
                     if min_age_days > 0 and wt > cutoff_ts:
                         st_out.recent_skipped += 1
                         st_out.add_skip("SkippedRecent")
+                        continue
+
+                    # 优雅分批截断：单批最多冻结 MAX_PLAN_ENTRIES 项，保留已统计的可释放容量
+                    if st_out.eligible_files >= MAX_PLAN_ENTRIES:
+                        st_out.add_skip("DeferredNextBatch")
                         continue
 
                     st_out.eligible_files += 1
@@ -574,6 +606,8 @@ class NativeCleanerScanner:
                     except OSError:
                         st_out.io_error_count += 1
                         continue
+                    if is_semantic_sensitive_name(ent.name):
+                        st_out.has_semantic_asset = True
                     is_rep, _ = _is_entry_reparse_or_cloud(lst)
                     if is_rep:
                         st_out.junction_count += 1
@@ -615,20 +649,16 @@ class NativeCleanerScanner:
         extra_paths: list[str] | None = None,
         process_lock_names: tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        # 若单候选文件数超出冻结上限，降级为只读保护跳过
+        # 逐文件扫描超出单批上限时已在 measure_sweep_dir 优雅截断，此处仅附加可读提示（绝不归零误杀目录回收）
         skips = dict(skipped_reasons or {})
         eff_tier = tier
         eff_action = action_type
         eff_can_select = bool(can_select)
         eff_rec = bool(is_recommended)
         eff_reason = reason
-        if eff_action != "None" and file_count > MAX_PLAN_ENTRIES:
-            skips["SkippedPlanLimit"] = file_count - MAX_PLAN_ENTRIES
-            eff_tier = "ProtectedSkipped"
-            eff_action = "None"
-            eff_can_select = False
-            eff_rec = False
-            eff_reason = f"单候选文件数 ({file_count}) 超过冻结上限 {MAX_PLAN_ENTRIES}，已降级只读保护"
+        deferred_cnt = int(skips.get("DeferredNextBatch") or 0)
+        if deferred_cnt > 0 and eff_action in {"SweepExpiredFiles", "OfflineSweepFilesKeepSkeleton"}:
+            eff_reason = f"{eff_reason}（单批安全冻结前 {MAX_PLAN_ENTRIES:,} 项，剩余 {deferred_cnt:,} 项可再次清理）"
 
         if eff_tier == "SafeOnline":
             badge = "绿 · 在线安全"
@@ -765,45 +795,45 @@ class NativeCleanerScanner:
         junc_cnt = 0
         recent_cnt = 0
         try:
-            entries = list(os.scandir(target))
+            it_rec = os.scandir(target)
         except PermissionError:
             counters["access_denied"] += 1
             return
         except OSError:
             counters["io_errors"] += 1
             return
-        for ent in entries:
-            self._check_cancel(cancel_event)
-            ep = Path(ent.path)
-            if is_semantic_sensitive_name(ent.name):
-                continue
-            try:
-                lst = ent.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            is_rep, is_cloud = _is_entry_reparse_or_cloud(lst)
-            if is_rep or is_cloud:
-                junc_cnt += 1
-                continue
-            if stat.S_ISDIR(lst.st_mode):
-                ms = self.measure_dir_total(ep, cancel_event=cancel_event)
-                counters["access_denied"] += ms.access_denied_count
-                counters["io_errors"] += ms.io_error_count
-                junc_cnt += ms.junction_count
-                if ms.junction_count > 0 or ms.access_denied_count > 0:
+        with it_rec:
+            for ent in it_rec:
+                self._check_cancel(cancel_event)
+                ep = Path(ent.path)
+                if is_semantic_sensitive_name(ent.name):
                     continue
-                if ms.newest_write_ts > cutoff_ts:
-                    recent_cnt += 1
+                try:
+                    lst = ent.stat(follow_symlinks=False)
+                except OSError:
                     continue
-                total_b += ms.total_bytes
-                total_f += max(1, ms.total_files)
-            elif stat.S_ISREG(lst.st_mode):
-                wt = float(lst.st_mtime)
-                if wt > cutoff_ts:
-                    recent_cnt += 1
+                is_rep, is_cloud = _is_entry_reparse_or_cloud(lst)
+                if is_rep or is_cloud:
+                    junc_cnt += 1
                     continue
-                total_b += int(lst.st_size)
-                total_f += 1
+                if stat.S_ISDIR(lst.st_mode):
+                    ms = self.measure_dir_total(ep, cancel_event=cancel_event)
+                    self._record_measure_errors(counters, ms)
+                    junc_cnt += ms.junction_count
+                    if ms.junction_count > 0 or ms.access_denied_count > 0 or ms.io_error_count > 0 or ms.has_semantic_asset:
+                        continue
+                    if ms.newest_write_ts > cutoff_ts:
+                        recent_cnt += 1
+                        continue
+                    total_b += ms.total_bytes
+                    total_f += max(1, ms.total_files)
+                elif stat.S_ISREG(lst.st_mode):
+                    wt = float(lst.st_mtime)
+                    if wt > cutoff_ts:
+                        recent_cnt += 1
+                        continue
+                    total_b += int(lst.st_size)
+                    total_f += 1
         if total_b <= 0 or total_f <= 0:
             return
         cands.append(
@@ -991,60 +1021,69 @@ class NativeCleanerScanner:
         if brain_dir.is_dir() and is_path_safe_no_reparse(brain_dir):
             now_ts = time.time()
             try:
-                brain_ents = list(os.scandir(brain_dir))
+                with os.scandir(brain_dir) as it_brain:
+                    for ent in it_brain:
+                        self._check_cancel(cancel_event)
+                        try:
+                            blst = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        is_rep, is_cloud = _is_entry_reparse_or_cloud(blst)
+                        if is_rep or is_cloud or not stat.S_ISDIR(blst.st_mode):
+                            continue
+                        sub = Path(ent.path)
+                        ms = self.measure_dir_total(sub, cancel_event=cancel_event)
+                        self._record_measure_errors(counters, ms)
+                        if ms.total_bytes < 10 * 1024 * 1024:
+                            continue
+                        age_hours = (now_ts - ms.newest_write_ts) / 3600.0
+                        age_days = age_hours / 24.0
+                        short_name = ent.name[:8]
+                        if age_hours < HARD_ACTIVE_FLOOR_HOURS or age_days < self.roots.workspace_min_age_days:
+                            cands.append(
+                                self._make_cand(
+                                    zone_slug=z,
+                                    title=f"会话产物 brain/{short_name}...",
+                                    category="会话产物",
+                                    path=sub,
+                                    tier="ProtectedSkipped",
+                                    action_type="None",
+                                    size_bytes=ms.total_bytes,
+                                    file_count=ms.total_files,
+                                    can_select=False,
+                                    reason=(
+                                        "72 小时内活跃会话，硬保护跳过"
+                                        if age_hours < HARD_ACTIVE_FLOOR_HOURS
+                                        else f"不足 {self.roots.workspace_min_age_days} 天宽限期，暂保护跳过"
+                                    ),
+                                )
+                            )
+                        else:
+                            cands.append(
+                                self._make_cand(
+                                    zone_slug=z,
+                                    title=f"历史会话产物 brain/{short_name}...",
+                                    category="历史会话产物",
+                                    path=sub,
+                                    tier="RecycleCandidate",
+                                    action_type="RecycleDirectoryOrFile",
+                                    size_bytes=ms.total_bytes,
+                                    file_count=ms.total_files,
+                                    can_select=(
+                                        ms.junction_count == 0
+                                        and ms.access_denied_count == 0
+                                        and ms.io_error_count == 0
+                                        and not ms.has_semantic_asset
+                                    ),
+                                    min_age_days=self.roots.workspace_min_age_days,
+                                    junction_count=ms.junction_count,
+                                    reason=f"超 {self.roots.workspace_min_age_days} 天未活动的会话附件/产物，移入回收站可恢复",
+                                )
+                            )
             except PermissionError:
                 counters["access_denied"] += 1
-                brain_ents = []
             except OSError:
-                brain_ents = []
-            for ent in brain_ents:
-                self._check_cancel(cancel_event)
-                if not ent.is_dir(follow_symlinks=False):
-                    continue
-                sub = Path(ent.path)
-                ms = self.measure_dir_total(sub, cancel_event=cancel_event)
-                counters["access_denied"] += ms.access_denied_count
-                if ms.total_bytes < 10 * 1024 * 1024:
-                    continue
-                age_hours = (now_ts - ms.newest_write_ts) / 3600.0
-                age_days = age_hours / 24.0
-                short_name = ent.name[:8]
-                if age_hours < HARD_ACTIVE_FLOOR_HOURS or age_days < self.roots.workspace_min_age_days:
-                    cands.append(
-                        self._make_cand(
-                            zone_slug=z,
-                            title=f"会话产物 brain/{short_name}...",
-                            category="会话产物",
-                            path=sub,
-                            tier="ProtectedSkipped",
-                            action_type="None",
-                            size_bytes=ms.total_bytes,
-                            file_count=ms.total_files,
-                            can_select=False,
-                            reason=(
-                                "72 小时内活跃会话，硬保护跳过"
-                                if age_hours < HARD_ACTIVE_FLOOR_HOURS
-                                else f"不足 {self.roots.workspace_min_age_days} 天宽限期，暂保护跳过"
-                            ),
-                        )
-                    )
-                else:
-                    cands.append(
-                        self._make_cand(
-                            zone_slug=z,
-                            title=f"历史会话产物 brain/{short_name}...",
-                            category="历史会话产物",
-                            path=sub,
-                            tier="RecycleCandidate",
-                            action_type="RecycleDirectoryOrFile",
-                            size_bytes=ms.total_bytes,
-                            file_count=ms.total_files,
-                            can_select=(ms.junction_count == 0),
-                            min_age_days=self.roots.workspace_min_age_days,
-                            junction_count=ms.junction_count,
-                            reason=f"超 {self.roots.workspace_min_age_days} 天未活动的会话附件/产物，移入回收站可恢复",
-                        )
-                    )
+                counters["io_errors"] += 1
 
         # 6. 离线 Electron 缓存
         ag_procs = ZONE_BY_SLUG[z].process_names
@@ -1171,26 +1210,34 @@ class NativeCleanerScanner:
                 cancel_event=cancel_event,
             )
 
-        # 扫描工作区约定临时目录汇总
+        # 融合扫描工作区：先评估一级子目录（严格豁免含 .git/语义敏感资产的源码仓库），非整目录回收子树内再搜集约定临时缓存，避免双重遍历与重复计费
         scratch_paths: list[str] = []
         scratch_bytes = 0
         scratch_files = 0
         now_ts = time.time()
+        min_ws_bytes = self.roots.workspace_min_size_mb * 1024 * 1024
         for ws_root in self.roots.extra_workspace_roots:
             if not ws_root.is_dir() or not is_path_safe_no_reparse(ws_root):
                 continue
-            stack: list[tuple[Path, int]] = [(ws_root, 0)]
-            while stack:
-                cur, depth = stack.pop()
-                self._check_cancel(cancel_event)
-                if depth > 5:
-                    continue
-                try:
-                    entries = list(os.scandir(cur))
-                except OSError:
-                    continue
-                for ent in entries:
-                    if not ent.is_dir(follow_symlinks=False):
+            try:
+                it_ws = os.scandir(ws_root)
+            except PermissionError:
+                counters["access_denied"] += 1
+                continue
+            except OSError:
+                counters["io_errors"] += 1
+                continue
+
+            sub_roots_for_scratch: list[Path] = []
+            with it_ws:
+                for ent in it_ws:
+                    self._check_cancel(cancel_event)
+                    try:
+                        elst = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    is_rep, is_cloud = _is_entry_reparse_or_cloud(elst)
+                    if is_rep or is_cloud or not stat.S_ISDIR(elst.st_mode):
                         continue
                     low = ent.name.lower()
                     if low in WORKSPACE_SKIP_WALK_DIRS:
@@ -1198,47 +1245,99 @@ class NativeCleanerScanner:
                     ep = Path(ent.path)
                     if low in WORKSPACE_SCRATCH_DIR_NAMES:
                         ms = self.measure_dir_total(ep, cancel_event=cancel_event)
+                        self._record_measure_errors(counters, ms)
                         age_h = (now_ts - ms.newest_write_ts) / 3600.0 if ms.newest_write_ts > 0 else 999.0
-                        if ms.total_bytes > 0 and ms.junction_count == 0 and age_h >= HARD_ACTIVE_FLOOR_HOURS:
+                        if (
+                            ms.total_bytes > 0
+                            and ms.junction_count == 0
+                            and ms.access_denied_count == 0
+                            and ms.io_error_count == 0
+                            and not ms.has_semantic_asset
+                            and age_h >= HARD_ACTIVE_FLOOR_HOURS
+                        ):
                             scratch_paths.append(str(ep))
                             scratch_bytes += ms.total_bytes
                             scratch_files += max(1, ms.total_files)
-                    else:
-                        stack.append((ep, depth + 1))
-
-            # 扫描超期大目录 (>= WorkspaceMinSizeMB 且 > WorkspaceMinAgeDays)
-            min_bytes = self.roots.workspace_min_size_mb * 1024 * 1024
-            try:
-                for ent in os.scandir(ws_root):
-                    self._check_cancel(cancel_event)
-                    if not ent.is_dir(follow_symlinks=False):
                         continue
-                    if ent.name.lower() in WORKSPACE_SKIP_WALK_DIRS or is_semantic_sensitive_name(ent.name):
+                    if is_semantic_sensitive_name(ent.name):
                         continue
-                    ep = Path(ent.path)
+                    # 快速探针：如果顶层目录直接包含 .git，立即识别为源码仓库，绝不整目录推荐回收，仅在其内部收集安全临时缓存
+                    if os.path.lexists(ep / ".git"):
+                        sub_roots_for_scratch.append(ep)
+                        continue
                     ms = self.measure_dir_total(ep, cancel_event=cancel_event)
-                    if ms.total_bytes < min_bytes or ms.junction_count > 0 or ms.access_denied_count > 0:
-                        continue
-                    age_days = (now_ts - ms.newest_write_ts) / 86400.0 if ms.newest_write_ts > 0 else 999.0
-                    if age_days >= self.roots.workspace_min_age_days and (age_days * 24.0) >= HARD_ACTIVE_FLOOR_HOURS:
-                        cands.append(
-                            self._make_cand(
-                                zone_slug=z,
-                                title=f"工作区过期大目录 ({ent.name})",
-                                category="工作区归档",
-                                path=ep,
-                                tier="RecycleCandidate",
-                                action_type="RecycleDirectoryOrFile",
-                                size_bytes=ms.total_bytes,
-                                file_count=ms.total_files,
-                                can_select=True,
-                                is_recommended=bool(HIGH_CONFIDENCE_DIR_RE.match(ent.name)),
-                                min_age_days=self.roots.workspace_min_age_days,
-                                reason=f"超过 {self.roots.workspace_min_age_days} 天未修改的超大目录，移入回收站可撤销",
+                    self._record_measure_errors(counters, ms)
+                    is_recyclable_archive = (
+                        ms.total_bytes >= min_ws_bytes
+                        and ms.junction_count == 0
+                        and ms.access_denied_count == 0
+                        and ms.io_error_count == 0
+                        and not ms.has_semantic_asset
+                    )
+                    if is_recyclable_archive:
+                        age_days = (now_ts - ms.newest_write_ts) / 86400.0 if ms.newest_write_ts > 0 else 999.0
+                        if age_days >= self.roots.workspace_min_age_days and (age_days * 24.0) >= HARD_ACTIVE_FLOOR_HOURS:
+                            cands.append(
+                                self._make_cand(
+                                    zone_slug=z,
+                                    title=f"工作区过期大目录 ({ent.name})",
+                                    category="工作区归档",
+                                    path=ep,
+                                    tier="RecycleCandidate",
+                                    action_type="RecycleDirectoryOrFile",
+                                    size_bytes=ms.total_bytes,
+                                    file_count=ms.total_files,
+                                    can_select=True,
+                                    is_recommended=bool(HIGH_CONFIDENCE_DIR_RE.match(ent.name)),
+                                    min_age_days=self.roots.workspace_min_age_days,
+                                    reason=f"超过 {self.roots.workspace_min_age_days} 天未修改的超大非代码归档目录，移入回收站可撤销",
+                                )
                             )
-                        )
-            except OSError:
-                pass
+                            # 已纳入整目录回收的归档不再重复归集其内部 scratch 子目录
+                            continue
+                    sub_roots_for_scratch.append(ep)
+
+            stack: list[tuple[Path, int]] = [(sr, 1) for sr in sub_roots_for_scratch]
+            while stack:
+                cur, depth = stack.pop()
+                self._check_cancel(cancel_event)
+                if depth > 5:
+                    continue
+                try:
+                    it_sub = os.scandir(cur)
+                except OSError:
+                    continue
+                with it_sub:
+                    for ent in it_sub:
+                        self._check_cancel(cancel_event)
+                        try:
+                            slst = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        is_rep, is_cloud = _is_entry_reparse_or_cloud(slst)
+                        if is_rep or is_cloud or not stat.S_ISDIR(slst.st_mode):
+                            continue
+                        low = ent.name.lower()
+                        if low in WORKSPACE_SKIP_WALK_DIRS:
+                            continue
+                        ep = Path(ent.path)
+                        if low in WORKSPACE_SCRATCH_DIR_NAMES:
+                            ms = self.measure_dir_total(ep, cancel_event=cancel_event)
+                            self._record_measure_errors(counters, ms)
+                            age_h = (now_ts - ms.newest_write_ts) / 3600.0 if ms.newest_write_ts > 0 else 999.0
+                            if (
+                                ms.total_bytes > 0
+                                and ms.junction_count == 0
+                                and ms.access_denied_count == 0
+                                and ms.io_error_count == 0
+                                and not ms.has_semantic_asset
+                                and age_h >= HARD_ACTIVE_FLOOR_HOURS
+                            ):
+                                scratch_paths.append(str(ep))
+                                scratch_bytes += ms.total_bytes
+                                scratch_files += max(1, ms.total_files)
+                        else:
+                            stack.append((ep, depth + 1))
 
         if scratch_paths and scratch_bytes > 0:
             cands.append(
@@ -1343,7 +1442,14 @@ class NativeCleanerScanner:
                     self._check_cancel(cancel_event)
                     ep = Path(ent.path)
                     ms = self.measure_dir_total(ep, cancel_event=cancel_event)
-                    if ms.total_bytes < 1024 * 1024 or ms.junction_count > 0:
+                    self._record_measure_errors(counters, ms)
+                    if (
+                        ms.total_bytes < 1024 * 1024
+                        or ms.junction_count > 0
+                        or ms.access_denied_count > 0
+                        or ms.io_error_count > 0
+                        or ms.has_semantic_asset
+                    ):
                         continue
                     age_h = (now_ts - ms.newest_write_ts) / 3600.0 if ms.newest_write_ts > 0 else 999.0
                     if age_h >= HARD_ACTIVE_FLOOR_HOURS:
@@ -1454,7 +1560,7 @@ class NativeCleanerScanner:
                         continue
                     if stat.S_ISDIR(lst.st_mode):
                         ms = self.measure_dir_total(ep, cancel_event=cancel_event)
-                        counters["access_denied"] += ms.access_denied_count
+                        self._record_measure_errors(counters, ms)
                         if ms.total_bytes > 0:
                             cands.append(
                                 self._make_cand(
@@ -1492,7 +1598,7 @@ class NativeCleanerScanner:
         ):
             if rel.is_dir():
                 ms = self.measure_dir_total(rel, cancel_event=cancel_event)
-                counters["access_denied"] += ms.access_denied_count
+                self._record_measure_errors(counters, ms)
                 if ms.total_bytes > 0:
                     cands.append(
                         self._make_cand(
@@ -1564,10 +1670,11 @@ class NativeCleanerScanner:
             ("LM Studio 本地模型 (.cache/lm-studio)", u / ".cache" / "lm-studio", ""),
         )
         for title, path, cmd in radar_targets:
+            self._check_cancel(cancel_event)
             if not path.is_dir():
                 continue
             ms = self.measure_dir_total(path, cancel_event=cancel_event)
-            counters["access_denied"] += ms.access_denied_count
+            self._record_measure_errors(counters, ms)
             if ms.total_bytes <= 0:
                 continue
             disp_title = title
@@ -1650,6 +1757,7 @@ class NativeCleanerScanner:
             ws_store = ide_dir / "User" / "workspaceStorage"
             if ws_store.is_dir():
                 ms = self.measure_dir_total(ws_store, cancel_event=cancel_event)
+                self._record_measure_errors(counters, ms)
                 if ms.total_bytes > 0:
                     cands.append(
                         self._make_cand(
@@ -1694,8 +1802,10 @@ class NativeCleanerScanner:
                 (f"Roo Code 插件数据 ({ide})", r / ide / "User" / "globalStorage" / "rooveterinaryinc.roo-cline")
             )
         for title, p in plugin_dirs:
+            self._check_cancel(cancel_event)
             if p.is_dir():
                 ms = self.measure_dir_total(p, cancel_event=cancel_event)
+                self._record_measure_errors(counters, ms)
                 if ms.total_bytes > 0:
                     cands.append(
                         self._make_cand(
@@ -1727,31 +1837,37 @@ class NativeCleanerScanner:
                 if depth > 3:
                     continue
                 try:
-                    for ent in os.scandir(cur):
-                        ep = Path(ent.path)
-                        if ent.is_dir(follow_symlinks=False):
-                            stack.append((ep, depth + 1))
-                        elif ent.is_file(follow_symlinks=False) and ent.name.lower().endswith(".vhdx"):
+                    with os.scandir(cur) as it_v:
+                        for ent in it_v:
+                            self._check_cancel(cancel_event)
                             try:
-                                sz = int(ent.stat(follow_symlinks=False).st_size)
+                                vlst = ent.stat(follow_symlinks=False)
                             except OSError:
-                                sz = 0
-                            if sz > 0:
-                                cands.append(
-                                    self._make_cand(
-                                        zone_slug=z,
-                                        title=f"{label} ({ent.name})",
-                                        category="VHDX 虚拟盘",
-                                        path=ep,
-                                        tier="ProtectedSkipped",
-                                        action_type="None",
-                                        size_bytes=sz,
-                                        file_count=1,
-                                        is_readonly_diag=True,
-                                        official_command=cmd,
-                                        reason="虚拟盘文件严禁直接删除，请按官方命令停机压缩瘦身",
+                                continue
+                            is_rep, _ = _is_entry_reparse_or_cloud(vlst)
+                            if is_rep:
+                                continue
+                            ep = Path(ent.path)
+                            if stat.S_ISDIR(vlst.st_mode):
+                                stack.append((ep, depth + 1))
+                            elif stat.S_ISREG(vlst.st_mode) and ent.name.lower().endswith(".vhdx"):
+                                sz = int(vlst.st_size)
+                                if sz > 0:
+                                    cands.append(
+                                        self._make_cand(
+                                            zone_slug=z,
+                                            title=f"{label} ({ent.name})",
+                                            category="VHDX 虚拟盘",
+                                            path=ep,
+                                            tier="ProtectedSkipped",
+                                            action_type="None",
+                                            size_bytes=sz,
+                                            file_count=1,
+                                            is_readonly_diag=True,
+                                            official_command=cmd,
+                                            reason="虚拟盘文件严禁直接删除，请按官方命令停机压缩瘦身",
+                                        )
                                     )
-                                )
                 except OSError:
                     continue
 
@@ -1773,6 +1889,7 @@ class NativeCleanerScanner:
                 sp = cr / sub_name
                 if sp.is_dir():
                     ms = self.measure_dir_total(sp, cancel_event=cancel_event)
+                    self._record_measure_errors(counters, ms)
                     if ms.total_bytes > 0:
                         cands.append(
                             self._make_cand(
@@ -2086,6 +2203,7 @@ class NativeCleanerScanner:
             overall = "ok"
             exit_code = 0
 
+        self._check_cancel(cancel_event)
         raw = {
             "schemaVersion": "1.0",
             "appVersion": "3.0.0-native",

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +18,33 @@ from .base import CREATE_NO_WINDOW, is_path_safe_no_reparse, is_process_elevated
 from ..tunnel_utils import sanitized_subprocess_env
 
 APP_ID_RE = re.compile(r"^[a-z0-9_]{2,32}$")
+
+if sys.platform == "win32":
+    from ctypes import wintypes as _wintypes
+
+    class _DA_PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", _wintypes.DWORD),
+            ("cntUsage", _wintypes.DWORD),
+            ("th32ProcessID", _wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", _wintypes.DWORD),
+            ("cntThreads", _wintypes.DWORD),
+            ("th32ParentProcessID", _wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", _wintypes.DWORD),
+            ("szExeFile", _wintypes.WCHAR * 260),
+        ]
+
+    _da_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _da_k32.CreateToolhelp32Snapshot.argtypes = [_wintypes.DWORD, _wintypes.DWORD]
+    _da_k32.CreateToolhelp32Snapshot.restype = _wintypes.HANDLE
+    _da_k32.Process32FirstW.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_DA_PROCESSENTRY32W)]
+    _da_k32.Process32FirstW.restype = _wintypes.BOOL
+    _da_k32.Process32NextW.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_DA_PROCESSENTRY32W)]
+    _da_k32.Process32NextW.restype = _wintypes.BOOL
+    _da_k32.CloseHandle.argtypes = [_wintypes.HANDLE]
+    _da_k32.CloseHandle.restype = _wintypes.BOOL
 
 
 def _default_desktop_app_specs(local_app_data: Path | None = None) -> list[dict[str, Any]]:
@@ -179,25 +208,37 @@ def is_pe_executable_file(path: Path) -> bool:
 def _running_process_names_win32() -> set[str]:
     if sys.platform != "win32":
         return set()
+    names: set[str] = set()
     try:
-        res = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        names: set[str] = set()
-        for line in (res.stdout or "").splitlines():
-            if line.startswith('"'):
-                img = line.split('"', 2)[1].strip().lower()
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        snap = _da_k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return names
+        try:
+            pe = _DA_PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_DA_PROCESSENTRY32W)
+            ok = _da_k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                img = str(pe.szExeFile or "").strip().lower()
                 if img:
                     names.add(img)
+                ok = _da_k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            _da_k32.CloseHandle(snap)
         return names
     except Exception:
-        return set()
+        return names
+
+
+def _reap_spawned_popen(proc: Any) -> None:
+    if isinstance(proc, subprocess.Popen):
+        def _waiter() -> None:
+            try:
+                proc.wait()
+            except Exception:
+                pass
+        threading.Thread(target=_waiter, name="stayy-app-reap", daemon=True).start()
 
 
 def _focus_window_by_process_win32(process_stem: str) -> bool:
@@ -418,7 +459,7 @@ def launch_desktop_ai_app(
             return True, True, f"已将「{registered_entry['name']}」置前到电脑屏幕，请在放大镜中操作"
         # App may be minimized to system tray without a visible HWND: wake single-instance window cleanly
         try:
-            allowed_wake, _ = _run_spawn_guarded(
+            allowed_wake, wake_proc = _run_spawn_guarded(
                 lambda: subprocess.Popen(
                     [str(exe_path)],
                     cwd=str(exe_path.parent),
@@ -426,6 +467,7 @@ def launch_desktop_ai_app(
                     close_fds=True,
                 )
             )
+            _reap_spawned_popen(wake_proc)
             if not allowed_wake:
                 return False, False, "配对已撤销，应用启动已拦截"
             for _ in range(4):
@@ -439,7 +481,7 @@ def launch_desktop_ai_app(
         return True, False, f"「{registered_entry['name']}」已在运行但未能自动置前（已保持画面只读提示，请切屏核对）"
 
     try:
-        allowed_start, _ = _run_spawn_guarded(
+        allowed_start, start_proc = _run_spawn_guarded(
             lambda: subprocess.Popen(
                 [str(exe_path)],
                 cwd=str(exe_path.parent),
@@ -447,6 +489,7 @@ def launch_desktop_ai_app(
                 close_fds=True,
             )
         )
+        _reap_spawned_popen(start_proc)
     except Exception as exc:
         return False, False, f"启动「{registered_entry['name']}」失败：{exc}"
     if not allowed_start:

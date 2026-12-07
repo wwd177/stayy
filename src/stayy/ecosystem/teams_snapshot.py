@@ -12,6 +12,7 @@ Preserves full format & safety parity with `snapshots/snap-*.json`:
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import json
 import os
@@ -25,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..auth import restrict_directory_to_current_user, restrict_file_to_current_user
+from .teams_crypto import atomic_replace_with_retry
 from .teams_workspace import (
     is_blocked_sensitive_rel_path,
     is_unc_path,
@@ -148,8 +151,8 @@ class WorkspaceScanState:
             return True
         if not self.last_scanned_rel_path:
             return False
-        a_parts = str(rel_path).split("/")
-        b_parts = self.last_scanned_rel_path.split("/")
+        a_parts = _normalize_rel_key(str(rel_path)).split("/")
+        b_parts = _normalize_rel_key(self.last_scanned_rel_path).split("/")
         for a_seg, b_seg in zip(a_parts, b_parts):
             if a_seg < b_seg:
                 return True
@@ -169,7 +172,12 @@ def _has_rel_in_set(rel_set: set[str] | None, rel_path: str) -> bool:
     return any(str(x or "").replace("\\", "/").lower() == low for x in rel_set)
 
 
-def scan_workspace_state(workspace_dir: str | Path, *, max_files: int = 12000) -> WorkspaceScanState:
+def scan_workspace_state(
+    workspace_dir: str | Path,
+    *,
+    max_files: int = 12000,
+    reuse_baseline: WorkspaceScanState | None = None,
+) -> WorkspaceScanState:
     state = WorkspaceScanState(
         scan_started_at=time.time() * 1000.0,
         max_files=max(1, int(max_files or 12000)),
@@ -192,7 +200,8 @@ def scan_workspace_state(workspace_dir: str | Path, *, max_files: int = 12000) -
         if hit_limit:
             return
         try:
-            entries = sorted(os.scandir(dir_p), key=lambda e: e.name)
+            with os.scandir(dir_p) as it:
+                entries = sorted(it, key=lambda e: _normalize_rel_key(e.name))
         except OSError:
             state.unreadable_dirs.add(rel_prefix or ".")
             return
@@ -250,13 +259,29 @@ def scan_workspace_state(workspace_dir: str | Path, *, max_files: int = 12000) -
                             too_large=False,
                         )
                     else:
+                        reused_sha1 = ""
+                        reused_bin: bool | None = None
+                        if reuse_baseline is not None:
+                            _, prev_ent = reuse_baseline.lookup(rel_path)
+                            if (
+                                prev_ent is not None
+                                and prev_ent.size == lst.st_size
+                                and abs(prev_ent.mtime_ms - mtime_ms) < 0.01
+                                and prev_ent.sha1
+                            ):
+                                reused_sha1 = prev_ent.sha1
+                                reused_bin = prev_ent.is_binary
                         state.files[rel_path] = WorkspaceFileEntry(
                             size=lst.st_size,
                             mtime_ms=mtime_ms,
                             ctime_ms=ctime_ms,
-                            sha1=compute_file_sha1(ent.path),
+                            sha1=reused_sha1 or compute_file_sha1(ent.path),
                             buf=None,
-                            is_binary=_probe_is_binary_file(ent.path) or lst.st_size > MAX_SNAPSHOT_FILE_BYTES,
+                            is_binary=(
+                                reused_bin
+                                if reused_bin is not None
+                                else (_probe_is_binary_file(ent.path) or lst.st_size > MAX_SNAPSHOT_FILE_BYTES)
+                            ),
                             too_large=True,
                         )
                     if sys.platform == "win32":
@@ -311,51 +336,29 @@ def compute_line_diff(before_str: str, after_str: str, *, context_lines: int = 3
         for i in range(prefix)
     ]
 
-    if len(a_mid) * len(b_mid) <= 280_000:
-        n, m = len(a_mid), len(b_mid)
-        dp = [[0] * (m + 1) for _ in range(n + 1)]
-        for i in range(n - 1, -1, -1):
-            ai = a_mid[i]
-            row = dp[i]
-            next_row = dp[i + 1]
-            for j in range(m - 1, -1, -1):
-                if ai == b_mid[j]:
-                    row[j] = next_row[j + 1] + 1
-                else:
-                    row[j] = next_row[j] if next_row[j] >= row[j + 1] else row[j + 1]
-        i = j = 0
-        old_no = new_no = prefix + 1
-        while i < n and j < m:
-            if a_mid[i] == b_mid[j]:
-                ops.append({"type": "eq", "text": a_mid[i], "oldNo": old_no, "newNo": new_no})
-                i += 1
-                j += 1
-                old_no += 1
-                new_no += 1
-            elif dp[i + 1][j] >= dp[i][j + 1]:
-                ops.append({"type": "del", "text": a_mid[i], "oldNo": old_no, "newNo": None})
-                i += 1
-                old_no += 1
-            else:
-                ops.append({"type": "add", "text": b_mid[j], "oldNo": None, "newNo": new_no})
-                j += 1
-                new_no += 1
-        while i < n:
-            ops.append({"type": "del", "text": a_mid[i], "oldNo": old_no, "newNo": None})
-            i += 1
-            old_no += 1
-        while j < m:
-            ops.append({"type": "add", "text": b_mid[j], "oldNo": None, "newNo": new_no})
-            j += 1
-            new_no += 1
-    else:
-        old_no = new_no = prefix + 1
-        for line in a_mid:
-            ops.append({"type": "del", "text": line, "oldNo": old_no, "newNo": None})
-            old_no += 1
-        for line in b_mid:
-            ops.append({"type": "add", "text": line, "oldNo": None, "newNo": new_no})
-            new_no += 1
+    matcher = difflib.SequenceMatcher(None, a_mid, b_mid, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                ops.append(
+                    {
+                        "type": "eq",
+                        "text": a_mid[i1 + k],
+                        "oldNo": prefix + i1 + k + 1,
+                        "newNo": prefix + j1 + k + 1,
+                    }
+                )
+        elif tag == "delete":
+            for i in range(i1, i2):
+                ops.append({"type": "del", "text": a_mid[i], "oldNo": prefix + i + 1, "newNo": None})
+        elif tag == "insert":
+            for j in range(j1, j2):
+                ops.append({"type": "add", "text": b_mid[j], "oldNo": None, "newNo": prefix + j + 1})
+        elif tag == "replace":
+            for i in range(i1, i2):
+                ops.append({"type": "del", "text": a_mid[i], "oldNo": prefix + i + 1, "newNo": None})
+            for j in range(j1, j2):
+                ops.append({"type": "add", "text": b_mid[j], "oldNo": None, "newNo": prefix + j + 1})
 
     a_suf_start = len(a_lines) - suffix
     b_suf_start = len(b_lines) - suffix
@@ -448,7 +451,7 @@ def _inspect_single_file(workspace_dir: str, rel_path: str) -> WorkspaceFileEntr
             ctime_ms=ctime_ms,
             sha1=compute_file_sha1(fp),
             buf=None,
-            is_binary=_probe_is_binary_file(fp) or True,
+            is_binary=_probe_is_binary_file(fp),
             too_large=True,
         )
     except Exception:
@@ -491,7 +494,7 @@ def finalize_turn_snapshot(
         return None
 
     eff_max = max_files or baseline.max_files or 12000
-    after_state = scan_workspace_state(workspace_dir, max_files=eff_max)
+    after_state = scan_workspace_state(workspace_dir, max_files=eff_max, reuse_baseline=baseline)
 
     raw_paths = (
         list(allowed_rel_paths)
@@ -747,11 +750,15 @@ def finalize_turn_snapshot(
 
 
 def _write_snapshot_atomically(snap_file: Path, data: dict[str, Any]) -> None:
+    snap_file.parent.mkdir(parents=True, exist_ok=True)
+    restrict_directory_to_current_user(snap_file.parent)
     tmp = snap_file.with_name(
         f"{snap_file.name}.{os.getpid()}.{int(time.time() * 1000)}.{secrets.token_hex(4)}.tmp"
     )
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(snap_file)
+    restrict_file_to_current_user(tmp)
+    atomic_replace_with_retry(tmp, snap_file)
+    restrict_file_to_current_user(snap_file)
 
 
 def read_snapshot_detail(data_dir: Path | str, snapshot_id: str) -> tuple[Path, dict[str, Any]]:
@@ -992,13 +999,13 @@ def revert_turn_snapshot(
                 Path(fp).write_bytes(base64.b64decode(f["beforeBase64"]))
                 f["itemReverted"] = True
                 restored.append(str(f["relPath"]))
+    finally:
         all_rev_done = all(bool(f.get("itemReverted")) for f in reversible_files)
         fully_reverted = all_rev_done and len(skipped_files) == 0
         data["reverted"] = fully_reverted
         data["partiallyReverted"] = (not fully_reverted) and any(bool(f.get("itemReverted")) for f in reversible_files)
         if fully_reverted or data["partiallyReverted"]:
             data["revertedAt"] = int(time.time() * 1000)
-    finally:
         try:
             _write_snapshot_atomically(snap_file, data)
         except OSError:

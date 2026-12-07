@@ -332,7 +332,7 @@ def tool_read_workspace_file(workspace_dir: str, args: dict[str, Any] | None = N
     if _is_probably_binary(raw_buf):
         return f"[二进制文件: {rel_path}，大小 {_format_byte_size(st.st_size)}，无法作为纯文本读取]"
 
-    raw_text = raw_buf.decode("utf-8", errors="replace")
+    raw_text = raw_buf.decode("utf-8-sig", errors="replace")
     all_lines = re.split(r"\r?\n", raw_text)
     total_lines = len(all_lines)
     try:
@@ -392,7 +392,7 @@ def tool_search_workspace(workspace_dir: str, args: dict[str, Any] | None = None
             return
         if _is_probably_binary(buf):
             return
-        for idx, line in enumerate(re.split(r"\r?\n", buf.decode("utf-8", errors="replace")), start=1):
+        for idx, line in enumerate(re.split(r"\r?\n", buf.decode("utf-8-sig", errors="replace")), start=1):
             if needle in line.lower():
                 if len(hits) < max_hits:
                     hits.append(f"{rel}:{idx}: {line.strip()[:160]}")
@@ -431,7 +431,7 @@ def tool_search_workspace(workspace_dir: str, args: dict[str, Any] | None = None
         scanned_files = 1
         buf = Path(full_path).read_bytes()
         if not _is_probably_binary(buf):
-            for idx, line in enumerate(re.split(r"\r?\n", buf.decode("utf-8", errors="replace")), start=1):
+            for idx, line in enumerate(re.split(r"\r?\n", buf.decode("utf-8-sig", errors="replace")), start=1):
                 if needle in line.lower():
                     if len(hits) < max_hits:
                         hits.append(f"{rel_path}:{idx}: {line.strip()[:160]}")
@@ -543,10 +543,12 @@ def tool_edit_workspace_file(
     except UnicodeDecodeError as exc:
         raise ValueError(f"{rel_path} 不是合法 UTF-8 编码文本，已拒绝替换以防破坏原文件编码") from exc
 
-    uses_crlf = "\r\n" in orig_text
+    crlf_cnt = orig_text.count("\r\n")
+    lf_only_cnt = orig_text.count("\n") - crlf_cnt
+    uses_crlf = crlf_cnt > lf_only_cnt
     norm_text = orig_text.replace("\r\n", "\n")
-    norm_old = old_text.replace("\r\n", "\n")
-    norm_new = new_text.replace("\r\n", "\n")
+    norm_old = old_text.lstrip("\ufeff").replace("\r\n", "\n")
+    norm_new = new_text.lstrip("\ufeff").replace("\r\n", "\n")
 
     occurrences = norm_text.count(norm_old)
     if occurrences == 0:

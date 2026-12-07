@@ -91,11 +91,9 @@ def is_process_elevated() -> bool:
 
 
 def is_path_safe_no_reparse(path: Path) -> bool:
-    """Verify `path` and all non-root ancestor directories contain zero symlinks or reparse junctions."""
+    """Verify `path` and all non-root ancestor directories exist and contain zero symlinks or reparse junctions."""
     try:
         raw_abs = Path(os.path.abspath(str(path)))
-        if not raw_abs.exists():
-            return False
         reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         parts_to_check = [raw_abs] + list(raw_abs.parents)
         anchor = Path(raw_abs.anchor) if raw_abs.anchor else Path("/")
@@ -103,8 +101,6 @@ def is_path_safe_no_reparse(path: Path) -> bool:
             if p == anchor:
                 continue
             try:
-                if p.is_symlink():
-                    return False
                 st = os.lstat(p)
                 if stat.S_ISLNK(st.st_mode):
                     return False

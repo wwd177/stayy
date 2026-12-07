@@ -933,17 +933,26 @@ def format_ecosystem_status_summary(eco_health: dict[str, Any] | None) -> str:
         if st.get("online"):
             busy = int(st.get("busy_count") or 0)
             parts.append(f"Super Teams {'协作中' if busy > 0 else '在线'}")
+        elif str(st.get("last_error") or "").strip():
+            parts.append("Super Teams 异常")
         else:
             parts.append("Super Teams 待机")
     aic = eco_health.get("ai_cleaner")
     if isinstance(aic, dict) and aic.get("configured"):
         if aic.get("scanning"):
             parts.append("AI 清理体检中")
+        elif aic.get("plan_active"):
+            parts.append("AI 清理待确认")
         else:
             parts.append("AI 清理就绪")
     if not parts:
         return ""
-    return "内置：" + " · ".join(parts)
+    is_builtin = (
+        (isinstance(st, dict) and bool(st.get("embedded", True)))
+        or (isinstance(aic, dict) and bool(aic.get("native", True)))
+    )
+    prefix = "内置：" if is_builtin else "生态："
+    return prefix + " · ".join(parts)
 
 
 class LauncherApp:
@@ -3743,7 +3752,16 @@ class LauncherApp:
         self._beacon_synced = False
 
         if self._server_proc and self._server_proc.poll() is None:
-            kill_pid_tree(self._server_proc.pid)
+            try:
+                self._admin_request("POST", "/admin/shutdown", timeout=0.8)
+            except Exception:
+                pass
+            try:
+                self._server_proc.wait(timeout=3.5)
+            except Exception:
+                pass
+            if self._server_proc.poll() is None:
+                kill_pid_tree(self._server_proc.pid)
         self._server_proc = None
         self._server_external = False
         self._port_conflict = False

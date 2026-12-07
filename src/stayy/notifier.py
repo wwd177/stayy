@@ -71,10 +71,27 @@ def _scrub_url_secrets(err_text: str, raw_url: str) -> str:
 
 
 _CLOUD_METADATA_IPS: frozenset[str] = frozenset({"169.254.169.254", "100.100.100.200"})
+_TUN_FAKEIP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_domain_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h or "." not in h:
+        return False
+    if h in {"localhost", "metadata.google.internal"} or h.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        return True
 
 
 def _is_disallowed_ip(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private_host: bool
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_host: bool,
+    allow_tun_fakeip: bool = False,
 ) -> bool:
     check_ip = (
         ip_obj.ipv4_mapped
@@ -89,6 +106,8 @@ def _is_disallowed_ip(
         or check_ip.is_unspecified
     ):
         return True
+    if allow_tun_fakeip and isinstance(check_ip, ipaddress.IPv4Address) and check_ip in _TUN_FAKEIP_NET:
+        return False
     if not allow_private_host:
         if (
             check_ip.is_private
@@ -140,6 +159,7 @@ def resolve_and_validate_webhook_url(
     if not infos:
         return False, f"{label} 主机无可用地址 ({redact_url(s)})", []
 
+    allow_tun_fakeip = _is_public_domain_host(host)
     pinned_ips: list[str] = []
     for _, _, _, _, sockaddr in infos:
         ip_str = str(sockaddr[0]).split("%")[0]
@@ -147,7 +167,11 @@ def resolve_and_validate_webhook_url(
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
             return False, f"{label} 解析地址无效", []
-        if _is_disallowed_ip(ip_obj, allow_private_host=allow_private_host):
+        if _is_disallowed_ip(
+            ip_obj,
+            allow_private_host=allow_private_host,
+            allow_tun_fakeip=allow_tun_fakeip,
+        ):
             return False, f"{label} 目标地址被安全策略拦截 ({redact_url(s)})", []
         if ip_str not in pinned_ips:
             pinned_ips.append(ip_str)

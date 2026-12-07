@@ -25,6 +25,28 @@ from pathlib import Path
 from typing import Any
 
 from ..agents.base import is_path_safe_no_reparse
+from ..auth import restrict_directory_to_current_user, restrict_file_to_current_user
+
+
+def atomic_replace_with_retry(tmp_path: Path, dst_path: Path, *, retries: int = 5) -> None:
+    """Atomically replace `dst_path` with `tmp_path`, retrying transient Windows PermissionError & cleaning `.tmp`."""
+    try:
+        delay = 0.02
+        for attempt in range(max(1, int(retries))):
+            try:
+                tmp_path.replace(dst_path)
+                return
+            except PermissionError:
+                if sys.platform != "win32" or attempt >= retries - 1:
+                    raise
+                time.sleep(delay)
+                delay = min(0.32, delay * 2.0)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 # ---------------------------------------------------------------------------
 # Win32 DPAPI helpers (exact compatibility with existing `.vault_master.dpapi`)
@@ -147,6 +169,7 @@ def _vault_has_dpapi_entries(vault_path: Path) -> bool:
 def ensure_or_load_vault_master_key(data_dir: Path) -> bytes:
     """Load or atomically initialize the DPAPI-protected 32-byte master key, failing closed on missing/corrupt state."""
     data_dir.mkdir(parents=True, exist_ok=True)
+    restrict_directory_to_current_user(data_dir)
     if not is_path_safe_no_reparse(data_dir):
         raise RuntimeError("团队群聊数据目录存在不安全的符号链接或目录联结")
     master_file = data_dir / ".vault_master.dpapi"
@@ -183,7 +206,9 @@ def ensure_or_load_vault_master_key(data_dir: Path) -> bytes:
             os.close(fd)
     else:
         tmp_file.write_bytes(out_blob)
-    tmp_file.replace(master_file)
+        restrict_file_to_current_user(tmp_file)
+    atomic_replace_with_retry(tmp_file, master_file)
+    restrict_file_to_current_user(master_file)
     if sys.platform != "win32":
         try:
             os.chmod(master_file, 0o600)
@@ -578,6 +603,7 @@ class CredentialVault:
 
     def _persist(self, *, scrub_backup: bool = False) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        restrict_directory_to_current_user(self.data_dir)
         body = json.dumps({"version": 2, "entries": self.entries}, ensure_ascii=False, indent=2)
         tmp = self.data_dir / f"credentials.vault.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         bak = self.data_dir / "credentials.vault.json.bak"
@@ -591,6 +617,7 @@ class CredentialVault:
                     os.close(fd)
             else:
                 path.write_text(text, encoding="utf-8")
+                restrict_file_to_current_user(path)
 
         _write_secure(tmp, body)
         if scrub_backup:
@@ -607,7 +634,8 @@ class CredentialVault:
                 _write_secure(bak, self.vault_path.read_text(encoding="utf-8"))
             except OSError:
                 pass
-        tmp.replace(self.vault_path)
+        atomic_replace_with_retry(tmp, self.vault_path)
+        restrict_file_to_current_user(self.vault_path)
 
     def set_secret(self, cred_ref: str, plain_text: str) -> None:
         ref = str(cred_ref or "").strip()
@@ -617,7 +645,8 @@ class CredentialVault:
         if not clean:
             self.delete_secret(ref)
             return
-        if ref in self.entries and self.get_secret(ref) == clean:
+        had_existing = ref in self.entries
+        if had_existing and self.get_secret(ref) == clean:
             return
         if self._can_use_dpapi_master():
             assert self.master_key is not None
@@ -640,7 +669,7 @@ class CredentialVault:
                 "payload": base64.b64encode(ct).decode("ascii"),
                 "updatedAt": int(time.time() * 1000),
             }
-        self._persist()
+        self._persist(scrub_backup=had_existing)
 
     def get_secret(self, cred_ref: str) -> str:
         ref = str(cred_ref or "").strip()

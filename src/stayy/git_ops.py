@@ -424,6 +424,15 @@ def _fail(action: str, error_code: str, message: str, **extra: Any) -> dict[str,
     return out
 
 
+def _is_git_worktree_fast(ws: Path, disabled_hooks_dir: Path) -> bool:
+    """Single-process fast check replacing 4-process `inspect_workspace_git()` on write entrypoints."""
+    try:
+        res = _run_git(ws, disabled_hooks_dir, "rev-parse", "--is-inside-work-tree", timeout=4)
+        return res.returncode == 0 and (res.stdout or "").strip().lower() == "true"
+    except Exception:
+        return False
+
+
 def git_stage_paths(
     workspace: Path,
     paths: Sequence[str] = (),
@@ -436,14 +445,12 @@ def git_stage_paths(
     if auth_check is not None and not auth_check():
         return _fail("stage", "unauthorized", "会话或能力已失效，暂存已取消")
     ws = workspace.resolve()
-    info = inspect_workspace_git(ws)
-    if not info.get("is_git"):
-        return _fail("stage", "not_git", "当前工作区不是有效的 Git 仓库")
-
     try:
         hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
     except Exception as exc:
         return _fail("stage", "hooks_guard_failed", str(exc))
+    if not _is_git_worktree_fast(ws, hooks_dir):
+        return _fail("stage", "not_git", "当前工作区不是有效的 Git 仓库")
 
     ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
     if not ok_flt:
@@ -499,14 +506,12 @@ def git_unstage_paths(
     if auth_check is not None and not auth_check():
         return _fail("unstage", "unauthorized", "会话或能力已失效，取消暂存已拦截")
     ws = workspace.resolve()
-    info = inspect_workspace_git(ws)
-    if not info.get("is_git"):
-        return _fail("unstage", "not_git", "当前工作区不是有效的 Git 仓库")
-
     try:
         hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
     except Exception as exc:
         return _fail("unstage", "hooks_guard_failed", str(exc))
+    if not _is_git_worktree_fast(ws, hooks_dir):
+        return _fail("unstage", "not_git", "当前工作区不是有效的 Git 仓库")
 
     ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
     if not ok_flt:
@@ -563,18 +568,16 @@ def git_discard_paths(
     if auth_check is not None and not auth_check():
         return _fail("discard", "unauthorized", "会话或能力已失效，还原操作已拦截")
     ws = workspace.resolve()
-    info = inspect_workspace_git(ws)
-    if not info.get("is_git"):
+    try:
+        hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
+    except Exception as exc:
+        return _fail("discard", "hooks_guard_failed", str(exc))
+    if not _is_git_worktree_fast(ws, hooks_dir):
         return _fail("discard", "not_git", "当前工作区不是有效的 Git 仓库")
 
     ok_list, target_paths, err_msg = _validate_paths_list(ws, paths)
     if not ok_list:
         return _fail("discard", "invalid_path", err_msg)
-
-    try:
-        hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
-    except Exception as exc:
-        return _fail("discard", "hooks_guard_failed", str(exc))
 
     ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
     if not ok_flt:
@@ -677,18 +680,16 @@ def git_commit_staged(
     if auth_check is not None and not auth_check():
         return _fail("commit", "unauthorized", "会话或能力已失效，提交已拦截")
     ws = workspace.resolve()
-    info = inspect_workspace_git(ws)
-    if not info.get("is_git"):
+    try:
+        hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
+    except Exception as exc:
+        return _fail("commit", "hooks_guard_failed", str(exc))
+    if not _is_git_worktree_fast(ws, hooks_dir):
         return _fail("commit", "not_git", "当前工作区不是有效的 Git 仓库")
 
     ok_msg, clean_msg, msg_err = _sanitize_commit_message(message)
     if not ok_msg:
         return _fail("commit", "invalid_message", msg_err)
-
-    try:
-        hooks_dir = ensure_disabled_hooks_dir(runtime_dir)
-    except Exception as exc:
-        return _fail("commit", "hooks_guard_failed", str(exc))
 
     ok_flt, filter_disable_args, flt_err = _inspect_git_filters(ws, hooks_dir)
     if not ok_flt:
