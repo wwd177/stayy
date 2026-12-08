@@ -641,6 +641,7 @@ export interface DecryptedBeaconPayload {
   tailscale_url?: string;
   named_tunnel_url?: string;
   tunnel_url?: string;
+  backup_tunnel_urls?: string[];
   lan_url?: string;
   ts?: number;
 }
@@ -651,6 +652,7 @@ export interface HostEndpoints {
   tailscaleUrl?: string;
   namedTunnelUrl?: string;
   tunnelUrl?: string;
+  backupTunnelUrls?: string[];
   lanUrl?: string;
   directUrl?: string;
 }
@@ -730,6 +732,12 @@ export interface BeforeInstallPromptEvent extends Event {
 declare global {
   interface Navigator {
     standalone?: boolean;
+    connection?: EventTarget & {
+      effectiveType?: string;
+      type?: string;
+      rtt?: number;
+      saveData?: boolean;
+    };
   }
   interface SpeechRecognitionConstructor {
     new (): SpeechRecognitionInstance;

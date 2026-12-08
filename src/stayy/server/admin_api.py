@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import time
+from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +17,7 @@ import websockets
 from websockets.asyncio.server import ServerConnection
 
 from ..agents import kill_pid_tree_sync
+from ..tunnel_utils import _is_disallowed_public_host, _parse_strict_https_url
 
 logger = logging.getLogger("stayy.web_pwa")
 
@@ -73,7 +76,133 @@ class AdminApiMixin:
                     self._client_epochs.pop(sws, None)
                     self._client_expiries.pop(sws, None)
                     self._client_session_ids.pop(sws, None)
+                    gzip_set = getattr(self, "_gzip_capable_clients", None)
+                    if isinstance(gzip_set, set):
+                        gzip_set.discard(sws)
+                    replay_set = getattr(self, "_replay_capable_clients", None)
+                    if isinstance(replay_set, set):
+                        replay_set.discard(sws)
+                    rkeys = getattr(self, "_client_replay_keys", None)
+                    if isinstance(rkeys, dict):
+                        rkeys.pop(sws, None)
         return closed_ok, len(open_targets)
+
+    def _purge_replay_buffers(
+        self,
+        *,
+        below_epoch: int | None = None,
+        session_id: str = "",
+        idle_ttl_sec: float | None = None,
+    ) -> int:
+        """Remove revoked, stale-epoch, or expired per-session replay buffers immediately."""
+        bufs = getattr(self, "_session_replay_buffers", None)
+        if not isinstance(bufs, dict) or not bufs:
+            return 0
+        clean_sid = str(session_id or "").strip()
+        target_skey = f"sid:{clean_sid}" if clean_sid else ""
+        now_m = time.monotonic()
+        removed = 0
+        for bkey, bobj in list(bufs.items()):
+            b_epoch, b_skey = bkey
+            should_drop = False
+            if below_epoch is not None and int(b_epoch) < int(below_epoch):
+                should_drop = True
+            elif target_skey and b_skey == target_skey:
+                should_drop = True
+            elif idle_ttl_sec is not None:
+                last_m = float(getattr(bobj, "last_active_mono", 0.0) or 0.0)
+                if last_m > 0.0 and (now_m - last_m) > float(idle_ttl_sec):
+                    should_drop = True
+            if should_drop:
+                bufs.pop(bkey, None)
+                removed += 1
+        return removed
+
+    async def update_live_endpoints(
+        self,
+        *,
+        tunnel_url: str = "",
+        backup_tunnel_urls: Sequence[str] = (),
+        pages_url: str = "",
+    ) -> dict[str, Any]:
+        """Validate and register launcher-managed primary/backup HTTPS tunnel origins, broadcasting changes."""
+
+        def _validate_public_https_origin(raw_val: str, field: str) -> tuple[bool, str]:
+            trimmed = str(raw_val or "").strip().rstrip("/")
+            if not trimmed:
+                return True, ""
+            ok_u, tmpl_or_err, (host, _ps) = _parse_strict_https_url(
+                trimmed,
+                field_name=field,
+                err_suffix="invalid endpoint",
+            )
+            if not ok_u or _is_disallowed_public_host(host):
+                return False, ""
+            parsed_u = urlsplit(tmpl_or_err.replace("{host}", host.lower(), 1))
+            if parsed_u.path not in {"", "/"}:
+                return False, ""
+            port_part = f":{parsed_u.port}" if parsed_u.port is not None and parsed_u.port != 443 else ""
+            return True, f"https://{host.lower()}{port_part}"
+
+        ok_pri, norm_primary = _validate_public_https_origin(tunnel_url, "tunnel_url")
+        if not ok_pri:
+            return {"ok": False, "error": "invalid_endpoint_url"}
+
+        norm_backups: list[str] = []
+        seen_urls: set[str] = {norm_primary.lower()} if norm_primary else set()
+        for raw_b in backup_tunnel_urls:
+            if not isinstance(raw_b, str):
+                return {"ok": False, "error": "invalid_endpoint_url"}
+            ok_b, norm_b = _validate_public_https_origin(raw_b, "backup_tunnel_urls")
+            if not ok_b:
+                return {"ok": False, "error": "invalid_endpoint_url"}
+            if not norm_b or norm_b.lower() in seen_urls:
+                continue
+            seen_urls.add(norm_b.lower())
+            norm_backups.append(norm_b)
+            if len(norm_backups) >= 4:
+                break
+
+        clean_pages = str(pages_url or "").strip()
+        if clean_pages and not getattr(self, "_beacon_allowed_origin", ""):
+            try:
+                p_pg = urlsplit(clean_pages)
+                pg_host = (p_pg.hostname or "").strip().lower()
+                if (
+                    p_pg.scheme.lower() == "https"
+                    and pg_host.endswith(".github.io")
+                    and not p_pg.username
+                    and not p_pg.password
+                    and p_pg.netloc
+                ):
+                    self._beacon_allowed_origin = p_pg.netloc.strip().lower()
+            except Exception:
+                pass
+
+        prev_primary = str(getattr(self, "_live_tunnel_url", "") or "")
+        prev_backups = list(getattr(self, "_live_backup_tunnel_urls", None) or ())
+
+        managed = getattr(self, "_managed_tunnel_origins", None)
+        if not isinstance(managed, OrderedDict):
+            managed = OrderedDict()
+            self._managed_tunnel_origins = managed
+        now_m = time.monotonic()
+        exp_m = now_m + 86400.0
+        for u_cand in (*([prev_primary] if prev_primary else ()), *prev_backups, *([norm_primary] if norm_primary else ()), *norm_backups):
+            tup = self._origin_tuple_from_url(u_cand)
+            if tup is not None:
+                managed[tup] = exp_m
+                managed.move_to_end(tup)
+        while len(managed) > 8:
+            managed.popitem(last=False)
+
+        self._live_tunnel_url = norm_primary
+        self._live_backup_tunnel_urls = norm_backups
+        changed = (prev_primary != norm_primary) or (tuple(prev_backups) != tuple(norm_backups))
+        summary = self._public_endpoints_summary()
+        if changed:
+            await self._broadcast({"type": "endpoints_update", "endpoints": summary})
+        return {"ok": True, "changed": changed, "endpoints": summary}
 
     async def _abort_chat_turns_matching(
         self,
@@ -180,10 +309,12 @@ class AdminApiMixin:
                     except Exception:
                         pass
         for sid in expired_sids:
+            self._purge_replay_buffers(session_id=sid)
             try:
                 await self._abort_chat_turns_matching(target_sid=sid)
             except Exception:
                 pass
+        self._purge_replay_buffers(idle_ttl_sec=600.0)
         try:
             await self._abort_chat_turns_matching(purge_expired_or_unauthorized=True)
         except Exception:
@@ -237,6 +368,7 @@ class AdminApiMixin:
                 logger.warning("Failed to cancel AI Cleaner plans for revoked session %s: %s", clean_sid, exc)
 
         # Strip queued follow-ups owned by this revoked session & stop any inflight chat turns it started
+        self._purge_replay_buffers(session_id=clean_sid)
         await self._abort_chat_turns_matching(target_sid=clean_sid)
 
         if hasattr(self, "_st_subscribers"):
@@ -293,7 +425,8 @@ class AdminApiMixin:
             }
 
         cleanup_ok = True
-        # Before first await: immediately isolate old-epoch media, live frames, and approvals
+        # Before first await: immediately isolate old-epoch media, live frames, replay buffers, and approvals
+        self._purge_replay_buffers(below_epoch=new_epoch)
         for mid in [k for k in list(self._media_registry.keys()) if self._media_epochs.get(k, 0) < new_epoch]:
             self._media_registry.pop(mid, None)
             self._media_epochs.pop(mid, None)
@@ -589,6 +722,7 @@ class AdminApiMixin:
                     "auth_epoch": self.auth.current_epoch(),
                     "state_corrupted": self.auth.is_state_corrupted(),
                     "clients": n_cli,
+                    "endpoints": self._public_endpoints_summary(),
                     "capabilities": self._build_capabilities(),
                     "desktop_telemetry": {
                         **tracker.summary(),
@@ -609,6 +743,32 @@ class AdminApiMixin:
                     status, reason, payload = 503, "Service Unavailable", {"ok": False, "error": "auth_state_corrupted"}
                 else:
                     status, reason, payload = 200, "OK", {"ok": True, "code": code, "ttl_sec": 300}
+            elif method == "POST" and raw_path == "/admin/endpoints":
+                try:
+                    req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    req_obj = None
+                if not isinstance(req_obj, dict):
+                    status, reason, payload = 400, "Bad Request", {"ok": False, "error": "invalid_json"}
+                elif (
+                    ("tunnel_url" in req_obj and not isinstance(req_obj["tunnel_url"], str))
+                    or (
+                        "backup_tunnel_urls" in req_obj
+                        and not isinstance(req_obj["backup_tunnel_urls"], list)
+                    )
+                    or ("pages_url" in req_obj and not isinstance(req_obj["pages_url"], str))
+                ):
+                    status, reason, payload = 400, "Bad Request", {"ok": False, "error": "invalid_endpoint_type"}
+                else:
+                    ep_res = await self.update_live_endpoints(
+                        tunnel_url=str(req_obj.get("tunnel_url") or ""),
+                        backup_tunnel_urls=req_obj.get("backup_tunnel_urls") or (),
+                        pages_url=str(req_obj.get("pages_url") or ""),
+                    )
+                    if ep_res.get("ok"):
+                        status, reason, payload = 200, "OK", ep_res
+                    else:
+                        status, reason, payload = 400, "Bad Request", ep_res
             elif method == "POST" and raw_path == "/admin/capabilities":
                 try:
                     req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}

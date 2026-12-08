@@ -26,11 +26,16 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
-from .tunnel_utils import sanitized_stayy_subprocess_env
+from .tunnel_utils import (
+    _is_disallowed_public_host,
+    _parse_strict_https_url,
+    sanitized_stayy_subprocess_env,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +489,39 @@ def _collect_flat_static_assets(src_assets_dir: Path) -> list[tuple[str, bytes, 
     return collected
 
 
+def _sanitize_backup_tunnel_urls(
+    raw_urls: Sequence[str] | None,
+    *,
+    primary_url: str = "",
+) -> list[str]:
+    """Validate, deduplicate, and cap optional public HTTPS backup tunnel URLs."""
+    if not raw_urls:
+        return []
+    primary_norm = str(primary_url or "").strip().rstrip("/").lower()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_urls:
+        raw = str(item or "").strip().rstrip("/")
+        if not raw:
+            continue
+        ok_u, tmpl_or_err, (host, _ps) = _parse_strict_https_url(
+            raw,
+            field_name="BACKUP_TUNNEL_URL",
+            err_suffix="ignored",
+        )
+        if not ok_u or _is_disallowed_public_host(host):
+            continue
+        norm = tmpl_or_err.replace("{host}", host.lower(), 1).rstrip("/")
+        norm_low = norm.lower()
+        if not norm or norm_low == primary_norm or norm_low in seen:
+            continue
+        seen.add(norm_low)
+        cleaned.append(norm)
+        if len(cleaned) >= 4:
+            break
+    return cleaned
+
+
 def build_static_pwa_bundle(
     project_dir: Path,
     stage_dir: Path,
@@ -500,6 +538,7 @@ def build_static_pwa_bundle(
     tailscale_url: str = "",
     named_tunnel_url: str = "",
     host_label: str = "",
+    backup_tunnel_urls: Sequence[str] = (),
 ) -> tuple[dict[str, Any], str]:
     """Assemble the static iOS Standalone PWA shell + encrypted `beacon.json` into `stage_dir`."""
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -624,6 +663,12 @@ def build_static_pwa_bundle(
         beacon_payload["named_tunnel_url"] = named_tunnel_url.strip().rstrip("/")
     if host_label.strip():
         beacon_payload["host_label"] = host_label.strip()
+    cleaned_backups = _sanitize_backup_tunnel_urls(
+        backup_tunnel_urls,
+        primary_url=tunnel_url,
+    )
+    if cleaned_backups:
+        beacon_payload["backup_tunnel_urls"] = cleaned_backups
     beacon_env = encrypt_beacon_payload(
         beacon_payload,
         access_token,
@@ -797,6 +842,7 @@ def publish_ios_pwa_and_beacon(
     tailscale_url: str = "",
     named_tunnel_url: str = "",
     host_label: str = "",
+    backup_tunnel_urls: Sequence[str] = (),
 ) -> tuple[bool, str, str]:
     """Build and push static PWA + encrypted `beacon.json` ONLY when explicitly enabled for a user-owned remote.
 
@@ -915,6 +961,7 @@ def publish_ios_pwa_and_beacon(
                 tailscale_url=tailscale_url,
                 named_tunnel_url=named_tunnel_url,
                 host_label=host_label,
+                backup_tunnel_urls=backup_tunnel_urls,
             )
 
             def _git(*args: str, timeout: int = 25) -> subprocess.CompletedProcess[str]:

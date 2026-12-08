@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -11,6 +14,7 @@ import shutil
 import sys
 import time
 import uuid
+from collections import OrderedDict, deque
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
@@ -46,14 +50,189 @@ from .http_protocol import (
 
 logger = logging.getLogger(__name__)
 
+STGZ_MAGIC = b"STGZ"
+STGZ_MIN_CHARS = 4096
+_REPLAY_MAX_FRAMES = 256
+_REPLAY_MAX_BYTES = 1_048_576
+_REPLAY_MAX_SESSIONS = 16
+_REPLAY_BARRIER_TYPES = frozenset({"conversation_loaded", "clear_history"})
+_NON_REPLAYABLE_TYPES = frozenset(
+    {
+        "hello",
+        "pong",
+        "desktop_frame",
+        "older_history_loaded",
+        "conversations_list",
+        "conversation_loaded",
+        "clear_history",
+        "media_ticket_refreshed",
+        "workspace_file",
+        "workspace_diff",
+    }
+)
+
+
+class _SessionReplayBuffer:
+    """Bounded per-session outbound ring buffer enabling zero-flicker delta resume."""
+
+    __slots__ = ("auth_epoch", "session_key", "next_seq", "barrier_seq", "frames", "total_bytes", "last_active_mono")
+
+    def __init__(self, auth_epoch: int, session_key: str) -> None:
+        self.auth_epoch = int(auth_epoch)
+        self.session_key = str(session_key)
+        self.next_seq = 1
+        self.barrier_seq = 0
+        self.frames: deque[tuple[int, dict[str, Any], str, int, bool]] = deque()
+        self.total_bytes = 0
+        self.last_active_mono = time.monotonic()
+
+    @property
+    def latest_seq(self) -> int:
+        return self.next_seq - 1
+
+    def reset_barrier(self) -> None:
+        """Invalidate delta replay across full-history/conversation switches so reconnect falls back to full hello."""
+        self.frames.clear()
+        self.total_bytes = 0
+        self.barrier_seq = self.next_seq
+        self.next_seq += 1
+        self.last_active_mono = time.monotonic()
+
+    def append_payload(self, payload: dict[str, Any], *, has_media: bool = False) -> tuple[int, str]:
+        seq = self.next_seq
+        self.next_seq += 1
+        tagged = dict(payload)
+        tagged["_seq"] = seq
+        raw_str = json.dumps(tagged, ensure_ascii=False)
+        byte_len = len(raw_str.encode("utf-8"))
+        self.frames.append((seq, tagged, raw_str, byte_len, has_media))
+        self.total_bytes += byte_len
+        self.last_active_mono = time.monotonic()
+        while len(self.frames) > _REPLAY_MAX_FRAMES or (self.total_bytes > _REPLAY_MAX_BYTES and len(self.frames) > 1):
+            _, _, _, evicted_bytes, _ = self.frames.popleft()
+            self.total_bytes = max(0, self.total_bytes - evicted_bytes)
+        return seq, raw_str
+
+    def can_resume_from(self, req_seq: int) -> bool:
+        if req_seq < 0 or req_seq < self.barrier_seq or req_seq > self.latest_seq:
+            return False
+        if req_seq == self.latest_seq:
+            return True
+        if not self.frames:
+            return False
+        oldest_seq = self.frames[0][0]
+        return oldest_seq - 1 <= req_seq <= self.latest_seq
+
+    def frames_after(self, req_seq: int) -> list[tuple[int, dict[str, Any], str, bool]]:
+        self.last_active_mono = time.monotonic()
+        return [(seq, obj, raw, has_m) for seq, obj, raw, _bl, has_m in self.frames if seq > req_seq]
+
 
 class WsProtocolMixin:
     """WebSocket connection lifecycle, frame broadcast, and message routing."""
 
-    async def _safe_send(self, ws: ServerConnection, raw_or_dict: str | dict[str, Any], timeout: float = 15.0) -> bool:
-        raw = raw_or_dict if isinstance(raw_or_dict, str) else json.dumps(raw_or_dict, ensure_ascii=False)
+    def _derive_replay_session_key(self, conn_sid: str, cred_token: str) -> str:
+        clean_sid = str(conn_sid or "").strip()
+        if clean_sid:
+            return f"sid:{clean_sid}"
+        clean_tok = str(cred_token or "").strip()
+        if clean_tok:
+            sec_key = str(getattr(self, "admin_secret", "") or "stayy-replay").encode("utf-8")
+            fp = hmac.new(sec_key, clean_tok.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+            return f"tok:{fp}"
+        return ""
+
+    def _get_or_create_replay_buffer(self, conn_epoch: int, session_key: str) -> _SessionReplayBuffer | None:
+        if not session_key:
+            return None
+        bufs = getattr(self, "_session_replay_buffers", None)
+        if not isinstance(bufs, OrderedDict):
+            bufs = OrderedDict()
+            self._session_replay_buffers = bufs
+        bkey = (int(conn_epoch), session_key)
+        buf = bufs.get(bkey)
+        if buf is None:
+            buf = _SessionReplayBuffer(conn_epoch, session_key)
+            bufs[bkey] = buf
+        else:
+            buf.last_active_mono = time.monotonic()
+            bufs.move_to_end(bkey)
+        while len(bufs) > _REPLAY_MAX_SESSIONS:
+            bufs.popitem(last=False)
+        return buf
+
+    def _active_replay_buffers_snapshot(self) -> list[tuple[tuple[int, str], _SessionReplayBuffer]]:
+        bufs = getattr(self, "_session_replay_buffers", None)
+        if not isinstance(bufs, dict) or not bufs:
+            return []
+        now_m = time.monotonic()
+        active: list[tuple[tuple[int, str], _SessionReplayBuffer]] = []
+        for bkey, buf in list(bufs.items()):
+            b_epoch, b_skey = bkey
+            if not self.auth.is_epoch_active(b_epoch):
+                bufs.pop(bkey, None)
+                continue
+            if b_skey.startswith("sid:") and self.auth.is_session_revoked(b_skey[4:]):
+                bufs.pop(bkey, None)
+                continue
+            if (now_m - buf.last_active_mono) > 600.0:
+                bufs.pop(bkey, None)
+                continue
+            active.append((bkey, buf))
+        return active
+
+    def _encode_wire_frame(
+        self,
+        ws: ServerConnection,
+        raw_text: str,
+        *,
+        precompressed_gz: bytes | None = None,
+    ) -> str | bytes:
+        gzip_set = getattr(self, "_gzip_capable_clients", None)
+        if isinstance(gzip_set, set) and ws in gzip_set and len(raw_text) >= STGZ_MIN_CHARS:
+            if precompressed_gz is not None:
+                return precompressed_gz
+            return STGZ_MAGIC + gzip.compress(raw_text.encode("utf-8"), compresslevel=5)
+        return raw_text
+
+    async def _safe_send(
+        self,
+        ws: ServerConnection,
+        raw_or_dict: str | dict[str, Any],
+        timeout: float = 15.0,
+        *,
+        record_replay: bool = True,
+        precompressed_gz: bytes | None = None,
+    ) -> bool:
+        raw: str
+        if isinstance(raw_or_dict, dict):
+            mtype = str(raw_or_dict.get("type") or "")
+            replay_set = getattr(self, "_replay_capable_clients", None)
+            if record_replay and isinstance(replay_set, set) and ws in replay_set and mtype:
+                rkey = getattr(self, "_client_replay_keys", {}).get(ws)
+                buf = getattr(self, "_session_replay_buffers", {}).get(rkey) if rkey is not None else None
+                if buf is not None:
+                    if mtype in _REPLAY_BARRIER_TYPES:
+                        buf.reset_barrier()
+                        raw = json.dumps(raw_or_dict, ensure_ascii=False)
+                    elif mtype not in _NON_REPLAYABLE_TYPES:
+                        has_media = any(
+                            k in raw_or_dict for k in ("media_id", "item", "history", "images", "files", "attachments")
+                        )
+                        _, raw = buf.append_payload(raw_or_dict, has_media=has_media)
+                        precompressed_gz = None
+                    else:
+                        raw = json.dumps(raw_or_dict, ensure_ascii=False)
+                else:
+                    raw = json.dumps(raw_or_dict, ensure_ascii=False)
+            else:
+                raw = json.dumps(raw_or_dict, ensure_ascii=False)
+        else:
+            raw = raw_or_dict
+
+        wire_frame = self._encode_wire_frame(ws, raw, precompressed_gz=precompressed_gz)
         try:
-            await asyncio.wait_for(ws.send(raw), timeout=timeout)
+            await asyncio.wait_for(ws.send(wire_frame), timeout=timeout)
             return True
         except Exception:
             confirmed_closed = getattr(ws, "close_code", None) is not None
@@ -71,40 +250,91 @@ class WsProtocolMixin:
                     self._client_epochs.pop(ws, None)
                     self._client_expiries.pop(ws, None)
                     self._client_session_ids.pop(ws, None)
+                    gzip_set = getattr(self, "_gzip_capable_clients", None)
+                    if isinstance(gzip_set, set):
+                        gzip_set.discard(ws)
+                    replay_set = getattr(self, "_replay_capable_clients", None)
+                    if isinstance(replay_set, set):
+                        replay_set.discard(ws)
+                    rkeys = getattr(self, "_client_replay_keys", None)
+                    if isinstance(rkeys, dict):
+                        rkeys.pop(ws, None)
             return False
 
     async def _broadcast(self, payload: dict[str, Any]) -> None:
+        mtype = str(payload.get("type") or "")
+        has_media = any(
+            k in payload for k in ("media_id", "item", "history", "images", "files", "attachments")
+        )
+
+        # Record broadcast into all active per-session replay buffers (including briefly disconnected mobile clients!)
+        per_buffer_wire: dict[tuple[int, str], tuple[int, str]] = {}
+        active_bufs = self._active_replay_buffers_snapshot()
+        if active_bufs and mtype:
+            if mtype in _REPLAY_BARRIER_TYPES:
+                for _, buf in active_bufs:
+                    buf.reset_barrier()
+            elif mtype not in _NON_REPLAYABLE_TYPES:
+                for bkey, buf in active_bufs:
+                    seq_val, raw_seq_str = buf.append_payload(payload, has_media=has_media)
+                    per_buffer_wire[bkey] = (seq_val, raw_seq_str)
+
         async with self._clients_lock:
+            rkeys_map = getattr(self, "_client_replay_keys", {})
+            replay_set = getattr(self, "_replay_capable_clients", set())
             clients_snapshot = [
-                (c, self._client_session_ids.get(c, ""), self._client_expiries.get(c, 0))
+                (
+                    c,
+                    self._client_session_ids.get(c, ""),
+                    self._client_expiries.get(c, 0),
+                    rkeys_map.get(c) if c in replay_set else None,
+                )
                 for c in self._clients
                 if self.execution_guard.is_ws_authorized(c)
             ]
         if not clients_snapshot:
             return
-        has_media = any(
-            k in payload for k in ("media_id", "item", "history", "images", "files", "attachments")
-        )
+
         need_personalize = has_media
         shared_raw = None if need_personalize else json.dumps(payload, ensure_ascii=False)
+        shared_gz: bytes | None = None
+        gzip_set = getattr(self, "_gzip_capable_clients", set())
+        if (
+            shared_raw is not None
+            and len(shared_raw) >= STGZ_MIN_CHARS
+            and any(c in gzip_set and rkey is None for c, _sid, _exp, rkey in clients_snapshot)
+        ):
+            shared_gz = STGZ_MAGIC + gzip.compress(shared_raw.encode("utf-8"), compresslevel=5)
 
-        async def _send_one(cli: ServerConnection, sid: str, exp_ts: int) -> bool:
+        async def _send_one(
+            cli: ServerConnection,
+            sid: str,
+            exp_ts: int,
+            rkey: tuple[int, str] | None,
+        ) -> bool:
             if need_personalize:
                 cli_payload = self._personalize_payload_for_client(
                     payload, session_id=sid, session_exp_ts=exp_ts
                 )
-                return await self._safe_send(cli, cli_payload, timeout=12.0)
+                if rkey is not None and rkey in per_buffer_wire:
+                    cli_payload = dict(cli_payload)
+                    cli_payload["_seq"] = per_buffer_wire[rkey][0]
+                return await self._safe_send(cli, cli_payload, timeout=12.0, record_replay=False)
+            if rkey is not None and rkey in per_buffer_wire:
+                return await self._safe_send(cli, per_buffer_wire[rkey][1], timeout=12.0, record_replay=False)
             return await self._safe_send(
                 cli,
                 shared_raw if shared_raw is not None else payload,
                 timeout=12.0,
+                record_replay=False,
+                precompressed_gz=shared_gz,
             )
 
         if len(clients_snapshot) == 1:
             await _send_one(*clients_snapshot[0])
             return
         await asyncio.gather(
-            *(_send_one(c, sid, exp_ts) for c, sid, exp_ts in clients_snapshot),
+            *(_send_one(c, sid, exp_ts, rkey) for c, sid, exp_ts, rkey in clients_snapshot),
             return_exceptions=True,
         )
 
@@ -235,6 +465,22 @@ class WsProtocolMixin:
         qs = parse_qs(parsed.query)
         q_tok = (qs.get("token") or [""])[0].strip()
         q_pair = (qs.get("pair") or [""])[0].strip()
+        q_gz = (qs.get("gz") or [""])[0].strip().lower()
+        ws_exts = (
+            getattr(getattr(ws, "protocol", None), "extensions", None)
+            or getattr(ws, "extensions", None)
+            or ()
+        )
+        has_native_deflate = any(
+            "deflate" in str(getattr(ext, "name", "") or type(ext).__name__).lower()
+            for ext in ws_exts
+        )
+        # Only enable STGZ application-layer Gzip when proxy stripped native permessage-deflate (or gz=force), avoiding double compression!
+        wants_gzip = (q_gz == "force") or (q_gz == "1" and not has_native_deflate)
+        req_resume_boot = (qs.get("resume_boot") or [""])[0].strip()
+        req_resume_slot = (qs.get("resume_slot") or [""])[0].strip()
+        req_resume_seq_raw = (qs.get("resume_seq") or [""])[0].strip()
+        wants_resume = ((qs.get("resume") or [""])[0].strip() == "1") or bool(req_resume_seq_raw)
         cred, _ = self._extract_credential_and_ticket(parsed.query, req.headers if req else None)
 
         if req is not None:
@@ -294,6 +540,15 @@ class WsProtocolMixin:
                 pass
 
         # CRITICAL RACE CLOSURE: re-check active epoch & single-session revocation inside _clients_lock, closing outside lock!
+        replay_buf: _SessionReplayBuffer | None = None
+        replay_key: tuple[int, str] | None = None
+        if wants_resume:
+            s_key = self._derive_replay_session_key(conn_sid, q_tok or cred)
+            if s_key:
+                replay_buf = self._get_or_create_replay_buffer(conn_epoch, s_key)
+                if replay_buf is not None:
+                    replay_key = (conn_epoch, s_key)
+
         reject_revoked_in_lock = False
         async with self._clients_lock:
             if not self.execution_guard.is_ws_authorized(
@@ -308,6 +563,11 @@ class WsProtocolMixin:
                 self._client_epochs[ws] = conn_epoch
                 self._client_expiries[ws] = session_exp_ts
                 self._client_session_ids[ws] = conn_sid
+                if wants_gzip:
+                    self._gzip_capable_clients.add(ws)
+                if replay_key is not None:
+                    self._replay_capable_clients.add(ws)
+                    self._client_replay_keys[ws] = replay_key
         if reject_revoked_in_lock:
             await ws.close(code=4001, reason="Revoked")
             return
@@ -1974,20 +2234,83 @@ class WsProtocolMixin:
             )
             bstat = self._build_backend_status()
             full_slot_hist = self._slot_history.get(slot, [])
-            hello_hist: list[dict[str, Any]] = []
-            char_acc = 0
-            for item in reversed(full_slot_hist[-60:]):
-                item_chars = len(str(item.get("text") or ""))
-                if len(hello_hist) >= 10 and (char_acc + item_chars) > 120_000:
-                    break
-                hello_hist.append(item)
-                char_acc += item_chars
-            hello_hist.reverse()
-            trimmed_head = max(0, len(full_slot_hist) - len(hello_hist))
-            base_win_start = int(meta.get("window_start", 0) or 0)
-            await self._safe_send(
-                ws,
-                {
+            can_delta_resume = False
+            parsed_req_seq = -1
+            if (
+                replay_buf is not None
+                and req_resume_boot
+                and req_resume_boot == self._server_boot_id
+                and req_resume_slot
+                and req_resume_slot == slot
+                and req_resume_seq_raw
+            ):
+                try:
+                    parsed_req_seq = int(req_resume_seq_raw)
+                except ValueError:
+                    parsed_req_seq = -1
+                if parsed_req_seq >= 0 and replay_buf.can_resume_from(parsed_req_seq):
+                    can_delta_resume = True
+
+            if can_delta_resume and replay_buf is not None:
+                missed_frames = replay_buf.frames_after(parsed_req_seq)
+                base_win_start = int(meta.get("window_start", 0) or 0)
+                hello_payload: dict[str, Any] = {
+                    "type": "hello",
+                    "host_id": self.auth.host_id,
+                    "host_label": self._host_label(),
+                    "endpoints": self._public_endpoints_summary(),
+                    "auth_epoch": conn_epoch,
+                    "server_boot_id": self._server_boot_id,
+                    "nav_seq": self._nav_seq,
+                    "capabilities": self._build_capabilities(backend_status=bstat),
+                    "backend_status": bstat,
+                    "agents": self.agent_registry.public_catalog(),
+                    "agent_write_enabled": bool(self.config.stayy_allow_agent_write),
+                    "slot": slot,
+                    "model": hello_model,
+                    "workspace": str(session.workspace),
+                    "active_conversation_id": active_cid,
+                    "active_title": meta.get("title") or session.active_title or "",
+                    "active_store": active_store,
+                    "busy": pub_inflight is not None,
+                    "inflight": None,
+                    "slots_overview": self._build_slots_overview(),
+                    "cooldowns": session.failover_pool.cooldown_summary(),
+                    "has_more": bool(meta.get("has_more", False)),
+                    "window_start": base_win_start,
+                    "total_messages": max(
+                        int(meta.get("total_messages", len(full_slot_hist)) or 0),
+                        base_win_start + len(full_slot_hist),
+                    ),
+                    "history": [],
+                    "resumed": True,
+                    "resume_seq": parsed_req_seq,
+                    "latest_seq": replay_buf.latest_seq,
+                }
+                await self._safe_send(ws, hello_payload, record_replay=False)
+                for _f_seq, f_obj, f_raw, f_has_media in missed_frames:
+                    if not _is_ws_valid():
+                        break
+                    if f_has_media:
+                        pers = self._personalize_payload_for_client(
+                            f_obj, session_id=conn_sid, session_exp_ts=session_exp_ts
+                        )
+                        await self._safe_send(ws, pers, record_replay=False)
+                    else:
+                        await self._safe_send(ws, f_raw, record_replay=False)
+            else:
+                hello_hist: list[dict[str, Any]] = []
+                char_acc = 0
+                for item in reversed(full_slot_hist[-60:]):
+                    item_chars = len(str(item.get("text") or ""))
+                    if len(hello_hist) >= 10 and (char_acc + item_chars) > 120_000:
+                        break
+                    hello_hist.append(item)
+                    char_acc += item_chars
+                hello_hist.reverse()
+                trimmed_head = max(0, len(full_slot_hist) - len(hello_hist))
+                base_win_start = int(meta.get("window_start", 0) or 0)
+                hello_payload = {
                     "type": "hello",
                     "host_id": self.auth.host_id,
                     "host_label": self._host_label(),
@@ -2020,8 +2343,11 @@ class WsProtocolMixin:
                         session_id=conn_sid,
                         session_exp_ts=session_exp_ts,
                     ),
-                },
-            )
+                }
+                if replay_buf is not None:
+                    hello_payload["resumed"] = False
+                    hello_payload["resume_seq"] = replay_buf.latest_seq
+                await self._safe_send(ws, hello_payload, record_replay=False)
 
             async for raw in ws:
                 if not _is_ws_valid():
@@ -2690,6 +3016,9 @@ class WsProtocolMixin:
                             self._client_epochs.pop(ws, None)
                             self._client_expiries.pop(ws, None)
                             self._client_session_ids.pop(ws, None)
+                            self._gzip_capable_clients.discard(ws)
+                            self._replay_capable_clients.discard(ws)
+                            self._client_replay_keys.pop(ws, None)
                     except Exception as exc:
                         logger.debug("Cleanup _clients_lock error: %s", exc)
                     try:
@@ -2719,4 +3048,7 @@ class WsProtocolMixin:
                     self._client_epochs.pop(ws, None)
                     self._client_expiries.pop(ws, None)
                     self._client_session_ids.pop(ws, None)
+                    self._gzip_capable_clients.discard(ws)
+                    self._replay_capable_clients.discard(ws)
+                    self._client_replay_keys.pop(ws, None)
                     logger.info("Stayy 客户端已断开 (%s)", ip)

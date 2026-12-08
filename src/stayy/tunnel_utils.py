@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -509,7 +510,9 @@ def build_cloudflared_launch(
             "--edge-ip-version",
             "4",
             "--retries",
-            "15",
+            "20",
+            "--grace-period",
+            "45s",
             "--no-autoupdate",
             "run",
         ]
@@ -528,7 +531,9 @@ def build_cloudflared_launch(
         "--edge-ip-version",
         "4",
         "--retries",
-        "15",
+        "20",
+        "--grace-period",
+        "45s",
         "--proxy-tcp-keepalive",
         "15s",
         "--proxy-keepalive-timeout",
@@ -536,6 +541,37 @@ def build_cloudflared_launch(
         "--no-autoupdate",
     ]
     return cmd, env, ""
+
+
+def query_cloudflared_quicktunnel_url(metrics_port: int, *, timeout: float = 0.8) -> str:
+    """Query local cloudflared metrics `/quicktunnel` endpoint for the assigned trycloudflare HTTPS URL."""
+    if isinstance(metrics_port, bool) or not isinstance(metrics_port, int) or not (1 <= metrics_port <= 65535):
+        return ""
+    url = f"http://127.0.0.1:{int(metrics_port)}/quicktunnel"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return ""
+            raw = resp.read(16384).decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return ""
+        hostname = str(data.get("hostname") or "").strip().lower().rstrip(".")
+        if not hostname or not hostname.endswith(".trycloudflare.com"):
+            return ""
+        cand = f"https://{hostname}"
+        ok_u, tmpl_or_err, (host, _ps) = _parse_strict_https_url(
+            cand,
+            field_name="QUICK_TUNNEL_URL",
+            err_suffix="invalid quicktunnel hostname",
+        )
+        if not ok_u or _is_disallowed_public_host(host):
+            return ""
+        return tmpl_or_err.replace("{host}", host.lower(), 1).rstrip("/")
+    except Exception:
+        return ""
 
 
 def scrub_secrets_from_text(text: str, secrets_to_mask: Sequence[str]) -> str:

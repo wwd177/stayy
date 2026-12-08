@@ -56,6 +56,7 @@ from .tunnel_utils import (
     STAYY_SECRET_ENV_KEYS_TO_STRIP,
     build_cloudflared_launch,
     format_http_host,
+    query_cloudflared_quicktunnel_url,
     resolve_local_probe_host,
     sanitized_subprocess_env,
     scrub_secrets_from_text,
@@ -1004,6 +1005,15 @@ class LauncherApp:
         self._tunnel_last_restart_mono: float = 0.0
         self._tunnel_last_warn_mono: float = 0.0
         self._tunnel_config_error: str = ""
+        self._standby_tunnel_proc: subprocess.Popen[str] | None = None
+        self._standby_tunnel_url: str = ""
+        self._standby_tunnel_gen: int = 0
+        self._standby_tunnel_metrics_port: int = 0
+        self._standby_tunnel_started_mono: float = 0.0
+        self._standby_tunnel_unready_since_mono: float = 0.0
+        self._standby_tunnel_ready_conns: int = 0
+        self._standby_last_restart_mono: float = 0.0
+        self._last_pushed_endpoints_sig: tuple[str, tuple[str, ...]] = ("", ())
         self._server_external = False
         self._port_conflict = False
         self._desired_running = True
@@ -1051,9 +1061,18 @@ class LauncherApp:
         self._auth_state_corrupted: bool = False
         self._shutdown_done: bool = True
         self._beacon_target_cache: dict[tuple[str, str], Any] = {}
-        self._qr_mode = tk.StringVar(
-            value="tunnel" if (settings.public_base_url or settings.tunnel_enabled) else "lan"
+        default_qr_mode = (
+            "ios"
+            if (
+                settings.beacon_enabled
+                and self._ios_pages_url
+                and not settings.public_base_url
+                and saved_matches_target
+                and saved_bstate.get("state") == "verified"
+            )
+            else ("tunnel" if (settings.public_base_url or settings.tunnel_enabled) else "lan")
         )
+        self._qr_mode = tk.StringVar(value=default_qr_mode)
         self._qr_photo_ref: list[tk.PhotoImage] = []
         self._conv_stats_str = "正在扫描电脑端会话..."
         self._ecosystem_health: dict[str, Any] = {}
@@ -2334,6 +2353,8 @@ class LauncherApp:
             snap_tok = self.settings.web_access_token
             meta: dict[str, Any] = {}
             named_url = pub_url if pub_url.startswith("https://") else ""
+            backups = self._active_backup_tunnel_urls()
+            extra_beacon_kw: dict[str, Any] = {"backup_tunnel_urls": backups} if backups else {}
             ok, state_code, info = publish_ios_pwa_and_beacon(
                 self.settings.project_dir,
                 access_token=snap_tok,
@@ -2351,6 +2372,7 @@ class LauncherApp:
                 named_tunnel_url=named_url,
                 host_label=str(getattr(self.settings, "host_label", "") or ""),
                 static_dir=self._resolve_beacon_static_dir(),
+                **extra_beacon_kw,
             )
             with lock:
                 if (
@@ -2978,6 +3000,20 @@ class LauncherApp:
                     self._active_ws_clients = max(0, int(chk.get("clients") or 0))
                 except (TypeError, ValueError):
                     self._active_ws_clients = 0
+                gw_eps = chk.get("endpoints") if isinstance(chk.get("endpoints"), dict) else {}
+                gw_pri = str(gw_eps.get("tunnel_url") or "").strip().rstrip("/")
+                gw_bks = tuple(
+                    str(u).strip().rstrip("/")
+                    for u in (gw_eps.get("backup_tunnel_urls") or ())
+                    if str(u).strip()
+                )
+                cur_pri = (
+                    str(getattr(self.settings, "public_base_url", "") or "").strip().rstrip("/")
+                    or str(getattr(self, "_tunnel_url", "") or "").strip().rstrip("/")
+                )
+                cur_bks = tuple(self._active_backup_tunnel_urls())
+                if (cur_pri or cur_bks) and (gw_pri, gw_bks) != (cur_pri, cur_bks):
+                    self._push_endpoints_to_gateway_bg(force=True)
             else:
                 self._active_ws_clients = 0
             if chk and chk.get("ok") and chk.get("state_corrupted") is True:
@@ -3022,6 +3058,19 @@ class LauncherApp:
             self._tunnel_ready_conns = max(0, int(ready_conns))
             if tun_ready:
                 self._tunnel_unready_since_mono = 0.0
+                if not self._tunnel_url and self._is_quick_tunnel_mode():
+                    fb_url = query_cloudflared_quicktunnel_url(self._tunnel_metrics_port, timeout=0.8)
+                    if fb_url and not self._closing and not self._tunnel_url:
+                        self._tunnel_url = fb_url
+                        self._enqueue_log("Tunnel", f"全球 4G/5G 加密隧道已就绪：{self._tunnel_url}", "tunnel")
+                        self._post_ui(self._render_inline_qr)
+                        self._push_endpoints_to_gateway_bg(force=True)
+                        if self.settings.beacon_enabled and self._ios_pages_url and not self._closing:
+                            threading.Thread(
+                                target=self._sync_ios_beacon_worker,
+                                args=(self._tunnel_url, self._tunnel_gen),
+                                daemon=True,
+                            ).start()
                 if (
                     self._pending_named_tunnel_url
                     and not self._tunnel_url
@@ -3052,6 +3101,7 @@ class LauncherApp:
                             "tunnel",
                         )
                         self._post_ui(self._render_inline_qr)
+                        self._push_endpoints_to_gateway_bg(force=True)
                         if self.settings.beacon_enabled and self._ios_pages_url and not self._closing:
                             threading.Thread(
                                 target=self._sync_ios_beacon_worker,
@@ -3085,11 +3135,58 @@ class LauncherApp:
             if not tun_alive:
                 self._pending_named_tunnel_url = ""
 
+        # Standby quick tunnel health telemetry
+        sb_proc = getattr(self, "_standby_tunnel_proc", None)
+        sb_alive = sb_proc is not None and sb_proc.poll() is None
+        sb_metrics_port = int(getattr(self, "_standby_tunnel_metrics_port", 0) or 0)
+        sb_started_mono = float(getattr(self, "_standby_tunnel_started_mono", 0.0) or 0.0)
+        sb_unready_since = float(getattr(self, "_standby_tunnel_unready_since_mono", 0.0) or 0.0)
+        sb_url = str(getattr(self, "_standby_tunnel_url", "") or "").strip()
+        sb_ready = False
+        if sb_alive and sb_metrics_port > 0:
+            sb_ready, sb_conns = probe_cloudflared_ready(sb_metrics_port, timeout=0.8)
+            self._standby_tunnel_ready_conns = max(0, int(sb_conns))
+            if sb_ready:
+                self._standby_tunnel_unready_since_mono = 0.0
+                if not sb_url and self._is_quick_tunnel_mode():
+                    fb_sb = query_cloudflared_quicktunnel_url(sb_metrics_port, timeout=0.8)
+                    if fb_sb and fb_sb != self._tunnel_url and not self._closing:
+                        self._standby_tunnel_url = fb_sb
+                        sb_url = fb_sb
+                        self._enqueue_log(
+                            "Tunnel",
+                            f"热备 4G/5G 加密隧道已就绪（双通道零中断容灾）：{sb_url}",
+                            "tunnel",
+                        )
+                        self._push_endpoints_to_gateway_bg(force=True)
+                        if self.settings.beacon_enabled and self._ios_pages_url and self._tunnel_url:
+                            threading.Thread(
+                                target=self._sync_ios_beacon_worker,
+                                args=(self._tunnel_url, self._tunnel_gen),
+                                daemon=True,
+                            ).start()
+            else:
+                if sb_started_mono > 0.0 and (now_m - sb_started_mono) >= 18.0:
+                    if sb_unready_since == 0.0:
+                        self._standby_tunnel_unready_since_mono = now_m
+                        sb_unready_since = now_m
+                else:
+                    self._standby_tunnel_unready_since_mono = 0.0
+                    sb_unready_since = 0.0
+        else:
+            self._standby_tunnel_ready_conns = 0
+            self._standby_tunnel_unready_since_mono = 0.0
+            sb_unready_since = 0.0
+
+        # Preserve established Quick Tunnel hostname during transient proxy/Edge reconnects (75s grace vs 40s cold start)
+        unready_limit_sec = 75.0 if self._tunnel_url else 40.0
         e2e_fail_threshold = 6 if tun_ready else 3
         tun_zombie = tun_alive and (
-            (self._tunnel_unready_since_mono > 0.0 and (now_m - self._tunnel_unready_since_mono) >= 30.0)
+            (self._tunnel_unready_since_mono > 0.0 and (now_m - self._tunnel_unready_since_mono) >= unready_limit_sec)
             or self._tunnel_e2e_fail_count >= e2e_fail_threshold
         )
+        sb_unready_limit_sec = 75.0 if sb_url else 40.0
+        sb_zombie = sb_alive and sb_unready_since > 0.0 and (now_m - sb_unready_since) >= sb_unready_limit_sec
 
         need_srv_heal = (
             self._desired_running
@@ -3110,8 +3207,23 @@ class LauncherApp:
             and ((not tun_alive) or tun_zombie)
             and not self._closing
         )
+        need_standby_heal = (
+            self._desired_running
+            and not self._busy
+            and not self._port_conflict
+            and not self._tunnel_config_error
+            and not self._closing
+            and pwa_open
+            and self._is_quick_tunnel_mode()
+            and tun_alive
+            and tun_ready
+            and bool(self._tunnel_url)
+            and self._tunnel_started_mono > 0.0
+            and (now_m - self._tunnel_started_mono) >= 2.0
+            and ((not sb_alive) or sb_zombie)
+        )
 
-        if (need_srv_heal or need_tun_heal) and self._op_lock.acquire(blocking=False):
+        if (need_srv_heal or need_tun_heal or need_standby_heal) and self._op_lock.acquire(blocking=False):
             try:
                 if (
                     self._desired_running
@@ -3139,31 +3251,64 @@ class LauncherApp:
                     and pwa_open
                     and ((not tun_alive_in_lock) or tun_zombie)
                 ):
-                    now_t = time.monotonic()
-                    cooldown_sec = (
-                        0.0
-                        if self._tunnel_last_restart_mono == 0.0
-                        else min(60.0, 8.0 * (2 ** min(self._tunnel_consecutive_restarts, 3)))
-                    )
-                    if (now_t - self._tunnel_last_restart_mono) >= cooldown_sec:
-                        self._tunnel_last_restart_mono = now_t
-                        self._tunnel_consecutive_restarts += 1
-                        if tun_alive_in_lock and tun_proc_cur is not None:
-                            self._enqueue_log(
-                                "Tunnel",
-                                f"检测到外网隧道假死（readyConnections={self._tunnel_ready_conns}，端到端连续失败={self._tunnel_e2e_fail_count}），正在自动重建隧道...",
-                                "warn",
-                            )
-                            self._tunnel_gen += 1
-                            kill_pid_tree(tun_proc_cur.pid)
-                            self._tunnel_proc = None
-                            self._tunnel_url = ""
-                            self._pending_named_tunnel_url = ""
-                        else:
-                            self._enqueue_log("Tunnel", "检测到外网加密隧道中断，正在自动重连并同步信标...", "warn")
-                        self._launch_tunnel()
+                    # 0-second seamless promotion when warm standby quick tunnel is healthy
+                    if self._promote_standby_tunnel_locked():
                         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
-                        tun_ready = False
+                        tun_ready = True
+                    else:
+                        now_t = time.monotonic()
+                        cooldown_sec = (
+                            0.0
+                            if self._tunnel_last_restart_mono == 0.0
+                            else min(60.0, 8.0 * (2 ** min(self._tunnel_consecutive_restarts, 3)))
+                        )
+                        if (now_t - self._tunnel_last_restart_mono) >= cooldown_sec:
+                            self._tunnel_last_restart_mono = now_t
+                            self._tunnel_consecutive_restarts += 1
+                            if tun_alive_in_lock and tun_proc_cur is not None:
+                                self._enqueue_log(
+                                    "Tunnel",
+                                    f"检测到外网隧道假死（readyConnections={self._tunnel_ready_conns}，端到端连续失败={self._tunnel_e2e_fail_count}），正在自动重建隧道...",
+                                    "warn",
+                                )
+                                self._tunnel_gen += 1
+                                kill_pid_tree(tun_proc_cur.pid)
+                                self._tunnel_proc = None
+                                self._tunnel_url = ""
+                                self._pending_named_tunnel_url = ""
+                            else:
+                                self._enqueue_log("Tunnel", "检测到外网加密隧道中断，正在自动重连并同步信标...", "warn")
+                            self._launch_tunnel()
+                            tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+                            tun_ready = False
+
+                sb_proc_cur = getattr(self, "_standby_tunnel_proc", None)
+                sb_alive_in_lock = sb_proc_cur is not None and sb_proc_cur.poll() is None
+                tun_alive_now = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+                if (
+                    self._desired_running
+                    and not self._closing
+                    and not self._port_conflict
+                    and not self._tunnel_config_error
+                    and pwa_open
+                    and self._is_quick_tunnel_mode()
+                    and tun_alive_now
+                    and bool(self._tunnel_url)
+                    and ((not sb_alive_in_lock) or sb_zombie)
+                ):
+                    now_sb = time.monotonic()
+                    last_sb_restart = float(getattr(self, "_standby_last_restart_mono", 0.0) or 0.0)
+                    if last_sb_restart == 0.0 or (now_sb - last_sb_restart) >= 15.0:
+                        self._standby_last_restart_mono = now_sb
+                        if sb_alive_in_lock and sb_proc_cur is not None:
+                            self._standby_tunnel_gen = int(getattr(self, "_standby_tunnel_gen", 0) or 0) + 1
+                            kill_pid_tree(sb_proc_cur.pid)
+                            self._standby_tunnel_proc = None
+                            self._standby_tunnel_url = ""
+                            self._standby_tunnel_metrics_port = 0
+                            self._standby_tunnel_ready_conns = 0
+                            self._standby_tunnel_unready_since_mono = 0.0
+                        self._launch_standby_tunnel()
             finally:
                 self._op_lock.release()
 
@@ -3231,14 +3376,15 @@ class LauncherApp:
                     text=f"局域网：http://{lan_ip}:{port}   ·   错误：{self._tunnel_config_error[:62]}"
                 )
             elif ext_addr:
+                has_standby = bool(self._active_backup_tunnel_urls())
                 self._set_card(
                     self.net_orb_lbl,
                     self.net_status_lbl,
                     "green",
-                    "双通道全通 · Wi-Fi 直连 + 安全外网通道",
+                    "三通道全通 · Wi-Fi + 主/备双活加密隧道" if has_standby else "双通道全通 · Wi-Fi 直连 + 安全外网通道",
                 )
                 self.net_detail_lbl.configure(
-                    text=f"局域网：http://{lan_ip}:{port}   ·   外网：{ext_addr}"
+                    text=f"局域网：http://{lan_ip}:{port}   ·   外网：{ext_addr}" + (" (+热备)" if has_standby else "")
                 )
             elif tun_alive and not tun_ready and self._tunnel_started_mono > 0.0 and (time.monotonic() - self._tunnel_started_mono) >= 12.0:
                 self._set_card(
@@ -3472,6 +3618,153 @@ class LauncherApp:
         except Exception as exc:
             self._enqueue_log("系统", f"启动核心引擎失败：{exc}", "err")
 
+    def _is_quick_tunnel_mode(self) -> bool:
+        return bool(
+            getattr(self.settings, "web_pwa_enabled", False)
+            and getattr(self.settings, "tunnel_enabled", False)
+            and not str(getattr(self.settings, "cloudflare_tunnel_token", "") or "").strip()
+            and not str(getattr(self.settings, "public_base_url", "") or "").strip()
+        )
+
+    def _active_backup_tunnel_urls(self) -> list[str]:
+        sb_proc = getattr(self, "_standby_tunnel_proc", None)
+        sb_url = str(getattr(self, "_standby_tunnel_url", "") or "").strip().rstrip("/")
+        pri_url = str(getattr(self, "_tunnel_url", "") or "").strip().rstrip("/")
+        if sb_proc is not None and sb_proc.poll() is None and sb_url and sb_url != pri_url:
+            return [sb_url]
+        return []
+
+    def _push_endpoints_to_gateway_bg(self, *, force: bool = False) -> None:
+        if getattr(self, "_closing", False) or not hasattr(self, "_admin_request"):
+            return
+        primary = (
+            str(getattr(self.settings, "public_base_url", "") or "").strip().rstrip("/")
+            or str(getattr(self, "_tunnel_url", "") or "").strip().rstrip("/")
+        )
+        backups = self._active_backup_tunnel_urls()
+        if not primary and not backups:
+            return
+        sig = (primary, tuple(backups))
+        if not force and getattr(self, "_last_pushed_endpoints_sig", None) == sig:
+            return
+        pages_u = str(getattr(self, "_ios_pages_url", "") or "").strip()
+
+        def _worker() -> None:
+            if getattr(self, "_closing", False):
+                return
+            res = self._admin_request(
+                "POST",
+                "/admin/endpoints",
+                payload={"tunnel_url": primary, "backup_tunnel_urls": backups, "pages_url": pages_u},
+                timeout=1.5,
+            )
+            if res and res.get("ok"):
+                self._last_pushed_endpoints_sig = sig
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _promote_standby_tunnel_locked(self) -> bool:
+        """Promote a live, URL-ready warm standby quick tunnel to primary with zero cold-start delay."""
+        if not self._is_quick_tunnel_mode():
+            return False
+        sb_proc = getattr(self, "_standby_tunnel_proc", None)
+        sb_url = str(getattr(self, "_standby_tunnel_url", "") or "").strip().rstrip("/")
+        if sb_proc is None or sb_proc.poll() is not None or not sb_url:
+            return False
+
+        old_proc = getattr(self, "_tunnel_proc", None)
+        if old_proc is not None and old_proc is not sb_proc and old_proc.poll() is None:
+            kill_pid_tree(old_proc.pid)
+
+        self._tunnel_gen = int(getattr(self, "_tunnel_gen", 0) or 0) + 1
+        self._tunnel_proc = sb_proc
+        self._tunnel_url = sb_url
+        self._pending_named_tunnel_url = ""
+        self._tunnel_metrics_port = int(getattr(self, "_standby_tunnel_metrics_port", 0) or 0)
+        self._tunnel_started_mono = float(getattr(self, "_standby_tunnel_started_mono", 0.0) or time.monotonic())
+        self._tunnel_unready_since_mono = 0.0
+        self._tunnel_ready_conns = max(1, int(getattr(self, "_standby_tunnel_ready_conns", 0) or 0))
+        self._tunnel_last_e2e_check_mono = 0.0
+        self._tunnel_e2e_fail_count = 0
+        self._tunnel_consecutive_restarts = 0
+        self._tunnel_last_restart_mono = time.monotonic()
+
+        self._standby_tunnel_gen = int(getattr(self, "_standby_tunnel_gen", 0) or 0) + 1
+        self._standby_tunnel_proc = None
+        self._standby_tunnel_url = ""
+        self._standby_tunnel_metrics_port = 0
+        self._standby_tunnel_started_mono = 0.0
+        self._standby_tunnel_unready_since_mono = 0.0
+        self._standby_tunnel_ready_conns = 0
+        self._standby_last_restart_mono = time.monotonic()
+
+        if hasattr(self, "_enqueue_log"):
+            self._enqueue_log("Tunnel", f"⚡ 主隧道异常，已 0 秒无缝切换至热备加密隧道：{self._tunnel_url}", "tunnel")
+        if hasattr(self, "_post_ui") and hasattr(self, "_render_inline_qr"):
+            self._post_ui(self._render_inline_qr)
+        self._push_endpoints_to_gateway_bg(force=True)
+        if getattr(self.settings, "beacon_enabled", False) and getattr(self, "_ios_pages_url", "") and not getattr(self, "_closing", False):
+            threading.Thread(
+                target=self._sync_ios_beacon_worker,
+                args=(self._tunnel_url, self._tunnel_gen),
+                daemon=True,
+            ).start()
+        return True
+
+    def _launch_standby_tunnel(self) -> None:
+        if not self._is_quick_tunnel_mode() or getattr(self, "_closing", False):
+            return
+        cur_sb = getattr(self, "_standby_tunnel_proc", None)
+        if cur_sb is not None and cur_sb.poll() is None:
+            return
+        cf_exe = self.settings.project_dir / "bin" / "cloudflared.exe"
+        if not cf_exe.is_file():
+            which_cf = shutil.which("cloudflared")
+            if which_cf and Path(which_cf).is_file():
+                cf_exe = Path(which_cf)
+            else:
+                return
+
+        self._standby_tunnel_gen = int(getattr(self, "_standby_tunnel_gen", 0) or 0) + 1
+        sb_gen = self._standby_tunnel_gen
+        metrics_port = _allocate_loopback_port()
+        self._standby_tunnel_metrics_port = metrics_port
+        self._standby_tunnel_started_mono = time.monotonic()
+        self._standby_tunnel_unready_since_mono = 0.0
+        self._standby_tunnel_ready_conns = 0
+        self._standby_tunnel_url = ""
+        try:
+            cmd, env, _ = build_cloudflared_launch(
+                cf_exe,
+                self.settings.web_pwa_port,
+                metrics_port,
+                local_host=self._local_probe_host(),
+            )
+            self._standby_tunnel_proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.settings.project_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            )
+            threading.Thread(
+                target=self._stream_process_output,
+                args=(self._standby_tunnel_proc, "StandbyTunnel", "tunnel", sb_gen),
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            self._standby_tunnel_proc = None
+            self._standby_tunnel_url = ""
+            self._standby_tunnel_metrics_port = 0
+            if hasattr(self, "_enqueue_log"):
+                self._enqueue_log("Tunnel", f"拉起热备加密隧道失败（不影响主隧道）：{exc}", "warn")
+
     def _launch_tunnel(self) -> None:
         ok_cfg, mode_or_err, val_or_err = validate_named_tunnel_config(
             self.settings.cloudflare_tunnel_token,
@@ -3596,6 +3889,7 @@ class LauncherApp:
                             "tunnel",
                         )
                         self._post_ui(self._render_inline_qr)
+                        self._push_endpoints_to_gateway_bg(force=True)
                         threading.Thread(target=self._health_poll_worker, daemon=True).start()
                         threading.Thread(
                             target=self._sync_ios_beacon_worker,
@@ -3617,6 +3911,31 @@ class LauncherApp:
                             if (now_w - self._tunnel_last_warn_mono) >= 15.0:
                                 self._tunnel_last_warn_mono = now_w
                                 self._enqueue_log("Tunnel", line, "warn")
+                        continue
+
+                if source == "StandbyTunnel":
+                    m_sb = TRYCLOUDFLARE_RE.search(line)
+                    if (
+                        m_sb
+                        and tun_gen == int(getattr(self, "_standby_tunnel_gen", 0) or 0)
+                        and not getattr(self, "_standby_tunnel_url", "")
+                    ):
+                        sb_found = m_sb.group(0)
+                        if sb_found != self._tunnel_url:
+                            self._standby_tunnel_url = sb_found
+                            self._enqueue_log(
+                                "Tunnel",
+                                f"热备 4G/5G 加密隧道已就绪（双通道零中断容灾）：{self._standby_tunnel_url}",
+                                "tunnel",
+                            )
+                            self._push_endpoints_to_gateway_bg(force=True)
+                            if self._tunnel_url and self._ios_pages_url and self.settings.beacon_enabled:
+                                threading.Thread(
+                                    target=self._sync_ios_beacon_worker,
+                                    args=(self._tunnel_url, self._tunnel_gen),
+                                    daemon=True,
+                                ).start()
+                    if not self._show_debug:
                         continue
 
                 if source == "Engine" and "auto-switching to " in line:
@@ -3655,6 +3974,8 @@ class LauncherApp:
         meta: dict[str, Any] = {}
         pub_url = str(getattr(self.settings, "public_base_url", "") or "").strip()
         named_url = pub_url if pub_url.startswith("https://") else ""
+        backups = self._active_backup_tunnel_urls()
+        extra_beacon_kw: dict[str, Any] = {"backup_tunnel_urls": backups} if backups else {}
         ok, state_code, info = publish_ios_pwa_and_beacon(
             self.settings.project_dir,
             access_token=snap_token,
@@ -3672,6 +3993,7 @@ class LauncherApp:
             named_tunnel_url=named_url,
             host_label=str(getattr(self.settings, "host_label", "") or ""),
             static_dir=self._resolve_beacon_static_dir(),
+            **extra_beacon_kw,
         )
         with lock:
             if (
@@ -3762,6 +4084,17 @@ class LauncherApp:
         self._tunnel_ready_conns = 0
         self._tunnel_unready_since_mono = 0.0
         self._tunnel_e2e_fail_count = 0
+        self._standby_tunnel_gen = int(getattr(self, "_standby_tunnel_gen", 0) or 0) + 1
+        sb_proc = getattr(self, "_standby_tunnel_proc", None)
+        if sb_proc is not None and sb_proc.poll() is None:
+            kill_pid_tree(sb_proc.pid)
+        self._standby_tunnel_proc = None
+        self._standby_tunnel_url = ""
+        self._standby_tunnel_metrics_port = 0
+        self._standby_tunnel_started_mono = 0.0
+        self._standby_tunnel_unready_since_mono = 0.0
+        self._standby_tunnel_ready_conns = 0
+        self._last_pushed_endpoints_sig = ("", ())
         self._beacon_synced = False
 
         if self._server_proc and self._server_proc.poll() is None:
@@ -3809,7 +4142,9 @@ class LauncherApp:
     def _has_running_managed_services(self) -> bool:
         srv_alive = self._server_proc is not None and self._server_proc.poll() is None
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
-        return srv_alive or tun_alive
+        sb_proc = getattr(self, "_standby_tunnel_proc", None)
+        sb_alive = sb_proc is not None and sb_proc.poll() is None
+        return srv_alive or tun_alive or sb_alive
 
     def _init_tray(self) -> None:
         if self._tray is not None or not WindowsTrayController.is_supported():

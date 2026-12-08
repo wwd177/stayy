@@ -36,10 +36,28 @@ export function hostStorageKey(hostId: string, suffix: string): string {
   return `${hostNamespacePrefix(clean)}${suffix}`;
 }
 
+function sanitizeBackupUrlList(raw: unknown, primaryTunnelUrl = ''): string[] {
+  if (!Array.isArray(raw)) return [];
+  const priLow = String(primaryTunnelUrl || '').trim().replace(/\/$/, '').toLowerCase();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().replace(/\/$/, '');
+    if (!clean) continue;
+    const low = clean.toLowerCase();
+    if (low === priLow || seen.has(low)) continue;
+    seen.add(low);
+    out.push(clean);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 function cleanEndpoints(raw: unknown): HostEndpoints {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const out: HostEndpoints = {};
-  const fields: Array<keyof HostEndpoints> = [
+  const fields: Array<'tailscaleUrl' | 'namedTunnelUrl' | 'tunnelUrl' | 'lanUrl' | 'directUrl'> = [
     'tailscaleUrl',
     'namedTunnelUrl',
     'tunnelUrl',
@@ -49,6 +67,10 @@ function cleanEndpoints(raw: unknown): HostEndpoints {
   for (const key of fields) {
     const val = typeof src[key] === 'string' ? src[key].trim().replace(/\/$/, '') : '';
     if (val) out[key] = val;
+  }
+  const backups = sanitizeBackupUrlList(src.backupTunnelUrls, out.tunnelUrl || '');
+  if (backups.length > 0) {
+    out.backupTunnelUrls = backups;
   }
   return out;
 }
@@ -146,6 +168,15 @@ export function upsertHostProfile(patch: UpsertHostPatch, makeActive = true): Ho
         if (val) mergedEndpoints[key] = val;
         else delete mergedEndpoints[key];
       }
+    }
+    if (Object.prototype.hasOwnProperty.call(patch.endpoints, 'backupTunnelUrls')) {
+      const backups = sanitizeBackupUrlList(patch.endpoints.backupTunnelUrls, mergedEndpoints.tunnelUrl || '');
+      if (backups.length > 0) mergedEndpoints.backupTunnelUrls = backups;
+      else delete mergedEndpoints.backupTunnelUrls;
+    } else if (mergedEndpoints.backupTunnelUrls) {
+      const filtered = sanitizeBackupUrlList(mergedEndpoints.backupTunnelUrls, mergedEndpoints.tunnelUrl || '');
+      if (filtered.length > 0) mergedEndpoints.backupTunnelUrls = filtered;
+      else delete mergedEndpoints.backupTunnelUrls;
     }
   }
 

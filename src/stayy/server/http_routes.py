@@ -151,9 +151,9 @@ class HttpRoutesMixin:
         except OSError:
             return "Stayy Host"
 
-    def _public_endpoints_summary(self) -> dict[str, str]:
+    def _public_endpoints_summary(self) -> dict[str, Any]:
         """Return strictly non-credential validated endpoint hints for this host."""
-        summary: dict[str, str] = {}
+        summary: dict[str, Any] = {}
         ok_ts, ts_mode, ts_val = validate_tailscale_https_url(getattr(self.config, "tailscale_https_url", ""))
         if ok_ts and ts_mode == "tailscale" and ts_val:
             summary["tailscale_url"] = ts_val
@@ -165,6 +165,16 @@ class HttpRoutesMixin:
                 summary["named_tunnel_url"] = cf_val
         elif raw_pub.startswith("https://"):
             summary["named_tunnel_url"] = raw_pub
+        live_tun = str(getattr(self, "_live_tunnel_url", "") or "").strip().rstrip("/")
+        if live_tun:
+            summary["tunnel_url"] = live_tun
+        live_backups = [
+            str(u).strip().rstrip("/")
+            for u in (getattr(self, "_live_backup_tunnel_urls", None) or ())
+            if str(u).strip()
+        ]
+        if live_backups:
+            summary["backup_tunnel_urls"] = live_backups
         return summary
 
     def _client_ip(self, connection: ServerConnection, headers: Headers | None = None) -> str:
@@ -238,6 +248,14 @@ class HttpRoutesMixin:
             b_host, b_port = self._parse_host_header(self._beacon_allowed_origin)
             if b_host:
                 allowed.add(("https", b_host, b_port or 443))
+        managed = getattr(self, "_managed_tunnel_origins", None)
+        if isinstance(managed, dict) and managed:
+            now_mono = time.monotonic()
+            expired_keys = [k for k, exp_m in list(managed.items()) if exp_m <= now_mono]
+            for ek in expired_keys:
+                managed.pop(ek, None)
+            for mtup in managed.keys():
+                allowed.add(mtup)
         return allowed
 
     def _allowed_origin_tuples(self, host_hdr: str, *, is_https: bool = False) -> set[tuple[str, str, int]]:
@@ -266,6 +284,15 @@ class HttpRoutesMixin:
                 allowed.add(p_pub.netloc.strip().lower())
         if self._beacon_allowed_origin:
             allowed.add(self._beacon_allowed_origin)
+        managed = getattr(self, "_managed_tunnel_origins", None)
+        if isinstance(managed, dict) and managed:
+            now_mono = time.monotonic()
+            for (m_scheme, m_host, m_port), exp_m in list(managed.items()):
+                if exp_m <= now_mono:
+                    managed.pop((m_scheme, m_host, m_port), None)
+                    continue
+                is_default_port = (m_scheme == "https" and m_port == 443) or (m_scheme == "http" and m_port == 80)
+                allowed.add(m_host if is_default_port else f"{m_host}:{m_port}")
         return allowed
 
     @staticmethod

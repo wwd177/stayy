@@ -268,6 +268,13 @@ class WebPwaServer(
         self._client_epochs: dict[ServerConnection, int] = {}
         self._client_expiries: dict[ServerConnection, int] = {}
         self._client_session_ids: dict[ServerConnection, str] = {}
+        self._gzip_capable_clients: set[ServerConnection] = set()
+        self._replay_capable_clients: set[ServerConnection] = set()
+        self._client_replay_keys: dict[ServerConnection, tuple[int, str]] = {}
+        self._session_replay_buffers: OrderedDict[tuple[int, str], Any] = OrderedDict()
+        self._live_tunnel_url: str = ""
+        self._live_backup_tunnel_urls: list[str] = []
+        self._managed_tunnel_origins: OrderedDict[tuple[str, str, int], float] = OrderedDict()
         self._clients_lock = asyncio.Lock()
         self.remote_desktop_enabled: bool = bool(config.remote_desktop_enabled)
         self.remote_clipboard_enabled: bool = bool(config.remote_clipboard_enabled)

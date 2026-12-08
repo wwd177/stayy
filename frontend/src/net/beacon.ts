@@ -7,7 +7,12 @@ import type {
   EndpointKind,
   HostEndpoints,
 } from '../types/protocol';
-import { collectHostCandidates, probeEndpointIdentity, resolveTwoPhaseEndpoint } from './connector';
+import {
+  collectHostCandidates,
+  isEndpointCoolingDown,
+  probeEndpointIdentity,
+  resolveTwoPhaseEndpoint,
+} from './connector';
 
 export function b64uToBytes(str: string): Uint8Array<ArrayBuffer> {
   const pad = '='.repeat((4 - (str.length % 4)) % 4);
@@ -154,7 +159,14 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
   // so another host added onto this PWA shell won't probe the host shell's foreign beacon and wipe its key.
   if (activeProf && profileCandidates.length > 0 && state.expectedHostId) {
     const hasOnlyQuickTunnel = profileCandidates.every((c) => c.kind === 'tunnel');
-    const fastTimeoutMs = forceFresh ? (hasOnlyQuickTunnel ? 1800 : 2800) : 3200;
+    const allCoolingDown = profileCandidates.every((c) => isEndpointCoolingDown(c.origin));
+    const fastTimeoutMs = forceFresh
+      ? allCoolingDown
+        ? 1200
+        : hasOnlyQuickTunnel
+          ? 2400
+          : 2800
+      : 3200;
     try {
       const fastRes = await resolveTwoPhaseEndpoint({
         candidates: profileCandidates,
@@ -201,10 +213,18 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
         if (targetExpectedHostId && decHostId && decHostId !== targetExpectedHostId) {
           throw new Error('HOST_ID_MISMATCH');
         }
+        const decTunnelUrl = dec.tunnel_url ? String(dec.tunnel_url).trim().replace(/\/$/, '') : undefined;
+        const decBackupUrls = Array.isArray(dec.backup_tunnel_urls)
+          ? dec.backup_tunnel_urls
+              .map((u) => String(u || '').trim().replace(/\/$/, ''))
+              .filter((u, idx, arr) => Boolean(u) && u !== (decTunnelUrl || '') && arr.indexOf(u) === idx)
+              .slice(0, 4)
+          : [];
         const beaconEndpoints: HostEndpoints = {
           tailscaleUrl: dec.tailscale_url ? String(dec.tailscale_url).trim().replace(/\/$/, '') : undefined,
           namedTunnelUrl: dec.named_tunnel_url ? String(dec.named_tunnel_url).trim().replace(/\/$/, '') : undefined,
-          tunnelUrl: dec.tunnel_url ? String(dec.tunnel_url).trim().replace(/\/$/, '') : undefined,
+          tunnelUrl: decTunnelUrl,
+          ...(decBackupUrls.length > 0 ? { backupTunnelUrls: decBackupUrls } : {}),
           lanUrl: dec.lan_url ? String(dec.lan_url).trim().replace(/\/$/, '') : undefined,
         };
         const mergedEndpoints: HostEndpoints = {
@@ -214,12 +234,25 @@ export async function resolveRemoteHostEndpoint(forceFresh = false): Promise<Res
           ...(beaconEndpoints.tunnelUrl ? { tunnelUrl: beaconEndpoints.tunnelUrl } : {}),
           ...(beaconEndpoints.lanUrl ? { lanUrl: beaconEndpoints.lanUrl } : {}),
         };
+        if (decBackupUrls.length > 0) {
+          mergedEndpoints.backupTunnelUrls = decBackupUrls;
+        } else if (
+          beaconEndpoints.tunnelUrl &&
+          profileEndpoints.tunnelUrl &&
+          beaconEndpoints.tunnelUrl !== profileEndpoints.tunnelUrl
+        ) {
+          delete mergedEndpoints.backupTunnelUrls;
+        }
         const prevLastWorking = activeProf?.lastWorkingUrl || '';
+        const prevLastLow = prevLastWorking.replace(/\/$/, '').toLowerCase();
+        const isInFreshQuickSet =
+          prevLastLow === (beaconEndpoints.tunnelUrl || '').toLowerCase() ||
+          decBackupUrls.some((u) => u.toLowerCase() === prevLastLow);
         const isStaleQuickTunnelLast =
           forceFresh &&
           Boolean(prevLastWorking) &&
-          prevLastWorking.toLowerCase().includes('.trycloudflare.com') &&
-          prevLastWorking.replace(/\/$/, '') !== (beaconEndpoints.tunnelUrl || '');
+          prevLastLow.includes('.trycloudflare.com') &&
+          !isInFreshQuickSet;
         const candidates: ConnectionCandidate[] = [
           ...collectHostCandidates(mergedEndpoints, isStaleQuickTunnelLast ? '' : prevLastWorking),
         ];

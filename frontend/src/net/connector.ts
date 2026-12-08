@@ -14,6 +14,49 @@ const ENDPOINT_PRIORITY: Record<EndpointKind, number> = {
   lan: 4,
 };
 
+interface EndpointCooldownEntry {
+  untilMs: number;
+  failCount: number;
+}
+
+const endpointCooldownMap = new Map<string, EndpointCooldownEntry>();
+
+export function markEndpointFailure(origin: string, baseCooldownMs = 15000, nowMs = Date.now()): void {
+  const norm = normalizeEndpointOrigin(origin);
+  if (!norm) return;
+  const prev = endpointCooldownMap.get(norm);
+  const failCount = prev && prev.untilMs > nowMs - 60000 ? prev.failCount + 1 : 1;
+  const duration = Math.min(45000, Math.round(baseCooldownMs * Math.pow(1.5, Math.min(failCount - 1, 4))));
+  endpointCooldownMap.set(norm, { untilMs: nowMs + duration, failCount });
+}
+
+export function clearEndpointFailure(origin: string): void {
+  const norm = normalizeEndpointOrigin(origin);
+  if (!norm) return;
+  endpointCooldownMap.delete(norm);
+}
+
+export function isEndpointCoolingDown(origin: string, nowMs = Date.now()): boolean {
+  const norm = normalizeEndpointOrigin(origin);
+  if (!norm) return false;
+  const entry = endpointCooldownMap.get(norm);
+  if (!entry) return false;
+  if (entry.untilMs <= nowMs) {
+    endpointCooldownMap.delete(norm);
+    return false;
+  }
+  return true;
+}
+
+export function resetEndpointCooldowns(): void {
+  endpointCooldownMap.clear();
+}
+
+function effectiveEndpointRank(origin: string, kind: EndpointKind, nowMs: number): number {
+  const cooldownPenalty = isEndpointCoolingDown(origin, nowMs) ? 100 : 0;
+  return cooldownPenalty + ENDPOINT_PRIORITY[kind];
+}
+
 export function normalizeEndpointOrigin(rawUrl: string): string {
   const raw = String(rawUrl || '').trim();
   if (!raw || /[\s\x00-\x1f\x7f]/.test(raw)) return '';
@@ -67,6 +110,11 @@ export function collectHostCandidates(
     push(endpoints.tailscaleUrl, 'tailscale');
     push(endpoints.namedTunnelUrl, 'named_tunnel');
     push(endpoints.tunnelUrl, 'tunnel');
+    if (Array.isArray(endpoints.backupTunnelUrls)) {
+      for (const bUrl of endpoints.backupTunnelUrls) {
+        push(bUrl, 'tunnel');
+      }
+    }
     push(endpoints.directUrl, 'direct');
     push(endpoints.lanUrl, 'lan');
   }
@@ -184,6 +232,7 @@ export async function resolveTwoPhaseEndpoint(options: {
 
   const probeTimeout = Math.max(800, Number(options.timeoutMs || 3500));
   const graceMs = Math.min(320, Math.max(120, Math.floor(probeTimeout / 4)));
+  const probeNowMs = Date.now();
   const expected = String(options.expectedHostId || '').trim();
   const allReachable: PingIdentityResult[] = [];
   const matched: PingIdentityResult[] = [];
@@ -220,7 +269,8 @@ export async function resolveTwoPhaseEndpoint(options: {
       }
       matched.sort(
         (a, b) =>
-          ENDPOINT_PRIORITY[a.kind] - ENDPOINT_PRIORITY[b.kind] ||
+          effectiveEndpointRank(a.origin, a.kind, probeNowMs) -
+            effectiveEndpointRank(b.origin, b.kind, probeNowMs) ||
           a.rttMs - b.rttMs ||
           a.origin.localeCompare(b.origin)
       );
@@ -234,14 +284,14 @@ export async function resolveTwoPhaseEndpoint(options: {
 
     const canResolveEarly = (): boolean => {
       if (matched.length === 0) return false;
-      let bestMatchedPriority = Infinity;
+      let bestMatchedRank = Infinity;
       for (const item of matched) {
-        const p = ENDPOINT_PRIORITY[item.kind];
-        if (p < bestMatchedPriority) bestMatchedPriority = p;
+        const r = effectiveEndpointRank(item.origin, item.kind, probeNowMs);
+        if (r < bestMatchedRank) bestMatchedRank = r;
       }
-      // Resolve immediately once every strictly higher-priority candidate has settled
+      // Resolve immediately once every strictly higher-priority (and non-cooling-down) candidate has settled
       for (let i = 0; i < allowed.length; i++) {
-        if (!settled[i] && ENDPOINT_PRIORITY[allowed[i].kind] < bestMatchedPriority) {
+        if (!settled[i] && effectiveEndpointRank(allowed[i].origin, allowed[i].kind, probeNowMs) < bestMatchedRank) {
           return false;
         }
       }

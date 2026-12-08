@@ -6292,6 +6292,14 @@
         refreshHeaderSubtitle();
         return;
       }
+      if (data.type === 'endpoints_update') {
+        if (data.endpoints && typeof data.endpoints === 'object' && data.endpoints.tunnel_url) {
+          try {
+            localStorage.setItem('stayy_last_tunnel', String(data.endpoints.tunnel_url).trim().replace(/\/$/, ''));
+          } catch {}
+        }
+        return;
+      }
       if (data.type === 'hello') {
         serverCapabilities = data.capabilities || null;
         syncCapabilityControls();
@@ -6943,6 +6951,9 @@
   window.addEventListener('pageshow', handleAppWakeup);
   window.addEventListener('online', handleAppWakeup);
   window.addEventListener('focus', handleAppWakeup);
+  if (typeof navigator !== 'undefined' && navigator.connection && typeof navigator.connection.addEventListener === 'function') {
+    navigator.connection.addEventListener('change', handleAppWakeup);
+  }
 
   function clearActiveUpload(uid) {
     const up = activeUploads.get(uid);

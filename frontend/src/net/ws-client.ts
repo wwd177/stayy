@@ -22,7 +22,115 @@ import { $, actions, state } from '../state/store';
 import type { EndpointKind, HistoryItem, HostEndpoints, InflightState, MediaRef, ServerCapabilities } from '../types/protocol';
 import { showToast } from '../utils/escape';
 import { resolveRemoteHostEndpoint } from './beacon';
-import { classifyEndpointKind, collectHostCandidates, resolveTwoPhaseEndpoint } from './connector';
+import {
+  classifyEndpointKind,
+  clearEndpointFailure,
+  collectHostCandidates,
+  markEndpointFailure,
+  resolveTwoPhaseEndpoint,
+} from './connector';
+
+const STGZ_MAGIC_BYTES = [0x53, 0x54, 0x47, 0x5a] as const;
+
+export function isStgzFrame(buffer: ArrayBuffer): boolean {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 4) return false;
+  const view = new Uint8Array(buffer, 0, 4);
+  return (
+    view[0] === STGZ_MAGIC_BYTES[0] &&
+    view[1] === STGZ_MAGIC_BYTES[1] &&
+    view[2] === STGZ_MAGIC_BYTES[2] &&
+    view[3] === STGZ_MAGIC_BYTES[3]
+  );
+}
+
+export async function decompressStgzFrame(buffer: ArrayBuffer): Promise<string> {
+  if (!isStgzFrame(buffer) || typeof DecompressionStream !== 'function') {
+    throw new Error('STGZ_UNSUPPORTED');
+  }
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(new Uint8Array(buffer, 4)).then(() => writer.close());
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalLen = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        totalLen += value.byteLength;
+      }
+    }
+    await writePromise;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore reader release error
+    }
+  }
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
+}
+
+export function computeReconnectDelayMs(attempt: number, rng: () => number = Math.random): number {
+  const safeRng = Math.min(0.999999, Math.max(0, Number(rng())));
+  if (attempt <= 0) {
+    return 280 + Math.floor(safeRng * 180);
+  }
+  const cap = Math.min(8000, Math.round(650 * Math.pow(1.55, Math.min(attempt, 8))));
+  return Math.round(cap * 0.45 + safeRng * (cap * 0.55));
+}
+
+export function computeAdaptivePongWaitMs(ewmaRttMs: number | null): number {
+  if (ewmaRttMs === null || !Number.isFinite(ewmaRttMs) || ewmaRttMs <= 0) {
+    return 12000;
+  }
+  return Math.min(16000, Math.max(9000, Math.round(ewmaRttMs * 6)));
+}
+
+function buildEndpointPatchFromServer(rawEndpoints: unknown): Partial<HostEndpoints> {
+  if (!rawEndpoints || typeof rawEndpoints !== 'object') return {};
+  const src = rawEndpoints as {
+    tailscale_url?: unknown;
+    named_tunnel_url?: unknown;
+    tunnel_url?: unknown;
+    backup_tunnel_urls?: unknown;
+  };
+  const patch: Partial<HostEndpoints> = {};
+  if (typeof src.tailscale_url === 'string' && src.tailscale_url.trim()) {
+    patch.tailscaleUrl = src.tailscale_url.trim().replace(/\/$/, '');
+  }
+  if (typeof src.named_tunnel_url === 'string' && src.named_tunnel_url.trim()) {
+    patch.namedTunnelUrl = src.named_tunnel_url.trim().replace(/\/$/, '');
+  }
+  if (typeof src.tunnel_url === 'string' && src.tunnel_url.trim()) {
+    patch.tunnelUrl = src.tunnel_url.trim().replace(/\/$/, '');
+  }
+  if (Array.isArray(src.backup_tunnel_urls)) {
+    const cleanBackups = src.backup_tunnel_urls
+      .filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+      .map((u) => u.trim().replace(/\/$/, ''))
+      .filter((u, idx, arr) => u !== (patch.tunnelUrl || '') && arr.indexOf(u) === idx)
+      .slice(0, 4);
+    patch.backupTunnelUrls = cleanBackups;
+  }
+  return patch;
+}
+
+function markActiveEndpointFailed(): void {
+  if (!state.isStaticShell && !state.useRemoteHostRouting) return;
+  const failedOrigin = state.apiBase || (typeof location !== 'undefined' ? location.origin : '');
+  if (failedOrigin) {
+    markEndpointFailure(failedOrigin);
+  }
+}
 
 export function safeWsSend(payloadObj: Record<string, unknown>, queueControl = false): boolean {
   if (state.ws && state.ws.readyState === 1) {
@@ -592,6 +700,8 @@ function purgeTransientSessionState(): void {
   state.currentModelLabel = '';
   state.lastAppliedNavSeq = 0;
   state.lastServerBootId = '';
+  state.lastServerSeq = 0;
+  state.ewmaRttMs = null;
   state.hasMoreHistory = false;
   state.historyWindowStart = 0;
   state.oldestRenderedIndex = null;
@@ -865,7 +975,17 @@ export function openSocketWithBase(baseOrigin: string, epochToken: number): void
   clearConnectWatchdog();
   closeActiveSocketCleanly();
   state.apiBase = baseOrigin ? baseOrigin.replace(/\/$/, '') : '';
-  const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+  const params = new URLSearchParams();
+  if (state.token) params.set('token', state.token);
+  if (typeof DecompressionStream === 'function') params.set('gz', '1');
+  params.set('resume', '1');
+  if (state.lastServerBootId && state.lastServerSeq > 0 && state.activeSlot) {
+    params.set('resume_boot', state.lastServerBootId);
+    params.set('resume_seq', String(state.lastServerSeq));
+    params.set('resume_slot', state.activeSlot);
+  }
+  const qStr = params.toString();
+  const qs = qStr ? `?${qStr}` : '';
   let wsUrl = '';
   if (state.apiBase) {
     wsUrl = `${state.apiBase.replace(/^http/i, 'ws')}/ws${qs}`;
@@ -880,8 +1000,9 @@ export function openSocketWithBase(baseOrigin: string, epochToken: number): void
   bindSocketEvents(sock, epochToken);
   state.connectWatchdog = setTimeout(() => {
     if (epochToken === state.connEpoch && state.ws === sock && sock.readyState === 0) {
+      markActiveEndpointFailed();
       teardownSocketAndRequeue(sock, 'connect_timeout');
-      const delay = Math.min(6000, 500 * Math.pow(1.45, Math.min(state.reconnectAttempt++, 8)));
+      const delay = computeReconnectDelayMs(state.reconnectAttempt++);
       setReconnectBanner(true, '握手超时，正在切换重连...');
       const subInfo = $('subInfo');
       if (subInfo) subInfo.textContent = '握手超时，正在切换重连...';
@@ -1229,6 +1350,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       if (wsInstance.bufferedAmount > 65536 || nowMs - state.lastInboundTs < 12000) return;
       if (!state.wakeWatchdogActive) {
         clearPongWatchdog();
+        const firstWaitMs = computeAdaptivePongWaitMs(state.ewmaRttMs);
+        const retryWaitMs = Math.min(12000, Math.max(7000, Math.round(firstWaitMs * 0.85)));
         state.pongWatchdog = setTimeout(() => {
           if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
           if (state.inboundSeq !== seqBefore || document.visibilityState === 'hidden' || wsInstance.bufferedAmount > 65536) {
@@ -1245,17 +1368,19 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
             state.pongWatchdog = setTimeout(() => {
               if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
               if (state.inboundSeq === retrySeq && document.visibilityState !== 'hidden' && wsInstance.bufferedAmount <= 65536) {
+                markActiveEndpointFailed();
                 teardownSocketAndRequeue(wsInstance, 'pong_retry_timeout');
                 setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
                 connect();
               }
-            }, 10000);
+            }, retryWaitMs);
             return;
           }
+          markActiveEndpointFailed();
           teardownSocketAndRequeue(wsInstance, 'pong_timeout');
           setReconnectBanner(true, '检测到网络切换，正在无缝重连...');
           connect();
-        }, 12000);
+        }, firstWaitMs);
       }
     };
 
@@ -1301,48 +1426,37 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
     }
   };
 
-  wsInstance.onmessage = (ev) => {
+  let pendingAsyncFrames = 0;
+  let asyncInboundChain: Promise<void> = Promise.resolve();
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const processParsedMessage = (data: any): void => {
     if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
-    state.inboundSeq++;
-    state.lastInboundTs = Date.now();
-    state.missedPongCount = 0;
-    const wasWakeChecking = state.wakeWatchdogActive;
-    state.wakeWatchdogActive = false;
-    clearPongWatchdog();
-    if (wasWakeChecking && state.outboundQueue.length > 0 && wsInstance.readyState === 1 && !state.pendingReattachCid) {
-      flushOutboundQueue(wsInstance);
-    }
-
-    if (ev.data instanceof ArrayBuffer) {
-      const parsed = parseBinaryDesktopFrame(ev.data);
-      if (!parsed) return;
-      const blobUrl = URL.createObjectURL(parsed.jpegBlob);
-      applyInboundDesktopFrame(parsed.header, wsInstance, epochToken, blobUrl);
-      return;
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let data: any = null;
-    try {
-      data = JSON.parse(String(ev.data || ''));
-    } catch {
-      return;
-    }
     if (!data || typeof data !== 'object') return;
+    if (Number.isInteger(data._seq) && Number(data._seq) > 0) {
+      state.lastServerSeq = Number(data._seq);
+    }
 
     if (data.type === 'pong' && data.ts) {
-      state.lastRttMs = Math.max(1, Date.now() - Number(data.ts));
+      const rtt = Math.max(1, Date.now() - Number(data.ts));
+      state.lastRttMs = rtt;
+      state.ewmaRttMs = state.ewmaRttMs === null ? rtt : Math.round(state.ewmaRttMs * 0.7 + rtt * 0.3);
       actions.refreshHeaderSubtitle();
+      return;
+    }
+
+    if (data.type === 'endpoints_update') {
+      const epPatch = buildEndpointPatchFromServer(data.endpoints);
+      if (state.activeHostId && Object.keys(epPatch).length > 0) {
+        upsertHostProfile({ hostId: state.activeHostId, endpoints: epPatch }, false);
+        state.hostProfiles = listHostProfiles();
+      }
       return;
     }
 
     if (data.type === 'hello') {
       const serverHostId = typeof data.host_id === 'string' ? data.host_id.trim() : '';
       const serverHostLabel = typeof data.host_label === 'string' ? data.host_label.trim() : '';
-      const serverEndpoints =
-        data.endpoints && typeof data.endpoints === 'object'
-          ? (data.endpoints as { tailscale_url?: string; named_tunnel_url?: string })
-          : {};
 
       if (state.expectedHostId && serverHostId && serverHostId !== state.expectedHostId) {
         state.connEpoch++;
@@ -1358,21 +1472,24 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
           token: state.token || undefined,
           hostLabel: serverHostLabel,
         });
-        const epPatch: Partial<HostEndpoints> = {};
-        if (serverEndpoints.tailscale_url) {
-          epPatch.tailscaleUrl = String(serverEndpoints.tailscale_url).trim().replace(/\/$/, '');
-        }
-        if (serverEndpoints.named_tunnel_url) {
-          epPatch.namedTunnelUrl = String(serverEndpoints.named_tunnel_url).trim().replace(/\/$/, '');
-        }
+        const epPatch: Partial<HostEndpoints> = buildEndpointPatchFromServer(data.endpoints);
         const connOrigin = state.apiBase || (typeof location !== 'undefined' ? location.origin : '');
         const connKind: EndpointKind =
           state.activeEndpointKind || (connOrigin ? classifyEndpointKind(connOrigin) : 'direct');
         if (connOrigin) {
+          clearEndpointFailure(connOrigin);
           if (connKind === 'tailscale') epPatch.tailscaleUrl = epPatch.tailscaleUrl || connOrigin;
           else if (connKind === 'named_tunnel') epPatch.namedTunnelUrl = epPatch.namedTunnelUrl || connOrigin;
-          else if (connKind === 'tunnel') epPatch.tunnelUrl = connOrigin;
-          else if (connKind === 'lan') epPatch.lanUrl = connOrigin;
+          else if (connKind === 'tunnel') {
+            if (!epPatch.tunnelUrl) {
+              epPatch.tunnelUrl = connOrigin;
+            } else if (
+              epPatch.tunnelUrl !== connOrigin &&
+              !(epPatch.backupTunnelUrls || []).includes(connOrigin)
+            ) {
+              epPatch.backupTunnelUrls = [connOrigin, ...(epPatch.backupTunnelUrls || [])].slice(0, 4);
+            }
+          } else if (connKind === 'lan') epPatch.lanUrl = connOrigin;
           else epPatch.directUrl = connOrigin;
         }
         const savedProf = upsertHostProfile(
@@ -1405,6 +1522,44 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
           }
         }
         actions.renderHostSwitcher();
+      }
+
+      if (Number.isInteger(data.resume_seq) && Number(data.resume_seq) >= 0) {
+        state.lastServerSeq = Number(data.resume_seq);
+      } else {
+        state.lastServerSeq = 0;
+      }
+
+      if (data.resumed === true) {
+        state.serverCapabilities = (data.capabilities as ServerCapabilities) || state.serverCapabilities;
+        syncCapabilityControls();
+        state.backendStatus = data.backend_status || state.backendStatus;
+        if (Array.isArray(data.agents)) {
+          state.agentCatalog = data.agents;
+          actions.renderWsPickerTargets();
+        }
+        if (Number.isFinite(Number(data.nav_seq))) {
+          state.lastAppliedNavSeq = Number(data.nav_seq);
+        }
+        if (typeof data.server_boot_id === 'string' && data.server_boot_id) {
+          state.lastServerBootId = data.server_boot_id;
+        }
+        if (data.slot) state.activeSlot = data.slot;
+        if (data.model) state.currentModelLabel = data.model;
+        if (typeof data.active_conversation_id === 'string') state.activeConvId = data.active_conversation_id;
+        if (typeof data.active_store === 'string') state.activeConvStore = data.active_store;
+        if (typeof data.active_title === 'string') state.activeConvTitle = data.active_title;
+        if (data.workspace && subInfo) subInfo.dataset.wsName = data.workspace.split(/[\\/]/).pop() || '';
+        if (data.slots_overview) actions.applySlotsOverview(data.slots_overview);
+        if (typeof data.busy === 'boolean' && (data.busy || !state.activeStreamMsgId)) {
+          actions.setStreamingState(data.busy);
+        }
+        actions.refreshHeaderSubtitle();
+        actions.renderAssistantHub();
+        actions.renderActiveSlotsBanner();
+        actions.syncAppChromeState();
+        flushOutboundQueue(wsInstance);
+        return;
       }
 
       reconcileLiveWorkspaceOnDisconnect();
@@ -2036,6 +2191,73 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
     }
   };
 
+  wsInstance.onmessage = (ev) => {
+    if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
+    state.inboundSeq++;
+    state.lastInboundTs = Date.now();
+    state.missedPongCount = 0;
+    const wasWakeChecking = state.wakeWatchdogActive;
+    state.wakeWatchdogActive = false;
+    clearPongWatchdog();
+    if (wasWakeChecking && state.outboundQueue.length > 0 && wsInstance.readyState === 1 && !state.pendingReattachCid) {
+      flushOutboundQueue(wsInstance);
+    }
+
+    const handleRawTextSync = (rawText: string): void => {
+      if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let data: any = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        return;
+      }
+      processParsedMessage(data);
+    };
+
+    const handleDesktopBinarySync = (buf: ArrayBuffer): void => {
+      if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
+      const parsed = parseBinaryDesktopFrame(buf);
+      if (!parsed) return;
+      const blobUrl = URL.createObjectURL(parsed.jpegBlob);
+      applyInboundDesktopFrame(parsed.header, wsInstance, epochToken, blobUrl);
+    };
+
+    if (ev.data instanceof ArrayBuffer) {
+      const buf = ev.data;
+      if (isStgzFrame(buf)) {
+        pendingAsyncFrames++;
+        asyncInboundChain = asyncInboundChain
+          .then(async () => {
+            if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
+            try {
+              const jsonText = await decompressStgzFrame(buf);
+              handleRawTextSync(jsonText);
+            } catch {
+              // Ignore malformed compressed frame
+            }
+          })
+          .finally(() => {
+            pendingAsyncFrames = Math.max(0, pendingAsyncFrames - 1);
+          });
+        return;
+      }
+      if (pendingAsyncFrames > 0) {
+        asyncInboundChain = asyncInboundChain.then(() => handleDesktopBinarySync(buf));
+      } else {
+        handleDesktopBinarySync(buf);
+      }
+      return;
+    }
+
+    const rawText = String(ev.data || '');
+    if (pendingAsyncFrames > 0) {
+      asyncInboundChain = asyncInboundChain.then(() => handleRawTextSync(rawText));
+    } else {
+      handleRawTextSync(rawText);
+    }
+  };
+
   wsInstance.onerror = () => {
     if (epochToken !== state.connEpoch || state.ws !== wsInstance) return;
     try {
@@ -2080,6 +2302,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         // Ignore
       }
       state.token = '';
+      state.lastServerSeq = 0;
+      state.ewmaRttMs = null;
       state.hostProfiles = listHostProfiles();
       actions.renderHostSwitcher();
       actions.syncManifestToken();
@@ -2092,11 +2316,11 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
     }
 
     if (state.userDisconnected) return;
+    markActiveEndpointFailed();
     setReconnectBanner(true, '连接中断，正在自动恢复...');
-    const baseDelay = Math.min(8000, 500 * Math.pow(1.45, Math.min(state.reconnectAttempt++, 8)));
-    const jitter = Math.floor(Math.random() * 200);
+    const delay = computeReconnectDelayMs(state.reconnectAttempt++);
     if (subInfo) subInfo.textContent = '正在重连...';
-    state.reconnectTimer = setTimeout(connect, baseDelay + jitter);
+    state.reconnectTimer = setTimeout(connect, delay);
   };
 }
 
@@ -2184,12 +2408,94 @@ export function handleAppWakeup(ev?: Event): void {
           document.visibilityState !== 'hidden' &&
           targetWs.bufferedAmount <= 65536
         ) {
+          markActiveEndpointFailed();
           teardownSocketAndRequeue(targetWs, 'wakeup_pong_timeout');
           setReconnectBanner(true, '唤醒重连电脑中...');
           connect();
         }
       }, 6000);
     }, 6000);
+  }
+}
+
+export function handleNetworkOffline(): void {
+  if (state.userDisconnected) return;
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  if (!state.ws || state.ws.readyState !== 1) {
+    setReconnectBanner(true, '手机网络已断开，恢复联网后自动重连...');
+    const subInfo = $('subInfo');
+    if (subInfo) subInfo.textContent = '网络已断开，等待恢复...';
+  }
+}
+
+export function handleNetworkChange(): void {
+  if (state.userDisconnected || $('authModal')?.classList.contains('show')) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    handleNetworkOffline();
+    return;
+  }
+  const now = Date.now();
+  if (now - state.lastNetChangeProbeTs < 1500) return;
+  state.lastNetChangeProbeTs = now;
+
+  if (!state.ws || state.ws.readyState === 2 || state.ws.readyState === 3) {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    state.reconnectAttempt = 0;
+    if (!state.connectingBeacon) connect();
+    return;
+  }
+  if (state.ws.readyState === 1) {
+    if (state.wakeWatchdogActive || state.ws.bufferedAmount > 65536) return;
+    const targetWs = state.ws;
+    const targetEpoch = state.connEpoch;
+    const seqBefore = state.inboundSeq;
+    clearPongWatchdog();
+    state.wakeWatchdogActive = true;
+    try {
+      targetWs.send(JSON.stringify({ type: 'ping', ts: now }));
+    } catch {
+      // Ignore probe send error
+    }
+    state.pongWatchdog = setTimeout(() => {
+      if (
+        targetEpoch !== state.connEpoch ||
+        state.ws !== targetWs ||
+        state.inboundSeq !== seqBefore ||
+        document.visibilityState === 'hidden' ||
+        targetWs.bufferedAmount > 65536
+      ) {
+        state.wakeWatchdogActive = false;
+        return;
+      }
+      const retrySeq = state.inboundSeq;
+      try {
+        targetWs.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      } catch {
+        // Ignore retry probe send error
+      }
+      state.pongWatchdog = setTimeout(() => {
+        state.wakeWatchdogActive = false;
+        if (
+          targetEpoch === state.connEpoch &&
+          state.ws === targetWs &&
+          state.inboundSeq === retrySeq &&
+          document.visibilityState !== 'hidden' &&
+          targetWs.bufferedAmount <= 65536
+        ) {
+          markActiveEndpointFailed();
+          teardownSocketAndRequeue(targetWs, 'net_change_pong_timeout');
+          setReconnectBanner(true, '网络已切换，正在无缝重连...');
+          connect();
+        }
+      }, 4000);
+    }, 4000);
   }
 }
 
@@ -2200,7 +2506,15 @@ export function initAuthBindings(): void {
   });
   window.addEventListener('pageshow', handleAppWakeup);
   window.addEventListener('online', handleAppWakeup);
+  window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('focus', handleAppWakeup);
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.connection &&
+    typeof navigator.connection.addEventListener === 'function'
+  ) {
+    navigator.connection.addEventListener('change', handleNetworkChange);
+  }
 
   const pairCancel = $('pairCancelBtn');
   if (pairCancel) {
