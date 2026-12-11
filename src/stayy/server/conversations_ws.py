@@ -439,30 +439,76 @@ class ConversationsMixin:
         prepared = _prepare_detail_history_raw_sync(detail)
         return self._assemble_pwa_history_from_prepared(detail, prepared, model_label)
 
-    async def _build_conversations_list_payload(self) -> dict[str, Any]:
+    def _invalidate_conversations_list_cache(self) -> None:
+        """Invalidate short-lived in-memory conversation scan snapshot after mutations."""
+        self._conv_list_cache = None
+        self._conv_list_cache_gen = int(getattr(self, "_conv_list_cache_gen", 0) or 0) + 1
+
+    async def _build_conversations_list_payload(self, *, force_refresh: bool = False) -> dict[str, Any]:
         session = self._session_for_slot(self._active_slot)
+        cache_key = (
+            str(session.workspace),
+            str(self.ide_store_dir),
+            str(self.cli_store_dir),
+            str(self.codex_store_dir),
+            str(self.dsh_store_dir),
+            str(self.workbuddy_store_dir),
+            str(self.copilot_store_dir),
+            str(self._api_sessions_dir),
+        )
+        now_mono = time.monotonic()
+        cached = getattr(self, "_conv_list_cache", None)
+        ttl_sec = float(getattr(self, "conv_list_cache_ttl_sec", 2.5))
+        if (
+            not force_refresh
+            and cached is not None
+            and cached[0] == cache_key
+            and (now_mono - cached[1]) <= ttl_sec
+        ):
+            items, workspaces = cached[2], cached[3]
+        else:
+            inflight_task = getattr(self, "_conv_list_inflight_task", None)
+            inflight_key = getattr(self, "_conv_list_inflight_key", None)
+            if not force_refresh and inflight_task is not None and not inflight_task.done() and inflight_key == cache_key:
+                items, workspaces = await asyncio.shield(inflight_task)
+            else:
+                gen_before = int(getattr(self, "_conv_list_cache_gen", 0) or 0)
+                ws_snapshot = session.workspace
 
-        def _collect_items_and_workspaces() -> tuple[list[ConversationItem], list[str]]:
-            scanned = list_local_conversations(
-                500,
-                self.ide_store_dir,
-                self.cli_store_dir,
-                self.codex_store_dir,
-                self.dsh_store_dir,
-                self.workbuddy_store_dir,
-                self.copilot_store_dir,
-                self._api_sessions_dir,
-            )
-            ws_list = list_recent_workspaces(
-                session.workspace,
-                self.ide_store_dir,
-                self.cli_store_dir,
-                self.codex_store_dir,
-                preloaded_items=scanned,
-            )
-            return scanned, ws_list
+                def _collect_items_and_workspaces() -> tuple[list[ConversationItem], list[str]]:
+                    scanned = list_local_conversations(
+                        500,
+                        self.ide_store_dir,
+                        self.cli_store_dir,
+                        self.codex_store_dir,
+                        self.dsh_store_dir,
+                        self.workbuddy_store_dir,
+                        self.copilot_store_dir,
+                        self._api_sessions_dir,
+                    )
+                    ws_list = list_recent_workspaces(
+                        ws_snapshot,
+                        self.ide_store_dir,
+                        self.cli_store_dir,
+                        self.codex_store_dir,
+                        preloaded_items=scanned,
+                    )
+                    return scanned, ws_list
 
-        items, workspaces = await asyncio.to_thread(_collect_items_and_workspaces)
+                scan_task: asyncio.Task[tuple[list[ConversationItem], list[str]]] = asyncio.create_task(
+                    asyncio.to_thread(_collect_items_and_workspaces)
+                )
+                self._conv_list_inflight_task = scan_task
+                self._conv_list_inflight_key = cache_key
+                try:
+                    items, workspaces = await asyncio.shield(scan_task)
+                    if int(getattr(self, "_conv_list_cache_gen", 0) or 0) == gen_before:
+                        self._conv_list_cache = (cache_key, time.monotonic(), items, workspaces)
+                finally:
+                    if getattr(self, "_conv_list_inflight_task", None) is scan_task and scan_task.done():
+                        self._conv_list_inflight_task = None
+                        self._conv_list_inflight_key = None
+
         # Hide internal CLI continuation child conversations that are already merged into their parent PC chat
         hidden_cont_ids = set(self._continuation_map.values())
         visible_items = []
@@ -493,7 +539,8 @@ class ConversationsMixin:
         await self._safe_send(ws, payload)
 
     async def _broadcast_conversations_list(self) -> None:
-        payload = await self._build_conversations_list_payload()
+        self._invalidate_conversations_list_cache()
+        payload = await self._build_conversations_list_payload(force_refresh=True)
         await self._broadcast(payload)
 
     async def _handle_select_conversation(
@@ -826,21 +873,18 @@ class ConversationsMixin:
         store_mode = ""
         title_label = "Stayy"
         toast_note = ""
+        need_open_pc_window = False
 
         if req_target == "ide" and not open_pc_window:
             store_mode = "ide" if self._pc_window_new_sender is not None else ""
             title_label = "Stayy"
         elif req_target == "ide" and self._pc_window_new_opener is not None:
-            opened, open_note = await asyncio.to_thread(self._invoke_pc_window_new_opener, str(session.workspace))
-            if not self.execution_guard.is_ws_authorized(ws) or nav_token != self._nav_seq:
-                return
-            if opened:
-                store_mode = "ide"
-                title_label = "新建电脑对话"
-                toast_note = "已在电脑端打开新对话窗口"
-            else:
-                store_mode = "ide" if self._pc_window_new_sender is not None else ""
-                toast_note = f"提示：{open_note}"
+            store_mode = "ide"
+            title_label = "新建电脑对话"
+            need_open_pc_window = True
+        elif req_target == "ide":
+            store_mode = "ide" if self._pc_window_new_sender is not None else ""
+            title_label = "Stayy"
         elif req_target == "codex":
             store_mode = "codex"
             title_label = "新建 Codex 对话"
@@ -885,12 +929,14 @@ class ConversationsMixin:
         }
         self._ide_watch_sig = ("", "", 0, 0)
         self._ide_watch_last_digest = ""
+        self._invalidate_conversations_list_cache()
 
         model_disp = self._display_model_for_store(store_mode, session.model or "default")
 
         await self._broadcast(
             {
                 "type": "clear_history",
+                "server_boot_id": self._server_boot_id,
                 "nav_seq": self._nav_seq,
                 "slot": new_slot,
                 "target_store": store_mode,
@@ -911,6 +957,47 @@ class ConversationsMixin:
                 "busy": False,
             }
         )
+
+        if need_open_pc_window:
+            # Open PC IDE new-chat window AFTER mobile has already switched cleanly so UIA latency never stalls the UI
+            opened, open_note = await asyncio.to_thread(self._invoke_pc_window_new_opener, str(session.workspace))
+            if (
+                not self.execution_guard.is_ws_authorized(ws)
+                or nav_token != self._nav_seq
+                or self._active_slot != new_slot
+            ):
+                return
+            if opened:
+                if not silent_keep_view:
+                    await self._safe_send(ws, {"type": "toast", "level": "info", "text": "已在电脑端打开新对话窗口"})
+            else:
+                fallback_store = "ide" if self._pc_window_new_sender is not None else ""
+                meta_live = self._slot_meta.get(new_slot)
+                if (
+                    isinstance(meta_live, dict)
+                    and new_slot not in self._slot_inflight
+                    and not str(meta_live.get("conversation_id") or "")
+                ):
+                    meta_live["title"] = "Stayy"
+                    meta_live["store"] = fallback_store
+                    if fallback_store != store_mode or title_label != "Stayy":
+                        fallback_model = self._display_model_for_store(fallback_store, session.model or "default")
+                        await self._broadcast(
+                            {
+                                "type": "meta_update",
+                                "slot": new_slot,
+                                "model": fallback_model,
+                                "workspace": str(session.workspace),
+                                "active_conversation_id": "",
+                                "active_title": "Stayy",
+                                "active_store": fallback_store,
+                                "busy": False,
+                            }
+                        )
+                if not silent_keep_view:
+                    await self._safe_send(ws, {"type": "toast", "level": "info", "text": f"提示：{open_note}"})
+            return
+
         if toast_note and not silent_keep_view:
             await self._safe_send(ws, {"type": "toast", "level": "info", "text": toast_note})
 

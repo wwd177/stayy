@@ -2175,14 +2175,22 @@ try {
     if ($env:AGY_TARGET_WS_NAME_B64) { $targetWsName = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGY_TARGET_WS_NAME_B64)) }
 } catch {}
 
+$agyPids = @{}
+foreach ($ap in (Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue)) {
+    $agyPids[[int]$ap.Id] = $true
+}
+if ($agyPids.Count -eq 0) {
+    Write-Output "ERR:未检测到打开的 Antigravity 桌面窗口"
+    exit 0
+}
+
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $agyWin = $null
 $openedTitles = @()
 foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
     try {
         if ($el.Current.NativeWindowHandle -eq 0) { continue }
-        $p = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
-        if ($null -eq $p -or $p.ProcessName -ne 'Antigravity') { continue }
+        if (-not $agyPids.ContainsKey([int]$el.Current.ProcessId)) { continue }
         $wTitle = [string]$el.Current.Name
         if ($wTitle -ne "") { $openedTitles += $wTitle }
         if ($targetWsName -ne "") {
@@ -2212,12 +2220,12 @@ if ($null -eq $agyWin) {
 $hwnd = [IntPtr]$agyWin.Current.NativeWindowHandle
 if ([AgyNewWin32]::IsIconic($hwnd)) {
     [AgyNewWin32]::ShowWindow($hwnd, 9) | Out-Null
-    Start-Sleep -Milliseconds 220
+    Start-Sleep -Milliseconds 140
 }
 try { (New-Object -ComObject WScript.Shell).AppActivate($agyWin.Current.ProcessId) | Out-Null } catch {}
 [AgyNewWin32]::BringWindowToTop($hwnd) | Out-Null
 [AgyNewWin32]::SetForegroundWindow($hwnd) | Out-Null
-Start-Sleep -Milliseconds 120
+Start-Sleep -Milliseconds 80
 
 function Activate-El($el) {
     $r = $el.Current.BoundingRectangle
@@ -2239,7 +2247,7 @@ if ($sidebarDesc.Count -eq 0) {
     foreach ($b in $btns) {
         if ($b.Current.Name -match '切换侧边栏|Toggle Sidebar') {
             Activate-El $b | Out-Null
-            Start-Sleep -Milliseconds 260
+            Start-Sleep -Milliseconds 180
             break
         }
     }
@@ -2265,7 +2273,7 @@ if ($null -eq $newBtn) {
 }
 
 Activate-El $newBtn | Out-Null
-Start-Sleep -Milliseconds 260
+Start-Sleep -Milliseconds 120
 Write-Output "OK:已在电脑端打开新对话窗口"
 """
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -2283,7 +2291,7 @@ Write-Output "OK:已在电脑端打开新对话窗口"
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10,
+                timeout=6,
                 creationflags=CREATE_NO_WINDOW,
             )
             for ln in reversed([x.strip() for x in (res.stdout or "").splitlines() if x.strip()]):

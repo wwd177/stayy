@@ -498,6 +498,8 @@ class ChatRuntimeMixin:
         session.linked_ide_id = new_cid
         session.linked_store = "ide"
         session.active_title = new_title
+        if hasattr(self, "_invalidate_conversations_list_cache"):
+            self._invalidate_conversations_list_cache()
 
         if self._active_slot == chat_slot:
             await self._broadcast(
@@ -2176,8 +2178,16 @@ class ChatRuntimeMixin:
             if hasattr(self, "_prune_inactive_slots"):
                 self._prune_inactive_slots()
             self._ide_watch_sig = ("", "", 0, 0)
+            if hasattr(self, "_invalidate_conversations_list_cache"):
+                self._invalidate_conversations_list_cache()
             await self._broadcast(
-                {"type": "clear_history", "nav_seq": nav_token, "slot": new_slot, "target_store": prev_store}
+                {
+                    "type": "clear_history",
+                    "server_boot_id": self._server_boot_id,
+                    "nav_seq": nav_token,
+                    "slot": new_slot,
+                    "target_store": prev_store,
+                }
             )
             await self._broadcast_slots_overview()
             await self._broadcast(

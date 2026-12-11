@@ -301,6 +301,19 @@ export function setDrawerMode(mode: 'single' | 'teams'): void {
   renderConvList();
 }
 
+export function requestConversationsListIfStale(force = false): boolean {
+  const now = Date.now();
+  if (
+    !force &&
+    state.allConvItems.length > 0 &&
+    (now - state.lastConvListFetchedAt < 2500 || now - state.lastConvListRequestedAt < 1500)
+  ) {
+    return false;
+  }
+  state.lastConvListRequestedAt = now;
+  return safeWsSend({ type: 'list_conversations' }, true);
+}
+
 export function openDrawer(): void {
   clearDrawerDragInline();
   setPlusOpen(false);
@@ -315,7 +328,7 @@ export function openDrawer(): void {
   syncDrawerNavHighlight();
   actions.syncSuperTeamsSubscription();
   hapticTick(8);
-  safeWsSend({ type: 'list_conversations' }, true);
+  requestConversationsListIfStale(false);
   if (!state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled)) {
     safeWsSend({ type: 'st_state' }, true);
   }
@@ -718,7 +731,7 @@ export function renderHeroDeck(): void {
       label: '切换项目',
       act: () => {
         actions.closeConflictingMainSheets('wsPickerModal');
-        if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+        requestConversationsListIfStale(false);
         $('wsPickerModal')?.classList.add('show');
       },
     },
@@ -779,6 +792,8 @@ export function clearPendingNewConversation(expectedReqId = '', rollback = false
   }
   state.pendingNewConvReqId = '';
   state.pendingNewConvTarget = '';
+  state.pendingNewConvWorkspace = '';
+  state.pendingNewConvOpenPc = false;
   state.pendingNewConvFromModeSwitch = false;
   state.pendingSwitchDraftSlot = '';
   state.pendingSwitchDispatch = null;
@@ -851,9 +866,19 @@ function beginPendingNewConversation(targetStore: string, fromModeSwitch = false
 
   state.pendingNewConvTimer = setTimeout(() => {
     if (state.pendingNewConvReqId !== reqId) return;
+    state.expiredNewConvReqIds.add(reqId);
+    if (state.expiredNewConvReqIds.size > 16) {
+      const oldest = state.expiredNewConvReqIds.values().next().value;
+      if (oldest) state.expiredNewConvReqIds.delete(oldest);
+    }
+    const prevCidBeforeRollback = state.pendingNewConvPrev?.prevConvId || '';
+    const prevStoreBeforeRollback = state.pendingNewConvPrev?.prevConvStore || 'auto';
     clearPendingNewConversation(reqId, true);
     refreshHeaderSubtitle();
     actions.refreshSendBtnVisual();
+    if (prevCidBeforeRollback && state.renderedIds.size === 0 && state.ws && state.ws.readyState === 1) {
+      openConversationOrQueue(prevCidBeforeRollback, prevStoreBeforeRollback);
+    }
     showToast('切换会话超时，草稿已保留，请重试', 3200);
   }, 8000);
 
@@ -863,23 +888,33 @@ function beginPendingNewConversation(targetStore: string, fromModeSwitch = false
 }
 
 export function startNewConversation(workspacePath = '', targetEngine: string | null = null, openPcWindow = true): void {
-  if (!state.ws || state.ws.readyState !== 1) {
+  if (state.userDisconnected || (state.isStaticShell && !state.token)) {
     showToast('尚未连接服务器');
     return;
   }
   const target = targetEngine || state.newChatTarget || 'ide';
   const reqId = beginPendingNewConversation(target, false);
+  state.pendingNewConvWorkspace = workspacePath;
+  state.pendingNewConvOpenPc = Boolean(openPcWindow);
   closeDrawer();
   setMainView('home');
   $('wsPickerModal')?.classList.remove('show');
-  state.ws.send(
-    JSON.stringify({
+  if (state.renderedIds.size > 0 || Boolean(state.optimisticWaitRowId)) {
+    const chatScroll = $('chatScroll');
+    if (chatScroll) chatScroll.innerHTML = '<div id="emptyHero" class="empty-hero"></div>';
+    actions.resetRenderedHistoryState();
+    renderHeroDeck();
+    syncAppChromeState();
+  }
+  safeWsSend(
+    {
       type: 'new_conversation',
       workspace: workspacePath,
       target,
       req_id: reqId,
       open_pc_window: Boolean(openPcWindow),
-    })
+    },
+    true
   );
 }
 
@@ -959,7 +994,7 @@ export function activateEngineEntry(engineKey: string, fromSidebarTap = false): 
     syncDrawerNavHighlight();
   } else {
     actions.closeConflictingMainSheets('wsPickerModal');
-    if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+    requestConversationsListIfStale(false);
     $('wsPickerModal')?.classList.add('show');
   }
 }
@@ -1165,7 +1200,7 @@ const BENTO_MODULES = [
     run: () => {
       setMainView('home');
       actions.closeConflictingMainSheets('wsPickerModal');
-      if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+      requestConversationsListIfStale(false);
       $('wsPickerModal')?.classList.add('show');
     },
   },
@@ -1423,7 +1458,7 @@ export function renderAssistantHub(): void {
   refBtn.onclick = () => {
     if (state.ws && state.ws.readyState === 1) {
       state.ws.send(JSON.stringify({ type: 'agents_refresh' }));
-      state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+      requestConversationsListIfStale(true);
       showToast('正在扫描电脑端 AI Agent...');
     }
   };
@@ -2421,7 +2456,7 @@ export function initNavigationBindings(): void {
   });
   $('setOpenNewWsBtn')?.addEventListener('click', () => {
     actions.closeConflictingMainSheets('wsPickerModal');
-    if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+    requestConversationsListIfStale(false);
     $('wsPickerModal')?.classList.add('show');
   });
   $('setOpenSysBtn')?.addEventListener('click', () => {

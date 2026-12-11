@@ -331,6 +331,10 @@ class WebPwaServer(
         self._nav_seq: int = 0
         self._watch_gen: int = 0
         self._ide_watch_sig: tuple[str, str, int, int] = ("", "", 0, 0)
+        self._conv_list_cache: tuple[tuple[Any, ...], float, list[Any], list[str]] | None = None
+        self._conv_list_cache_gen: int = 0
+        self._conv_list_inflight_task: asyncio.Task[tuple[list[Any], list[str]]] | None = None
+        self._conv_list_inflight_key: tuple[Any, ...] | None = None
         self._last_bark_scan_mono: float = 0.0
         self.pc_ide_poll_interval: float = 0.55
         self.pc_ide_accept_timeout: float = 10.0

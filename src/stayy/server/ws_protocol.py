@@ -90,13 +90,14 @@ class _SessionReplayBuffer:
     def latest_seq(self) -> int:
         return self.next_seq - 1
 
-    def reset_barrier(self) -> None:
-        """Invalidate delta replay across full-history/conversation switches so reconnect falls back to full hello."""
+    def reset_barrier(self) -> int:
+        """Advance barrier across full-history/conversation switches and return the new barrier seq."""
         self.frames.clear()
         self.total_bytes = 0
         self.barrier_seq = self.next_seq
         self.next_seq += 1
         self.last_active_mono = time.monotonic()
+        return self.latest_seq
 
     def append_payload(self, payload: dict[str, Any], *, has_media: bool = False) -> tuple[int, str]:
         seq = self.next_seq
@@ -213,8 +214,11 @@ class WsProtocolMixin:
                 buf = getattr(self, "_session_replay_buffers", {}).get(rkey) if rkey is not None else None
                 if buf is not None:
                     if mtype in _REPLAY_BARRIER_TYPES:
-                        buf.reset_barrier()
-                        raw = json.dumps(raw_or_dict, ensure_ascii=False)
+                        b_seq = buf.reset_barrier()
+                        barrier_tagged = dict(raw_or_dict)
+                        barrier_tagged["_seq"] = b_seq
+                        raw = json.dumps(barrier_tagged, ensure_ascii=False)
+                        precompressed_gz = None
                     elif mtype not in _NON_REPLAYABLE_TYPES:
                         has_media = any(
                             k in raw_or_dict for k in ("media_id", "item", "history", "images", "files", "attachments")
@@ -272,8 +276,14 @@ class WsProtocolMixin:
         active_bufs = self._active_replay_buffers_snapshot()
         if active_bufs and mtype:
             if mtype in _REPLAY_BARRIER_TYPES:
-                for _, buf in active_bufs:
-                    buf.reset_barrier()
+                for bkey, buf in active_bufs:
+                    b_seq = buf.reset_barrier()
+                    if has_media:
+                        per_buffer_wire[bkey] = (b_seq, "")
+                    else:
+                        barrier_tagged = dict(payload)
+                        barrier_tagged["_seq"] = b_seq
+                        per_buffer_wire[bkey] = (b_seq, json.dumps(barrier_tagged, ensure_ascii=False))
             elif mtype not in _NON_REPLAYABLE_TYPES:
                 for bkey, buf in active_bufs:
                     seq_val, raw_seq_str = buf.append_payload(payload, has_media=has_media)
@@ -2658,15 +2668,18 @@ class WsProtocolMixin:
                         if raw_before is not None
                         else None
                     )
+                    only_ref = bool(msg.get("only_refresh", False))
+                    nav_replace = "nav_conversation" if (not only_ref and before_idx is None) else ""
                     _spawn_ws_task(
                         self._handle_select_conversation(
                             ws,
                             str(msg.get("conversation_id") or ""),
                             str(msg.get("store") or "auto"),
-                            only_refresh=bool(msg.get("only_refresh", False)),
+                            only_refresh=only_ref,
                             max_messages=max_m,
                             before_index=before_idx,
-                        )
+                        ),
+                        replace_key=nav_replace,
                     )
 
                 elif mtype == "load_older_history":
@@ -2705,7 +2718,8 @@ class WsProtocolMixin:
                             str(msg.get("req_id") or ""),
                             open_pc_window=bool(msg.get("open_pc_window", True)),
                             silent_keep_view=bool(msg.get("silent_keep_view", False)),
-                        )
+                        ),
+                        replace_key="nav_conversation",
                     )
 
                 elif mtype == "workspace_inspect":

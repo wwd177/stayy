@@ -124,11 +124,36 @@ function buildEndpointPatchFromServer(rawEndpoints: unknown): Partial<HostEndpoi
   return patch;
 }
 
-function markActiveEndpointFailed(): void {
+function markActiveEndpointFailed(force = false): void {
   if (!state.isStaticShell && !state.useRemoteHostRouting) return;
+  if (
+    !force &&
+    state.connOpenedAt > 0 &&
+    Date.now() - state.connOpenedAt > 6000 &&
+    state.inboundSeq > 2 &&
+    state.reconnectAttempt === 0
+  ) {
+    return;
+  }
   const failedOrigin = state.apiBase || (typeof location !== 'undefined' ? location.origin : '');
   if (failedOrigin) {
     markEndpointFailure(failedOrigin);
+  }
+}
+
+function flushPendingControlFrame(wsConn: WebSocket): void {
+  if (!state.pendingControlFrame) return;
+  const queued = state.pendingControlFrame;
+  state.pendingControlFrame = null;
+  if (Date.now() - queued.ts >= 20000) return;
+  const cf = queued.payload;
+  if (!cf || cf.type === 'list_conversations') return;
+  if (state.ws === wsConn && wsConn.readyState === 1) {
+    try {
+      wsConn.send(JSON.stringify(cf));
+    } catch {
+      // Ignore send error on closing socket
+    }
   }
 }
 
@@ -701,6 +726,11 @@ function purgeTransientSessionState(): void {
   state.lastAppliedNavSeq = 0;
   state.lastServerBootId = '';
   state.lastServerSeq = 0;
+  state.connOpenedAt = 0;
+  state.lastNetTypeSig = '';
+  state.lastConvListFetchedAt = 0;
+  state.lastConvListRequestedAt = 0;
+  state.expiredNewConvReqIds.clear();
   state.ewmaRttMs = null;
   state.hasMoreHistory = false;
   state.historyWindowStart = 0;
@@ -827,7 +857,8 @@ export function switchActiveHost(targetHostId: string): void {
   state.slotDrafts = loadHostSlotDrafts(prof.hostId);
   state.pinnedConvIds = loadHostPinnedConvs(prof.hostId);
   state.useRemoteHostRouting =
-    state.isStaticShell || collectHostCandidates(prof.endpoints, prof.lastWorkingUrl).length > 0;
+    state.isStaticShell ||
+    (Boolean(state.token) && collectHostCandidates(prof.endpoints, prof.lastWorkingUrl).length > 0);
 
   const msgInput = $('msgInput') as HTMLTextAreaElement | null;
   if (msgInput) {
@@ -950,7 +981,24 @@ function teardownSocketAndRequeue(
   }
   state.branchingInFlight = false;
   state.branchDraftByReq.clear();
-  actions.clearPendingNewConversation('', allowRequeue);
+  const hasPendingNewConv = Boolean(state.pendingNewConvReqId);
+  const hasQueuedNewControl = state.pendingControlFrame?.payload?.type === 'new_conversation';
+  if (allowRequeue && (hasPendingNewConv || hasQueuedNewControl)) {
+    if (hasPendingNewConv && !hasQueuedNewControl) {
+      state.pendingControlFrame = {
+        payload: {
+          type: 'new_conversation',
+          workspace: state.pendingNewConvWorkspace || '',
+          target: state.pendingNewConvTarget || state.newChatTarget || 'ide',
+          req_id: state.pendingNewConvReqId,
+          open_pc_window: Boolean(state.pendingNewConvOpenPc),
+        },
+        ts: Date.now(),
+      };
+    }
+  } else {
+    actions.clearPendingNewConversation('', allowRequeue);
+  }
   actions.refreshHeaderSubtitle();
   actions.refreshSendBtnVisual();
   const connDot = $('connDot');
@@ -1000,7 +1048,7 @@ export function openSocketWithBase(baseOrigin: string, epochToken: number): void
   bindSocketEvents(sock, epochToken);
   state.connectWatchdog = setTimeout(() => {
     if (epochToken === state.connEpoch && state.ws === sock && sock.readyState === 0) {
-      markActiveEndpointFailed();
+      markActiveEndpointFailed(true);
       teardownSocketAndRequeue(sock, 'connect_timeout');
       const delay = computeReconnectDelayMs(state.reconnectAttempt++);
       setReconnectBanner(true, '握手超时，正在切换重连...');
@@ -1092,7 +1140,7 @@ export function connect(): void {
     return;
   }
 
-  if (state.useRemoteHostRouting && state.expectedHostId) {
+  if (state.useRemoteHostRouting && state.expectedHostId && Boolean(state.token)) {
     const prof = getHostProfile(state.expectedHostId) || getActiveHostProfile();
     const candidates = collectHostCandidates(prof?.endpoints, prof?.lastWorkingUrl || '');
     if (candidates.length === 0) {
@@ -1324,6 +1372,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
     state.reconnectAttempt = 0;
     state.missedPongCount = 0;
     state.wasHidden = false;
+    state.connOpenedAt = Date.now();
     state.lastInboundTs = Date.now();
     if (connDot) connDot.className = 'conn-dot online';
     $('authModal')?.classList.remove('show');
@@ -1390,14 +1439,8 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       // Ignore initial RTT ping error
     }
     state.pingTimer = setInterval(sendPing, 20000);
+    state.lastConvListRequestedAt = Date.now();
     safeWsSend({ type: 'list_conversations' });
-    if (state.pendingControlFrame && Date.now() - state.pendingControlFrame.ts < 15000) {
-      const cf = state.pendingControlFrame.payload;
-      state.pendingControlFrame = null;
-      if (cf.type !== 'list_conversations') safeWsSend(cf);
-    } else {
-      state.pendingControlFrame = null;
-    }
     const deskModal = $('deskModal');
     if (state.liveScreenOn && deskModal && deskModal.classList.contains('show')) {
       safeWsSend({
@@ -1558,6 +1601,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         actions.renderAssistantHub();
         actions.renderActiveSlotsBanner();
         actions.syncAppChromeState();
+        flushPendingControlFrame(wsInstance);
         flushOutboundQueue(wsInstance);
         return;
       }
@@ -1580,14 +1624,22 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       const queuedSelectCid = state.pendingSelectConvId;
       const queuedSelectStore = state.pendingSelectConvStore || 'auto';
       const remembered = serverHostId ? loadHostActiveConv(serverHostId) : null;
-      const targetReattachCid =
-        queuedSelectCid ||
-        (!data.active_conversation_id && (!data.history || !data.history.length)
-          ? prevCid || (remembered && remembered.cid) || ''
-          : '');
+      const hasQueuedNewConv = Boolean(
+        state.pendingNewConvReqId || state.pendingControlFrame?.payload?.type === 'new_conversation'
+      );
+      const serverIsExplicitNewSlot = typeof data.slot === 'string' && data.slot.startsWith('new:');
+      const targetReattachCid = hasQueuedNewConv
+        ? ''
+        : queuedSelectCid ||
+          (!serverIsExplicitNewSlot && !data.active_conversation_id && (!data.history || !data.history.length)
+            ? prevCid || (remembered && remembered.cid) || ''
+            : '');
       const targetReattachStore = queuedSelectCid
         ? queuedSelectStore
         : prevStore || (remembered && remembered.store) || 'auto';
+      if (serverIsExplicitNewSlot && !queuedSelectCid && serverHostId) {
+        clearHostActiveConv(serverHostId);
+      }
 
       if (targetReattachCid) {
         state.activeSlot = data.slot || state.activeSlot;
@@ -1656,6 +1708,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       actions.renderAssistantHub();
       actions.renderActiveSlotsBanner();
       actions.syncAppChromeState();
+      flushPendingControlFrame(wsInstance);
       flushOutboundQueue(wsInstance);
     } else if (data.type === 'agents_catalog') {
       state.agentCatalog = Array.isArray(data.agents) ? data.agents : [];
@@ -1731,6 +1784,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       }
       actions.refreshHeaderSubtitle();
     } else if (data.type === 'conversations_list') {
+      state.lastConvListFetchedAt = Date.now();
       if (
         (state.renderedIds.size > 0 || state.isStreaming || Boolean(state.optimisticWaitRowId)) &&
         !state.activeConvId &&
@@ -1845,6 +1899,7 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       actions.renderAssistantHub();
       actions.renderActiveSlotsBanner();
       actions.syncAppChromeState();
+      flushPendingControlFrame(wsInstance);
       flushOutboundQueue(wsInstance);
       if (!data.silent) {
         actions.closeDrawer();
@@ -1867,6 +1922,10 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         );
       }
     } else if (data.type === 'clear_history') {
+      if (data.req_id && state.expiredNewConvReqIds.has(String(data.req_id))) {
+        state.expiredNewConvReqIds.delete(String(data.req_id));
+        return;
+      }
       const clearNavSeq = Number(data.nav_seq);
       if (Number.isFinite(clearNavSeq) && clearNavSeq < state.lastAppliedNavSeq) {
         return;
@@ -2359,7 +2418,7 @@ export function handleAppWakeup(ev?: Event): void {
   if (state.ws.readyState === 1) {
     const returnedFromHide = state.wasHidden;
     state.wasHidden = false;
-    if (ev && ev.type === 'focus' && !returnedFromHide && now - state.lastInboundTs < 25000) {
+    if (ev && ev.type === 'focus' && !returnedFromHide && now - state.lastInboundTs < 45000) {
       return;
     }
     if (state.wakeWatchdogActive || state.ws.bufferedAmount > 65536) return;
@@ -2442,6 +2501,13 @@ export function handleNetworkChange(): void {
   if (now - state.lastNetChangeProbeTs < 1500) return;
   state.lastNetChangeProbeTs = now;
 
+  const netSig =
+    typeof navigator !== 'undefined' && navigator.connection
+      ? `${navigator.connection.type || ''}|${navigator.connection.effectiveType || ''}`
+      : '';
+  const netTypeChanged = Boolean(netSig && state.lastNetTypeSig && netSig !== state.lastNetTypeSig);
+  if (netSig) state.lastNetTypeSig = netSig;
+
   if (!state.ws || state.ws.readyState === 2 || state.ws.readyState === 3) {
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
@@ -2456,6 +2522,10 @@ export function handleNetworkChange(): void {
     const targetWs = state.ws;
     const targetEpoch = state.connEpoch;
     const seqBefore = state.inboundSeq;
+    const baseAdaptiveMs = computeAdaptivePongWaitMs(state.ewmaRttMs);
+    const probeWaitMs = netTypeChanged
+      ? Math.max(6500, Math.round(baseAdaptiveMs * 0.6))
+      : Math.max(9000, baseAdaptiveMs);
     clearPongWatchdog();
     state.wakeWatchdogActive = true;
     try {
@@ -2494,8 +2564,8 @@ export function handleNetworkChange(): void {
           setReconnectBanner(true, '网络已切换，正在无缝重连...');
           connect();
         }
-      }, 4000);
-    }, 4000);
+      }, probeWaitMs);
+    }, probeWaitMs);
   }
 }
 

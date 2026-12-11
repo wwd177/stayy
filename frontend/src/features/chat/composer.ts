@@ -5,6 +5,7 @@ import { $, actions, state } from '../../state/store';
 import { showToast } from '../../utils/escape';
 import { cycleThemePreference } from '../../utils/theme';
 import { initVoiceBindings } from '../voice/voice-controller';
+import { requestConversationsListIfStale } from '../navigation/sidebar';
 import { appendUserBubble, isNearBottom, scrollToBottom, trackLiveHistoryRow } from './history';
 
 let slashActiveIdx = 0;
@@ -935,7 +936,7 @@ export function initComposerBindings(): void {
 
   $('composerTargetBtn')?.addEventListener('click', () => {
     actions.closeConflictingMainSheets('wsPickerModal');
-    if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+    requestConversationsListIfStale(false);
     $('wsPickerModal')?.classList.add('show');
   });
   $('qCheckIdeBtn')?.addEventListener('click', () => {
@@ -1015,7 +1016,7 @@ export function initComposerBindings(): void {
   });
   $('popWsSwitchBtn')?.addEventListener('click', () => {
     actions.setPlusOpen(false);
-    if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'list_conversations' }));
+    requestConversationsListIfStale(false);
     $('wsPickerModal')?.classList.add('show');
   });
 

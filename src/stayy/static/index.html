@@ -6311,7 +6311,11 @@
         const prevStore = activeConvStore;
         let remembered = null;
         try { remembered = JSON.parse(sessionStorage.getItem('stayy_active_conv_v1') || 'null'); } catch (_) {}
-        const targetReattachCid = (!data.active_conversation_id && (!data.history || !data.history.length))
+        const serverIsExplicitNewSlot = typeof data.slot === 'string' && data.slot.indexOf('new:') === 0;
+        if (serverIsExplicitNewSlot) {
+          try { sessionStorage.removeItem('stayy_active_conv_v1'); } catch (_) {}
+        }
+        const targetReattachCid = (!serverIsExplicitNewSlot && !data.active_conversation_id && (!data.history || !data.history.length))
           ? (prevCid || (remembered && remembered.cid) || '')
           : '';
         const targetReattachStore = prevStore || (remembered && remembered.store) || 'auto';
