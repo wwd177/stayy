@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a focused enhancement to Stayy's AI cockpit or remote control workflow
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow friction or missing capability does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UX, protocol, or architecture behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Default-Safe Considerations
+      description: Does this require any new host privilege (filesystem write, desktop input, network)? How should it remain safe-by-default?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered

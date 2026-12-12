@@ -203,10 +203,10 @@ describe('Stayy V3.3 new-page connection stability & reconnect preservation', ()
 
     // (a) Click new page while socket is temporarily disconnected -> queues cleanly without failing
     state.ws = null;
-    startNewConversation('F:\\Projects\\demo', 'codex', false);
+    startNewConversation('/workspace/demo-app', 'codex', false);
     expect(state.pendingNewConvReqId).toBeTruthy();
     expect(state.pendingControlFrame?.payload?.type).toBe('new_conversation');
-    expect(state.pendingControlFrame?.payload?.workspace).toBe('F:\\Projects\\demo');
+    expect(state.pendingControlFrame?.payload?.workspace).toBe('/workspace/demo-app');
     expect(state.renderedIds.size).toBe(0);
 
     // Reconnect and receive full hello -> MUST dispatch queued `new_conversation` and NOT reattach `old-conv-1`
@@ -235,7 +235,7 @@ describe('Stayy V3.3 new-page connection stability & reconnect preservation', ()
     expect(sent1.some((m) => m.type === 'select_conversation')).toBe(false);
     const queuedNew = sent1.find((m) => m.type === 'new_conversation');
     expect(queuedNew).toBeDefined();
-    expect(queuedNew?.workspace).toBe('F:\\Projects\\demo');
+    expect(queuedNew?.workspace).toBe('/workspace/demo-app');
     expect(queuedNew?.target).toBe('codex');
 
     // (b) Drop socket mid-flight AFTER sending `new_conversation` and BEFORE `clear_history` arrives -> preserves pending request for retry
@@ -298,18 +298,18 @@ describe('Stayy V3.3 new-page connection stability & reconnect preservation', ()
       data: JSON.stringify({
         type: 'conversations_list',
         active_id: '',
-        current_workspace: 'F:\\Projects\\stayy',
+        current_workspace: '/workspace/stayy',
         items: [
           {
             conversation_id: 'c1',
             store: 'ide',
             title: 'Demo',
             preview: '',
-            workspace: 'F:\\Projects\\stayy',
+            workspace: '/workspace/stayy',
             updated_ms: Date.now(),
           },
         ],
-        workspaces: ['F:\\Projects\\stayy'],
+        workspaces: ['/workspace/stayy'],
       }),
     } as MessageEvent);
 

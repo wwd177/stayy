@@ -6,8 +6,51 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test-windows:
+  frontend-ci:
+    name: Frontend (TypeScript, Vitest & Vite Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest unit suite
+        run: npx vitest run --maxWorkers=2 --testTimeout=20000
+
+      - name: Build Vite V2 production bundle
+        run: npm run build
+
+      - name: Verify V2 bundle output integrity
+        working-directory: .
+        run: |
+          test -s src/stayy/static_v2/index.html
+          test -d src/stayy/static_v2/assets
+          ls -la src/stayy/static_v2/assets
+
+  backend-windows:
+    name: Backend (Windows / Python 3.12)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,34 +65,17 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Verify uv.lock consistency
+        run: uv lock --check
+
       - name: Install locked dependencies
         run: uv sync --locked
 
       - name: Bytecode compilation check
         run: uv run --no-sync python -X utf8 -m compileall -q src tests
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Verify inline JS syntax in static/index.html
-        shell: pwsh
-        run: |
-          $html = Get-Content -Raw -Encoding UTF8 "src/stayy/static/index.html"
-          $scriptMatches = [regex]::Matches($html, '(?s)<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>')
-          if ($scriptMatches.Count -eq 0) { throw "Inline <script> not found" }
-          $idx = 0
-          foreach ($m in $scriptMatches) {
-            $p = Join-Path $env:TEMP ("inline_check_" + $idx + ".js")
-            [System.IO.File]::WriteAllText($p, $m.Groups[1].Value, [System.Text.UTF8Encoding]::new($false))
-            node --check $p
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $idx++
-          }
-
       - name: Run pytest suite
-        run: uv run --no-sync pytest -v
+        run: uv run --no-sync pytest -q
 
       - name: Verify pip editable [dev] extra includes pytest
         shell: pwsh
@@ -60,3 +86,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\.venv-pip-check\Scripts\python.exe -m pytest --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  backend-linux-headless:
+    name: Backend (Ubuntu Linux Headless / Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Verify uv.lock consistency
+        run: uv lock --check
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Bytecode compilation check
+        run: uv run --no-sync python -X utf8 -m compileall -q src tests
+
+      - name: Run headless pytest suite
+        run: uv run --no-sync pytest -q

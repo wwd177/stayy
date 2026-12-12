@@ -118,7 +118,7 @@ def test_media_extraction_and_secret_blocking(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_persona_and_memory_injected_only_on_first_turn(tmp_path: Path) -> None:
     mem = tmp_path / "user_profile.md"
-    mem.write_text("- 常用目录 F:\\Projects", encoding="utf-8")
+    mem.write_text("- 常用目录 /workspace/projects", encoding="utf-8")
     cfg = _make_config(
         tmp_path,
         agy_system_prompt="你是反重力助手，优先搜索GitHub开源方案",
@@ -129,7 +129,7 @@ async def test_persona_and_memory_injected_only_on_first_turn(tmp_path: Path) ->
     try:
         r1 = await s.ask("帮我写个工具")
         assert "你是反重力助手" in r1.response
-        assert "F:\\Projects" in r1.response
+        assert "/workspace/projects" in r1.response
         assert "帮我写个工具" in r1.response
 
         r2 = await s.ask("好的谢谢")

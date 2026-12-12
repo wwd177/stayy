@@ -1,13 +1,42 @@
 [project]
 name = "stayy"
-version = "0.1.0"
-description = "Stayy — Hardened Local-First AI Coding & Precision PC Remote Control Hub (Windows-first)"
+version = "1.0.0"
+description = "Stayy — Local-First Mobile Cockpit for AI Coding Agents & Precision PC Remote Control"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+keywords = [
+    "ai-agents",
+    "remote-desktop",
+    "mobile-cockpit",
+    "pwa",
+    "antigravity",
+    "codex",
+    "claude-code",
+    "local-first",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: User Interfaces",
+]
 dependencies = [
     "python-dotenv>=1.0.1",
     "segno>=1.6.1",
     "websockets>=14.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/wwd177/stayy"
+Repository = "https://github.com/wwd177/stayy"
+Issues = "https://github.com/wwd177/stayy/issues"
+Changelog = "https://github.com/wwd177/stayy/blob/main/CHANGELOG.md"
 
 [project.scripts]
 stayy = "stayy.main:main"

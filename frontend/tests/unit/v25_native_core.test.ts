@@ -73,7 +73,7 @@ describe('Stayy V2.5 Native Core Capability Enhancements', () => {
 
   it('workspace full search renders hits, opens line window, and line-range selection quotes exact path:L2-L4', () => {
     state.latestWsData = {
-      workspace: 'F:/Projects/stayy',
+      workspace: '/workspace/stayy',
       git: { is_git: true, branch: 'main', ahead: 2, behind: 1, changes: [], recent_commits: [] },
       dir: { rel_dir: '', entries: [] },
     };
@@ -130,7 +130,7 @@ describe('Stayy V2.5 Native Core Capability Enhancements', () => {
     state.wsTab = 'git';
     state.serverCapabilities = { remote_git_write: { enabled: false } };
     state.latestWsData = {
-      workspace: 'F:/Projects/stayy',
+      workspace: '/workspace/stayy',
       git: {
         is_git: true,
         branch: 'main',
@@ -186,7 +186,7 @@ describe('Stayy V2.5 Native Core Capability Enhancements', () => {
       media_id: 'snap-mid-1',
       media_ticket: 'snap-tk-1',
       name: 'desk_snap_120000_ab12cd.jpg',
-      path: 'F:/Projects/stayy/.runtime/inbox/desk_snap_120000_ab12cd.jpg',
+      path: '/workspace/stayy/.runtime/inbox/desk_snap_120000_ab12cd.jpg',
       is_image: true,
     });
     expect(state.pendingAttachments).toHaveLength(1);

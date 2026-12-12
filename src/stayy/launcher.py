@@ -24,14 +24,20 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
 import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
 from typing import Any, Callable
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+except ImportError:  # pragma: no cover - Linux headless hosts without Tk
+    tk = None  # type: ignore[assignment]
+    messagebox = None  # type: ignore[assignment]
+    ttk = None  # type: ignore[assignment]
 
 from dotenv import dotenv_values
 
@@ -2622,6 +2628,11 @@ def main() -> None:
         return
 
     try:
+        if tk is None:
+            raise RuntimeError(
+                "tkinter is required for the Stayy desktop launcher UI. "
+                "Use `python -m stayy.main` on headless Linux hosts."
+            )
         start_minimized = "--minimized" in sys.argv
         root: tk.Tk | None = None
         try:
