@@ -81,12 +81,9 @@ export function renderMissionDashboard(container: HTMLElement): void {
   const inbox = document.createElement('div');
   inbox.className = 'mission-inbox';
 
-  const stBusyCount = Number(snap.ecosystem?.super_teams?.busy_count || 0);
-  const cleanerScanning = Boolean(snap.ecosystem?.ai_cleaner?.scanning);
-  const hasActiveEco = stBusyCount > 0 || cleanerScanning;
   const termCount = Number(snap.terminal_count || 0);
 
-  if (!runningChats.length && !approvals.length && !runningTasks.length && !unread.length && termCount === 0 && !hasActiveEco) {
+  if (!runningChats.length && !approvals.length && !runningTasks.length && !unread.length && termCount === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'font-size:12px;color:var(--text-muted);padding:4px 2px';
     empty.textContent = '✓ 收件箱清空：当前无待人工查看审批或未读完成结果';
@@ -136,26 +133,6 @@ export function renderMissionDashboard(container: HTMLElement): void {
       inbox.appendChild(termRow);
     }
 
-    if (hasActiveEco) {
-      const ecoRow = document.createElement('button');
-      ecoRow.type = 'button';
-      ecoRow.className = 'mission-item';
-      const parts: string[] = [];
-      if (stBusyCount > 0) parts.push(`团队群聊 ${stBusyCount} 个讨论中`);
-      if (cleanerScanning) parts.push('空间清理体检进行中');
-      ecoRow.innerHTML = `
-        <div style="min-width:0;text-align:left">
-          <div class="mission-item-title">协同与空间任务进行中</div>
-          <div style="font-size:11.5px;color:var(--text-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(parts.join(' · '))}</div>
-        </div>
-        <span class="mission-item-cta">查看 ›</span>
-      `;
-      ecoRow.onclick = () => {
-        if (stBusyCount > 0) actions.openSuperTeamsModal();
-        else actions.openAiCleanerModal();
-      };
-      inbox.appendChild(ecoRow);
-    }
     approvals.forEach((ap) => {
       const card = document.createElement('button');
       card.type = 'button';

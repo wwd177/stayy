@@ -1,9 +1,5 @@
 import type {
   AgentSpec,
-  AiCleanerApplyResult,
-  AiCleanerDailyPlan,
-  AiCleanerOverview,
-  AiCleanerPartialBlocked,
   BackendStatus,
   BeforeInstallPromptEvent,
   ConvItem,
@@ -21,12 +17,6 @@ import type {
   PcSysData,
   ServerCapabilities,
   SlotsOverview,
-  SuperTeamsChatDetail,
-  SuperTeamsPinboard,
-  SuperTeamsPipeline,
-  SuperTeamsSnapshotDiff,
-  SuperTeamsStatePayload,
-  SuperTeamsWorkspaceOption,
   TaskCatalogItem,
   TaskRunState,
   UploadProgressState,
@@ -206,56 +196,6 @@ export const state = {
   latestMissionData: null as MissionControlSnapshot | null,
   localTtsEnabled: false,
 
-  // Built-in Space Cleaner + Multi-Agent Group Chat
-  drawerMode: 'single' as 'single' | 'teams',
-  aiCleanerOverview: null as AiCleanerOverview | null,
-  aiCleanerLoadTimer: null as ReturnType<typeof setTimeout> | null,
-  aiCleanerLoadTimedOut: false,
-  aiCleanerScanning: false,
-  aiCleanerScanId: '',
-  aiCleanerActiveZone: null as string | null,
-  aiCleanerSelectedZoneTab: 'all',
-  aiCleanerSelectedCandidateIds: [] as string[],
-  aiCleanerPlanLoading: false,
-  aiCleanerPlan: null as AiCleanerDailyPlan | null,
-  aiCleanerPlanExpireTimer: null as ReturnType<typeof setTimeout> | null,
-  aiCleanerPlanSelectedIds: [] as number[],
-  aiCleanerPlanConfirming: false,
-  aiCleanerLargeConfirmPending: false,
-  aiCleanerLargeConfirmPrompt: '',
-  aiCleanerApplying: false,
-  aiCleanerPartialBlocked: null as AiCleanerPartialBlocked | null,
-  aiCleanerLastApplyResult: null as AiCleanerApplyResult | null,
-  superTeamsState: null as SuperTeamsStatePayload | null,
-  superTeamsLoadTimer: null as ReturnType<typeof setTimeout> | null,
-  superTeamsLoadTimedOut: false,
-  superTeamsActiveChatId: '',
-  superTeamsActiveChat: null as SuperTeamsChatDetail | null,
-  superTeamsActiveTab: 'chat' as 'chat' | 'pinboard' | 'tasks' | 'members',
-  superTeamsForceReadOnly: true,
-  superTeamsSelectedAgents: [] as string[],
-  superTeamsPipeline: null as SuperTeamsPipeline | null,
-  superTeamsSending: false,
-  superTeamsDrafts: {} as Record<string, string>,
-  superTeamsPinboardDraft: null as string | null,
-  superTeamsPinboardConflict: null as SuperTeamsPinboard | null,
-  superTeamsWorkspaces: [] as SuperTeamsWorkspaceOption[],
-  superTeamsActiveSubModal: '' as '' | 'create_chat' | 'edit_chat' | 'agent_form' | 'snapshot_diff',
-  superTeamsEditingAgentId: '',
-  superTeamsTestingAgentId: '',
-  superTeamsAgentTestResult: null as {
-    agentId: string;
-    ok: boolean;
-    latencyMs?: number;
-    sample?: string;
-    message?: string;
-  } | null,
-  superTeamsSnapshotLoading: false,
-  superTeamsSnapshotDiff: null as SuperTeamsSnapshotDiff | null,
-  superTeamsSnapshotReverting: false,
-  superTeamsRevertConfirming: false,
-  superTeamsPendingConfirmAction: '',
-
   // Remote desktop
   liveScreenOn: false,
   deskTouchMode: true,
@@ -332,8 +272,6 @@ export const actions = {
       'modelModal',
       'deskModal',
       'wsModal',
-      'aiCleanerModal',
-      'superTeamsModal',
       'canvasModal',
       'lightbox',
     ];
@@ -342,8 +280,6 @@ export const actions = {
       const el = $(mid);
       if (!el || !el.classList.contains('show')) continue;
       if (mid === 'deskModal') actions.closeDesktopModal();
-      else if (mid === 'superTeamsModal') actions.closeSuperTeamsModal();
-      else if (mid === 'aiCleanerModal') actions.closeAiCleanerModal();
       else if (mid === 'canvasModal') {
         const frame = $('canvasFrame') as HTMLIFrameElement | null;
         if (frame) frame.srcdoc = '';
@@ -426,16 +362,4 @@ export const actions = {
   renderDeskMonitorBar: (): void => {},
   renderDeskWindowsBar: (): void => {},
   handleDesktopSnapshotAttached: (_data: Record<string, unknown>): void => {},
-  openAiCleanerModal: (): void => {},
-  closeAiCleanerModal: (): void => {},
-  renderAiCleanerModal: (): void => {},
-  handleAiCleanerMessage: (_data: Record<string, unknown>): void => {},
-  syncDrawerCleanerBadge: (): void => {},
-  openSuperTeamsModal: (): void => {},
-  openSuperTeamsChat: (_chatId?: string, _openCreate = false): void => {},
-  openSuperTeamsWithDraft: (_draftText = ''): void => {},
-  closeSuperTeamsModal: (): void => {},
-  renderSuperTeamsModal: (): void => {},
-  handleSuperTeamsMessage: (_data: Record<string, unknown>): void => {},
-  syncSuperTeamsSubscription: (): void => {},
 };

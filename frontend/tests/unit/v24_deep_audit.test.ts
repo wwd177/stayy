@@ -15,17 +15,6 @@ import {
   resetRenderedHistoryState,
   trackLiveHistoryRow,
 } from '../../src/features/chat/history';
-import {
-  closeAiCleanerModal,
-  handleAiCleanerMessage,
-  openAiCleanerModal,
-} from '../../src/features/ecosystem/ai-cleaner-ui';
-import {
-  handleSuperTeamsMessage,
-  openSuperTeamsModal,
-  requestSuperTeamsChatDetail,
-  safeHexColor,
-} from '../../src/features/ecosystem/super-teams-ui';
 import { resolveTwoPhaseEndpoint } from '../../src/net/connector';
 import { bindSocketEvents, resetWorkspacePhase2State } from '../../src/net/ws-client';
 import { actions, state } from '../../src/state/store';
@@ -77,13 +66,6 @@ describe('Stayy V2.4 Deep Audit Frontend & Ecosystem Regressions', () => {
       <textarea id="msgInput"></textarea>
       <button id="sendBtn"></button>
       <button id="stopBtn"></button>
-      <div id="aiCleanerModal"><div id="aiCleanerSub"></div><div id="aiCleanerBody"></div></div>
-      <div id="superTeamsModal">
-        <span id="stConnBadge"></span>
-        <button id="stWakeBtn"></button>
-        <button id="stFocusBtn"></button>
-        <div id="superTeamsBody"></div>
-      </div>
     `;
     clearAllUnackedSends();
     clearOptimisticPlaceholder();
@@ -328,82 +310,5 @@ describe('Stayy V2.4 Deep Audit Frontend & Ecosystem Regressions', () => {
       item: { id: 'a-main-stream', role: 'assistant', text: 'final answer' },
     });
     expect(state.isStreaming).toBe(false);
-  });
-
-  it('E-P1-2 & E-P1-3: closing AI Cleaner during plan loading cancels server plan & discards late responses', () => {
-    vi.useFakeTimers();
-    const sock = new MockWebSocket();
-    state.ws = sock as unknown as WebSocket;
-    openAiCleanerModal();
-    state.aiCleanerPlanLoading = true;
-
-    closeAiCleanerModal();
-    expect(sock.sent.some((f) => f.type === 'ai_cleaner_daily_cancel')).toBe(true);
-
-    // Late plan result arriving after close must be cancelled & ignored
-    sock.sent = [];
-    handleAiCleanerMessage({
-      type: 'ai_cleaner_daily_plan_result',
-      ok: true,
-      empty: false,
-      plan_id: 'late-plan-99',
-      mode: 'DailySafe',
-      ttlSec: 30,
-      totalBytes: 1024,
-      rows: [{ id: 1, title: 'Tmp', pathLabel: 'x', sizeBytes: 1024, sizeFormatted: '1 KB', fileCount: 1, action: 'Delete' }],
-    });
-    expect(state.aiCleanerPlan).toBeNull();
-    expect(sock.sent.some((f) => f.type === 'ai_cleaner_daily_cancel' && f.plan_id === 'late-plan-99')).toBe(true);
-
-    // Expiry timer auto-clears active plan
-    openAiCleanerModal();
-    handleAiCleanerMessage({
-      type: 'ai_cleaner_daily_plan_result',
-      ok: true,
-      empty: false,
-      plan_id: 'expiring-plan',
-      mode: 'DailySafe',
-      ttlSec: 15,
-      totalBytes: 1024,
-      rows: [{ id: 1, title: 'Tmp', pathLabel: 'x', sizeBytes: 1024, sizeFormatted: '1 KB', fileCount: 1, action: 'Delete' }],
-    });
-    expect(state.aiCleanerPlan?.planId).toBe('expiring-plan');
-    vi.advanceTimersByTime(15500);
-    expect(state.aiCleanerPlan).toBeNull();
-  });
-
-  it('E-P1-5 & E-P2-9: discards stale/mismatched st_chat_detail and sanitizes avatarBg against CSS injection', () => {
-    expect(safeHexColor('#10a37f')).toBe('#10a37f');
-    expect(safeHexColor('red;background-image:url(https://evil.example)')).toBe('#6366f1');
-    expect(safeHexColor('javascript:alert(1)')).toBe('#6366f1');
-
-    const sock = new MockWebSocket();
-    state.ws = sock as unknown as WebSocket;
-    openSuperTeamsModal();
-    state.superTeamsActiveChatId = 'chat-B';
-
-    requestSuperTeamsChatDetail('chat-A');
-    const seqA = Number(sock.sent[sock.sent.length - 1].req_seq);
-    requestSuperTeamsChatDetail('chat-B');
-    const seqB = Number(sock.sent[sock.sent.length - 1].req_seq);
-    expect(seqB).toBeGreaterThan(seqA);
-
-    // Late response for chat-A (stale req_seq + mismatched id) must be dropped
-    handleSuperTeamsMessage({
-      type: 'st_chat_detail',
-      ok: true,
-      req_seq: seqA,
-      chat: { id: 'chat-A', name: 'Wrong Chat', messages: [], tasks: [], pinboard: null },
-    });
-    expect(state.superTeamsActiveChat).toBeNull();
-
-    // Valid response for chat-B is applied
-    handleSuperTeamsMessage({
-      type: 'st_chat_detail',
-      ok: true,
-      req_seq: seqB,
-      chat: { id: 'chat-B', name: 'Active Chat', messages: [], tasks: [], pinboard: null },
-    });
-    expect(state.superTeamsActiveChat?.id).toBe('chat-B');
   });
 });

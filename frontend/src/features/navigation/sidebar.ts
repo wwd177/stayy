@@ -263,42 +263,14 @@ function clearDrawerDragInline(): void {
 export function syncDrawerNavHighlight(): void {
   const isMore = state.currentMainView === 'more';
   const isAsst = state.currentMainView === 'assistant';
-  const isTeamsMode = state.drawerMode === 'teams';
-  const agyActive = !isMore && !isAsst && !isTeamsMode && state.convFilter === 'ide';
-  const cdxActive = !isMore && !isAsst && !isTeamsMode && state.convFilter === 'codex';
-  const homeActive = !isMore && !isAsst && !isTeamsMode && !agyActive && !cdxActive;
+  const agyActive = !isMore && !isAsst && state.convFilter === 'ide';
+  const cdxActive = !isMore && !isAsst && state.convFilter === 'codex';
+  const homeActive = !isMore && !isAsst && !agyActive && !cdxActive;
   $('drawerNavHome')?.classList.toggle('active', homeActive);
   $('drawerNavAgy')?.classList.toggle('active', agyActive);
   $('drawerNavCodex')?.classList.toggle('active', cdxActive);
   $('drawerNavAssistant')?.classList.toggle('active', isAsst);
-  $('drawerNavTeams')?.classList.toggle('active', isTeamsMode);
   $('drawerNavMore')?.classList.toggle('active', isMore);
-  $('drawerModeSingleBtn')?.classList.toggle('active', !isTeamsMode);
-  $('drawerModeSingleBtn')?.setAttribute('aria-selected', String(!isTeamsMode));
-  $('drawerModeTeamsBtn')?.classList.toggle('active', isTeamsMode);
-  $('drawerModeTeamsBtn')?.setAttribute('aria-selected', String(isTeamsMode));
-  const newBtnSpan = $('drawerNewChatBtn')?.querySelector('span');
-  if (newBtnSpan) {
-    newBtnSpan.textContent = isTeamsMode ? '新建群聊' : '新建';
-  }
-  const searchInp = $('convSearchInput') as HTMLInputElement | null;
-  if (searchInp) {
-    searchInp.placeholder = isTeamsMode ? '搜索内置团队群聊与成员...' : '搜索全部电脑与手机会话...';
-  }
-  const filterTabs = $('drawerFilterTabs');
-  if (filterTabs) {
-    filterTabs.style.display = isTeamsMode ? 'none' : '';
-  }
-}
-
-export function setDrawerMode(mode: 'single' | 'teams'): void {
-  state.drawerMode = mode === 'teams' ? 'teams' : 'single';
-  syncDrawerNavHighlight();
-  actions.syncSuperTeamsSubscription();
-  if (state.drawerMode === 'teams' && !state.superTeamsState) {
-    safeWsSend({ type: 'st_state' }, true);
-  }
-  renderConvList();
 }
 
 export function requestConversationsListIfStale(force = false): boolean {
@@ -326,12 +298,8 @@ export function openDrawer(): void {
   $('sidebarDrawer')?.classList.add('show');
   $('drawerBackdrop')?.classList.add('show');
   syncDrawerNavHighlight();
-  actions.syncSuperTeamsSubscription();
   hapticTick(8);
   requestConversationsListIfStale(false);
-  if (!state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled)) {
-    safeWsSend({ type: 'st_state' }, true);
-  }
 }
 
 export function closeDrawer(): void {
@@ -341,7 +309,6 @@ export function closeDrawer(): void {
   $('drawerBackdrop')?.classList.remove('show');
   const chatScroll = $('chatScroll');
   if (chatScroll) chatScroll.style.overflowY = 'auto';
-  actions.syncSuperTeamsSubscription();
 }
 
 export function initDrawerSwipeGestures(): void {
@@ -1272,73 +1239,6 @@ const BENTO_MODULES = [
   },
 ];
 
-function buildSecondaryToolRows(idPrefix: 'hub' | 'more'): HTMLElement {
-  const list = document.createElement('div');
-  list.className = 'ai-tool-list';
-  const stMeta = state.latestMissionData?.ecosystem?.super_teams;
-  const acMeta = state.latestMissionData?.ecosystem?.ai_cleaner;
-  const stSupported = !state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled);
-  const acSupported = !state.serverCapabilities || Boolean(state.serverCapabilities.ai_cleaner?.enabled);
-  const freedGb = acMeta?.cumulative_freed_bytes
-    ? `${(acMeta.cumulative_freed_bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
-    : '';
-
-  const rows = [
-    {
-      id: idPrefix === 'hub' ? 'hubOpenSuperTeamsBtn' : 'moreOpenSuperTeamsBtn',
-      icon: svgIcon('users', 16),
-      title: '团队群聊',
-      sub: stMeta?.busy_count ? `多智能体协同讨论 · ${stMeta.busy_count} 个进行中` : '多智能体群聊、共享黑板与待办',
-      statusText: !stSupported ? '需升级网关' : stMeta?.online ? '在线' : '就绪',
-      statusCls: !stSupported ? 'warn' : stMeta?.online ? 'online' : '',
-      run: () => actions.openSuperTeamsModal(),
-    },
-    {
-      id: idPrefix === 'hub' ? 'hubOpenAiCleanerBtn' : 'moreOpenAiCleanerBtn',
-      icon: svgIcon('broom', 16),
-      title: '空间清理',
-      sub: acMeta?.scanning ? '空间体检扫描中...' : '8 大 AI 专区体检与安全回收',
-      statusText: !acSupported ? '需升级网关' : freedGb ? `已释放 ${freedGb}` : '已就绪',
-      statusCls: !acSupported ? 'warn' : freedGb ? 'online' : '',
-      run: () => actions.openAiCleanerModal(),
-    },
-  ];
-
-  rows.forEach((r) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ai-tool-row';
-    btn.id = r.id;
-    const ico = document.createElement('span');
-    ico.className = 'ai-tool-ico';
-    ico.innerHTML = r.icon;
-    const meta = document.createElement('span');
-    meta.className = 'ai-tool-meta';
-    const ttl = document.createElement('span');
-    ttl.className = 'ai-tool-title';
-    ttl.textContent = r.title;
-    const sub = document.createElement('span');
-    sub.className = 'ai-tool-sub';
-    sub.textContent = r.sub;
-    meta.appendChild(ttl);
-    meta.appendChild(sub);
-    const st = document.createElement('span');
-    st.className = 'ai-tool-status' + (r.statusCls ? ' ' + r.statusCls : '');
-    st.textContent = r.statusText;
-    const chev = document.createElement('span');
-    chev.className = 'ai-tool-chev';
-    chev.textContent = '›';
-    btn.appendChild(ico);
-    btn.appendChild(meta);
-    btn.appendChild(st);
-    btn.appendChild(chev);
-    btn.onclick = r.run;
-    list.appendChild(btn);
-  });
-
-  return list;
-}
-
 const AI_SPECIALIST_SKILLS = [
   {
     icoSvg:
@@ -1556,9 +1456,7 @@ export function renderAssistantHub(): void {
     root.appendChild(appCard);
   }
 
-  const desktopApps = state.agentCatalog.filter(
-    (a) => a && a.kind === 'desktop_app' && a.id !== 'ai_cleaner' && a.id !== 'super_teams'
-  );
+  const desktopApps = state.agentCatalog.filter((a) => a && a.kind === 'desktop_app');
   if (desktopApps.length > 0) {
     const lblDesk = document.createElement('div');
     lblDesk.className = 'ai-sec-label';
@@ -1735,13 +1633,6 @@ export function renderAssistantHub(): void {
   });
   root.appendChild(pWrap);
 
-  // Native built-in collaboration & space tools grouped cleanly at the bottom of AI Hub
-  const ecoLbl = document.createElement('div');
-  ecoLbl.className = 'ai-sec-label';
-  ecoLbl.textContent = '协同与空间';
-  root.appendChild(ecoLbl);
-  root.appendChild(buildSecondaryToolRows('hub'));
-
   if (pageEl && prevScrollTop > 0) {
     pageEl.scrollTop = prevScrollTop;
   }
@@ -1880,26 +1771,6 @@ export function renderMoreBentoGrid(filterText = ''): void {
     card.addEventListener('click', () => mod.run());
     grid.appendChild(card);
   });
-
-  const ecoSec = $('moreEcoSection');
-  if (ecoSec) {
-    ecoSec.innerHTML = '';
-    const toolList = buildSecondaryToolRows('more');
-    const keptRows = Array.from(toolList.children).filter((rowEl) => {
-      if (!q) return true;
-      return (rowEl.textContent || '').toLowerCase().includes(q) || 'super teams cleaner 清理 群聊'.includes(q);
-    });
-    if (keptRows.length > 0) {
-      const lbl = document.createElement('div');
-      lbl.className = 'more-eco-label';
-      lbl.textContent = '协同与空间';
-      const filteredList = document.createElement('div');
-      filteredList.className = 'ai-tool-list';
-      keptRows.forEach((r) => filteredList.appendChild(r));
-      ecoSec.appendChild(lbl);
-      ecoSec.appendChild(filteredList);
-    }
-  }
 
   if (resBox) {
     resBox.innerHTML = '';
@@ -2140,140 +2011,6 @@ export function renderConvList(): void {
   if (!listEl) return;
   const q = state.convQuery.trim().toLowerCase();
 
-  if (state.drawerMode === 'teams') {
-    const projBox = $('drawerProjectsBox');
-    if (projBox) projBox.style.display = 'none';
-    const stState = state.superTeamsState;
-    const rawChats = Array.isArray(stState?.chats) ? stState!.chats : [];
-    const filteredTeams = rawChats
-      .filter((c) => {
-        if (!q) return true;
-        const hay = `${c.name || ''} ${c.lastPreview || ''} ${c.workspaceLabel || ''}`.toLowerCase();
-        return hay.includes(q);
-      })
-      .sort((a, b) => {
-        const pa = a.pinned ? 1 : 0;
-        const pb = b.pinned ? 1 : 0;
-        if (pa !== pb) return pb - pa;
-        return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
-      });
-
-    listEl.innerHTML = '';
-    if (!filteredTeams.length) {
-      const emptyBox = document.createElement('div');
-      emptyBox.style.cssText =
-        'text-align:center;color:var(--text-muted);padding:24px 12px;font-size:13px;display:flex;flex-direction:column;align-items:center;gap:12px';
-      const emptyMsg = document.createElement('span');
-      const wsOnline = Boolean(state.ws && state.ws.readyState === 1);
-      const stSupported = !state.serverCapabilities || Boolean(state.serverCapabilities.super_teams?.enabled);
-      if (!stSupported) {
-        emptyMsg.textContent = '当前电脑端网关暂不支持内置团队群聊';
-      } else if (!stState && !wsOnline) {
-        emptyMsg.textContent = '尚未连接电脑端网关，连接后自动同步团队群聊';
-      } else if (stState && stState.ok === false) {
-        emptyMsg.textContent = stState.message || '内置团队群聊引擎暂不可用';
-      } else if (stState) {
-        emptyMsg.textContent = q ? '暂无匹配的团队群聊' : '暂无团队群聊会话';
-      } else {
-        emptyMsg.textContent = '正在加载内置团队群聊...';
-      }
-      emptyBox.appendChild(emptyMsg);
-      if (stSupported && (stState?.online || wsOnline)) {
-        const createBtn = document.createElement('button');
-        createBtn.type = 'button';
-        createBtn.className = 'pill-btn is-primary';
-        createBtn.style.cssText = 'padding:7px 14px';
-        createBtn.textContent = '+ 新建团队群聊';
-        createBtn.onclick = () => {
-          closeDrawer();
-          actions.openSuperTeamsChat('', true);
-        };
-        emptyBox.appendChild(createBtn);
-      }
-      listEl.appendChild(emptyBox);
-      updateDrawerFadeMask();
-      return;
-    }
-
-    let lastGrp = '';
-    filteredTeams.forEach((chat) => {
-      const grp = chat.type === 'group' ? '协同群聊' : '成员私聊';
-      if (grp !== lastGrp) {
-        lastGrp = grp;
-        const gEl = document.createElement('div');
-        gEl.className = 'conv-group-label';
-        gEl.textContent = grp;
-        listEl.appendChild(gEl);
-      }
-      const item = document.createElement('div');
-      item.className = 'conv-item is-team-conv' + (chat.id === state.superTeamsActiveChatId ? ' active' : '');
-      item.dataset.stChatId = chat.id;
-      item.tabIndex = 0;
-      item.setAttribute('role', 'button');
-
-      const topDiv = document.createElement('div');
-      topDiv.className = 'conv-item-top';
-      const leftWrap = document.createElement('div');
-      leftWrap.style.cssText = 'display:flex;align-items:center;gap:7px;min-width:0;flex:1';
-      if (chat.busy) {
-        const dot = document.createElement('span');
-        dot.className = 'unread-dot';
-        dot.title = '讨论进行中';
-        leftWrap.appendChild(dot);
-      }
-      const titleDiv = document.createElement('div');
-      titleDiv.className = 'conv-item-title';
-      titleDiv.textContent = chat.name || '未命名群聊';
-      leftWrap.appendChild(titleDiv);
-
-      const rightWrap = document.createElement('div');
-      rightWrap.style.cssText = 'display:flex;align-items:center;gap:5px;flex-shrink:0';
-      const unreadNum = Number(chat.unread || 0);
-      if (unreadNum > 0) {
-        const uBadge = document.createElement('span');
-        uBadge.className = 'drawer-team-unread';
-        uBadge.textContent = unreadNum > 99 ? '99+' : String(unreadNum);
-        uBadge.title = `${unreadNum} 条未读消息`;
-        rightWrap.appendChild(uBadge);
-      }
-      if (chat.busy) {
-        const rTag = document.createElement('span');
-        rTag.className = 'conv-tag run';
-        rTag.textContent = '讨论中';
-        rightWrap.appendChild(rTag);
-      } else {
-        const sTag = document.createElement('span');
-        sTag.className = chat.type === 'group' ? 'conv-tag codex' : 'conv-tag';
-        sTag.textContent = chat.type === 'group' ? `${(chat.memberIds || []).length} 成员` : '私聊';
-        rightWrap.appendChild(sTag);
-      }
-      topDiv.appendChild(leftWrap);
-      topDiv.appendChild(rightWrap);
-      item.appendChild(topDiv);
-
-      if (chat.lastPreview) {
-        const prev = document.createElement('div');
-        prev.className = 'drawer-team-preview';
-        prev.textContent = chat.lastPreview;
-        item.appendChild(prev);
-      }
-      const openTeamChat = () => {
-        closeDrawer();
-        actions.openSuperTeamsChat(chat.id, false);
-      };
-      item.onclick = openTeamChat;
-      item.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          openTeamChat();
-        }
-      });
-      listEl.appendChild(item);
-    });
-    requestAnimationFrame(updateDrawerFadeMask);
-    return;
-  }
-
   renderDrawerProjects();
   const filtered = state.allConvItems.filter((it) => {
     if (state.activeProjectFilter && it.workspace !== state.activeProjectFilter) return false;
@@ -2468,10 +2205,6 @@ export function initNavigationBindings(): void {
     setMainView('home');
     actions.sendChat('/clean');
   });
-  $('setOpenAiCleanerBtn')?.addEventListener('click', () => {
-    $('settingsModal')?.classList.remove('show');
-    actions.openAiCleanerModal();
-  });
   $('setResetTokenBtn')?.addEventListener('click', () => {
     $('settingsModal')?.classList.remove('show');
     const tokInp = $('tokenInput') as HTMLInputElement | null;
@@ -2616,11 +2349,6 @@ export function initNavigationBindings(): void {
     startNewConversation('', state.activeConvStore || state.newChatTarget || 'ide', true);
   });
   $('drawerNewChatBtn')?.addEventListener('click', () => {
-    if (state.drawerMode === 'teams') {
-      closeDrawer();
-      actions.openSuperTeamsChat('', true);
-      return;
-    }
     const preferred =
       state.convFilter === 'codex'
         ? 'codex'
@@ -2649,42 +2377,21 @@ export function initNavigationBindings(): void {
   });
 
   $('drawerNavHome')?.addEventListener('click', () => {
-    state.drawerMode = 'single';
     enterHomeView();
   });
   $('drawerNavAgy')?.addEventListener('click', () => {
-    state.drawerMode = 'single';
     activateEngineEntry('ide', true);
   });
   $('drawerNavCodex')?.addEventListener('click', () => {
-    state.drawerMode = 'single';
     activateEngineEntry('codex', true);
   });
   $('drawerNavAssistant')?.addEventListener('click', () => {
     closeDrawer();
     setMainView('assistant');
   });
-  $('drawerNavTeams')?.addEventListener('click', () => {
-    closeDrawer();
-    actions.openSuperTeamsModal();
-  });
-  $('drawerNavCleaner')?.addEventListener('click', () => {
-    closeDrawer();
-    actions.openAiCleanerModal();
-  });
   $('drawerNavMore')?.addEventListener('click', () => {
     closeDrawer();
     setMainView('more');
-  });
-  $('drawerModeSingleBtn')?.addEventListener('click', () => setDrawerMode('single'));
-  $('drawerModeTeamsBtn')?.addEventListener('click', () => setDrawerMode('teams'));
-  $('drawerModeSeg')?.addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-      ev.preventDefault();
-      const nextMode = state.drawerMode === 'teams' ? 'single' : 'teams';
-      setDrawerMode(nextMode);
-      $(nextMode === 'teams' ? 'drawerModeTeamsBtn' : 'drawerModeSingleBtn')?.focus();
-    }
   });
 
   $('drawerSearchToggleBtn')?.addEventListener('click', () => {

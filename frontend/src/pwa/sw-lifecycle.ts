@@ -14,10 +14,6 @@ export function canAutoReloadForSw(): boolean {
     const hasOut = state.outboundQueue.length > 0;
     const hasActiveTask = Array.from(state.taskRuns.values()).some((r) => r && r.status === 'running');
     const hasActiveTerm = state.termStatus === 'running' || state.termStatus === 'opening';
-    const hasActiveCleaner = Boolean(
-      state.aiCleanerScanning || state.aiCleanerApplying || state.aiCleanerPlanLoading || state.aiCleanerPlan
-    );
-    const hasActiveTeams = Boolean(state.superTeamsSending || state.superTeamsSnapshotReverting);
     const openModal = [
       'deskModal',
       'canvasModal',
@@ -25,8 +21,6 @@ export function canAutoReloadForSw(): boolean {
       'wsPickerModal',
       'authModal',
       'lightbox',
-      'superTeamsModal',
-      'aiCleanerModal',
       'settingsModal',
       'cmdPaletteModal',
       'voiceConsentModal',
@@ -46,8 +40,6 @@ export function canAutoReloadForSw(): boolean {
       !hasOut &&
       !hasActiveTask &&
       !hasActiveTerm &&
-      !hasActiveCleaner &&
-      !hasActiveTeams &&
       !openModal
     );
   } catch {

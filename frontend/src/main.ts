@@ -5,25 +5,6 @@ import './styles/navigation.css';
 import './styles/modals.css';
 import './styles/remote-desktop.css';
 
-import {
-  closeAiCleanerModal,
-  handleAiCleanerEscape,
-  handleAiCleanerMessage,
-  openAiCleanerModal,
-  renderAiCleanerModal,
-  syncDrawerCleanerBadge,
-} from './features/ecosystem/ai-cleaner-ui';
-import {
-  closeSuperTeamsModal,
-  handleSuperTeamsEscape,
-  handleSuperTeamsMessage,
-  initEcosystemBindings,
-  openSuperTeamsChat,
-  openSuperTeamsModal,
-  openSuperTeamsWithDraft,
-  renderSuperTeamsModal,
-  syncSuperTeamsSubscription,
-} from './features/ecosystem/super-teams-ui';
 import { $, actions, state } from './state/store';
 import { initEnvironmentFlags, initViewportSync, scheduleKeyboardSyncFrames, scheduleViewportSync } from './pwa/viewport-ios';
 import { initSheetSwipeGestures } from './pwa/sheet-gestures';
@@ -255,33 +236,19 @@ function registerAllActions(): void {
   actions.renderDeskMonitorBar = renderDeskMonitorBar;
   actions.renderDeskWindowsBar = renderDeskWindowsBar;
   actions.handleDesktopSnapshotAttached = handleDesktopSnapshotAttached;
-  actions.openAiCleanerModal = openAiCleanerModal;
-  actions.closeAiCleanerModal = closeAiCleanerModal;
-  actions.renderAiCleanerModal = renderAiCleanerModal;
-  actions.handleAiCleanerMessage = handleAiCleanerMessage;
-  actions.syncDrawerCleanerBadge = syncDrawerCleanerBadge;
-  actions.openSuperTeamsModal = openSuperTeamsModal;
-  actions.openSuperTeamsChat = openSuperTeamsChat;
-  actions.openSuperTeamsWithDraft = openSuperTeamsWithDraft;
-  actions.closeSuperTeamsModal = closeSuperTeamsModal;
-  actions.renderSuperTeamsModal = renderSuperTeamsModal;
-  actions.handleSuperTeamsMessage = handleSuperTeamsMessage;
-  actions.syncSuperTeamsSubscription = syncSuperTeamsSubscription;
 }
 
 function initGlobalModalAndEscapeBindings(): void {
   const lightbox = $('lightbox');
   if (lightbox) lightbox.onclick = () => lightbox.classList.remove('show');
 
-  ['deskModal', 'modelModal', 'wsModal', 'wsPickerModal', 'canvasModal', 'settingsModal', 'voiceConsentModal', 'aiCleanerModal', 'superTeamsModal'].forEach((mid) => {
+  ['deskModal', 'modelModal', 'wsModal', 'wsPickerModal', 'canvasModal', 'settingsModal', 'voiceConsentModal'].forEach((mid) => {
     const el = $(mid);
     if (!el) return;
     el.addEventListener('click', (e) => {
       if (e.target === el) {
         if (mid === 'deskModal') closeDesktopModal();
         else if (mid === 'voiceConsentModal') closeVoiceConsentModal();
-        else if (mid === 'superTeamsModal') closeSuperTeamsModal();
-        else if (mid === 'aiCleanerModal') closeAiCleanerModal();
         else if (mid === 'canvasModal') {
           el.classList.remove('show');
           const frame = $('canvasFrame') as HTMLIFrameElement | null;
@@ -358,14 +325,6 @@ function initGlobalModalAndEscapeBindings(): void {
       closeDesktopModal();
       return;
     }
-    if ($('superTeamsModal')?.classList.contains('show')) {
-      handleSuperTeamsEscape();
-      return;
-    }
-    if ($('aiCleanerModal')?.classList.contains('show')) {
-      handleAiCleanerEscape();
-      return;
-    }
     for (const mid of ['settingsModal', 'modelModal', 'wsModal', 'wsPickerModal']) {
       const mEl = $(mid);
       if (mEl && mEl.classList.contains('show')) {
@@ -406,7 +365,6 @@ function bootstrap(): void {
   initNavigationBindings();
   initWorkspaceBindings();
   initRemoteDesktopBindings();
-  initEcosystemBindings();
   initSheetSwipeGestures();
   initGlobalModalAndEscapeBindings();
 

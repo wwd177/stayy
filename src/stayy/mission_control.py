@@ -66,19 +66,6 @@ def build_mission_control_snapshot(
         elif getattr(notifier, "enabled", False):
             notify_channels = ["bark"]
 
-    ecosystem_summary: dict[str, Any] = {
-        "super_teams": (
-            server.super_teams_service.cached_telemetry_summary()
-            if hasattr(server, "super_teams_service") and server.super_teams_service is not None
-            else {"configured": False, "online": False, "busy_count": 0}
-        ),
-        "ai_cleaner": (
-            server.ai_cleaner_service.cached_telemetry_summary()
-            if hasattr(server, "ai_cleaner_service") and server.ai_cleaner_service is not None
-            else {"configured": False, "scanning": False, "active_scan_id": "", "cumulative_freed_bytes": 0, "last_full_scan_at": ""}
-        ),
-    }
-
     return {
         "agents": agents,
         "running_chats": running_chats,
@@ -87,7 +74,6 @@ def build_mission_control_snapshot(
         "pending_approvals": safe_approvals,
         "unread_items": unread_items,
         "notify_channels": notify_channels,
-        "ecosystem": ecosystem_summary,
         "capabilities": server._build_capabilities(),
         "timestamp_ms": int(time.time() * 1000),
     }

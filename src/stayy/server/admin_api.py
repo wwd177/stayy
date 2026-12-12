@@ -302,12 +302,6 @@ class AdminApiMixin:
                         await self.terminal_manager.cancel_by_ws(ews, reason="session_expired")
                     except Exception:
                         pass
-            if hasattr(self, "ai_cleaner_service"):
-                for sid in expired_sids:
-                    try:
-                        await self.ai_cleaner_service.cancel_plans_for_session(sid, reason="session_expired")
-                    except Exception:
-                        pass
         for sid in expired_sids:
             self._purge_replay_buffers(session_id=sid)
             try:
@@ -361,27 +355,10 @@ class AdminApiMixin:
                 await self.terminal_manager.cancel_by_session(clean_sid, reason=reason_tag)
             except Exception as exc:
                 logger.warning("Failed to terminate controlled terminals for revoked session %s: %s", clean_sid, exc)
-        if hasattr(self, "ai_cleaner_service"):
-            try:
-                await self.ai_cleaner_service.cancel_plans_for_session(clean_sid, reason=reason_tag)
-            except Exception as exc:
-                logger.warning("Failed to cancel AI Cleaner plans for revoked session %s: %s", clean_sid, exc)
 
         # Strip queued follow-ups owned by this revoked session & stop any inflight chat turns it started
         self._purge_replay_buffers(session_id=clean_sid)
         await self._abort_chat_turns_matching(target_sid=clean_sid)
-
-        if hasattr(self, "_st_subscribers"):
-            st_changed = False
-            for tcli in targets:
-                if tcli in self._st_subscribers:
-                    self._st_subscribers.discard(tcli)
-                    st_changed = True
-            if st_changed and not self._st_subscribers and hasattr(self, "_stop_super_teams_sse"):
-                try:
-                    await self._stop_super_teams_sse(force=False)
-                except Exception:
-                    pass
 
         closed_ok, matched_cnt = await self._close_tracked_clients(
             targets, code=4001, reason="Revoked"
@@ -531,24 +508,6 @@ class AdminApiMixin:
             except Exception as exc:
                 cleanup_ok = False
                 logger.warning("Failed to terminate controlled terminals during revoke_all: %s", exc)
-        if hasattr(self, "ai_cleaner_service"):
-            try:
-                await self.ai_cleaner_service.cancel_plans_below_epoch(new_epoch, reason="revoke_all")
-            except Exception as exc:
-                cleanup_ok = False
-                logger.warning("Failed to cancel AI Cleaner plans during revoke_all: %s", exc)
-        if hasattr(self, "_stop_super_teams_sse"):
-            try:
-                await self._stop_super_teams_sse(force=True)
-            except Exception as exc:
-                cleanup_ok = False
-                logger.warning("Failed to stop Super Teams relay during revoke_all: %s", exc)
-        if hasattr(self, "super_teams_service") and hasattr(self.super_teams_service, "abort_all_active_runs"):
-            try:
-                await asyncio.wait_for(self.super_teams_service.abort_all_active_runs(), timeout=3.0)
-            except Exception as exc:
-                cleanup_ok = False
-                logger.warning("Failed to abort active Super Teams runs during revoke_all: %s", exc)
         if hasattr(self.sessions, "shutdown_all"):
             try:
                 has_custom_shutdown = "shutdown_all" in getattr(self.sessions, "__dict__", {})
@@ -728,10 +687,6 @@ class AdminApiMixin:
                         **tracker.summary(),
                         "adaptive_profile": ctrl.current_profile(),
                     },
-                    "ecosystem": {
-                        "super_teams": self.super_teams_service.health_summary(),
-                        "ai_cleaner": self.ai_cleaner_service.health_summary(),
-                    },
                 }
                 chk_pair_code = hdrs.get("x-check-pair-code", "").strip()
                 if chk_pair_code:
@@ -856,28 +811,6 @@ class AdminApiMixin:
                     status, reason, payload = 400, "Bad Request", {"ok": False, "error": err_one}
                 else:
                     status, reason, payload = 500, "Internal Server Error", {"ok": False, "error": err_one}
-            elif method == "POST" and raw_path == "/admin/super-teams/restart":
-                restart_res = await self.super_teams_service.restart_embedded_daemon()
-                self.audit_logger.record(
-                    "admin_super_teams_restart",
-                    actor_ip=admin_peer_ip,
-                    details={
-                        "ok": bool(restart_res.get("ok")),
-                        "error_code": str(restart_res.get("error_code") or ""),
-                    },
-                )
-                if restart_res.get("ok"):
-                    if getattr(self, "_st_subscribers", None):
-                        await self._stop_super_teams_sse(force=True)
-                        await self._dispatch_super_teams_relay(
-                            {"type": "st_resync_required", "reason": "admin_restart"}
-                        )
-                        await self._ensure_super_teams_sse()
-                    status, reason, payload = 200, "OK", restart_res
-                elif restart_res.get("error_code") == "not_embedded":
-                    status, reason, payload = 409, "Conflict", restart_res
-                else:
-                    status, reason, payload = 503, "Service Unavailable", restart_res
             elif method == "GET" and raw_path == "/admin/audit":
                 lim_raw = (raw_query.get("limit") or ["50"])[0]
                 try:

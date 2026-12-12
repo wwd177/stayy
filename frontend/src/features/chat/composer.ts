@@ -187,14 +187,6 @@ function runClientSlashShortcut(cmdText: string): boolean {
     actions.openWsModal('term');
     return true;
   }
-  if (clean === '/teams') {
-    actions.openSuperTeamsModal();
-    return true;
-  }
-  if (clean === '/cleaner') {
-    actions.openAiCleanerModal();
-    return true;
-  }
   if (clean === '/theme') {
     const res = cycleThemePreference();
     showToast(`已切换至「${res.label}」主题`);

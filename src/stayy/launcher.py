@@ -924,37 +924,6 @@ def request_lan_firewall_allow(port: int) -> bool:
 # Glassmorphic Desktop Hub Application
 # ---------------------------------------------------------------------------
 
-def format_ecosystem_status_summary(eco_health: dict[str, Any] | None) -> str:
-    """Format sanitized `/admin/health` ecosystem telemetry into a concise single-line native label."""
-    if not isinstance(eco_health, dict) or not eco_health:
-        return ""
-    parts: list[str] = []
-    st = eco_health.get("super_teams")
-    if isinstance(st, dict) and st.get("configured"):
-        if st.get("online"):
-            busy = int(st.get("busy_count") or 0)
-            parts.append(f"Super Teams {'协作中' if busy > 0 else '在线'}")
-        elif str(st.get("last_error") or "").strip():
-            parts.append("Super Teams 异常")
-        else:
-            parts.append("Super Teams 待机")
-    aic = eco_health.get("ai_cleaner")
-    if isinstance(aic, dict) and aic.get("configured"):
-        if aic.get("scanning"):
-            parts.append("AI 清理体检中")
-        elif aic.get("plan_active"):
-            parts.append("AI 清理待确认")
-        else:
-            parts.append("AI 清理就绪")
-    if not parts:
-        return ""
-    is_builtin = (
-        (isinstance(st, dict) and bool(st.get("embedded", True)))
-        or (isinstance(aic, dict) and bool(aic.get("native", True)))
-    )
-    prefix = "内置：" if is_builtin else "生态："
-    return prefix + " · ".join(parts)
-
 
 class LauncherApp:
     # Authentic ChatGPT Desktop Dark Monochrome Palette
@@ -1075,7 +1044,6 @@ class LauncherApp:
         self._qr_mode = tk.StringVar(value=default_qr_mode)
         self._qr_photo_ref: list[tk.PhotoImage] = []
         self._conv_stats_str = "正在扫描电脑端会话..."
-        self._ecosystem_health: dict[str, Any] = {}
         self._active_model_override: str = ""
 
         self._op_lock = threading.Lock()
@@ -2991,10 +2959,6 @@ class LauncherApp:
                 timeout=1.2,
                 extra_headers=extra_hdrs,
             )
-            if chk and chk.get("ok") and isinstance(chk.get("ecosystem"), dict):
-                self._ecosystem_health = dict(chk["ecosystem"])
-            elif not chk or not chk.get("ok"):
-                self._ecosystem_health = {}
             if chk and chk.get("ok"):
                 try:
                     self._active_ws_clients = max(0, int(chk.get("clients") or 0))
@@ -3046,7 +3010,6 @@ class LauncherApp:
                 elif was_corrupted:
                     self._post_ui(self._render_inline_qr)
         else:
-            self._ecosystem_health = {}
             self._active_ws_clients = 0
         srv_alive = self._server_proc is not None and self._server_proc.poll() is None
         tun_alive = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
@@ -3322,12 +3285,9 @@ class LauncherApp:
         lan_ip = get_lan_ipv4()
         port = self.settings.web_pwa_port
 
-        eco_snapshot = dict(self._ecosystem_health) if pwa_open else {}
-        eco_summary = format_ecosystem_status_summary(eco_snapshot if eco_snapshot else None)
         if self._tray is not None:
             self._tray.set_service_running(bool(pwa_open and (srv_alive or self._server_external) and not self._port_conflict))
-            self._tray.set_ecosystem_summary(eco_summary)
-        self._refresh_engine_detail_label(eco_summary=eco_summary)
+        self._refresh_engine_detail_label()
 
         if self._port_conflict:
             self._set_card(
@@ -3414,17 +3374,14 @@ class LauncherApp:
         else:
             self._set_card(self.net_orb_lbl, self.net_status_lbl, "red", "网络监听未启动")
 
-    def _refresh_engine_detail_label(self, *, eco_summary: str | None = None) -> None:
+    def _refresh_engine_detail_label(self) -> None:
         if self._closing or not hasattr(self, "engine_detail_lbl"):
             return
         if self._active_model_override:
             model_part = f"当前模型：{self._active_model_override} (额度自动容灾切换)"
         else:
             model_part = f"模型：{self.settings.active_model}"
-        eco_part = eco_summary if eco_summary is not None else format_ecosystem_status_summary(dict(self._ecosystem_health))
         segs = [model_part, f"会话：{self._conv_stats_str}"]
-        if eco_part:
-            segs.append(eco_part)
         self.engine_detail_lbl.configure(text="  ·  ".join(segs))
 
     def _set_card(self, orb_lbl: tk.Label, lbl: tk.Label, orb_key: str, text: str) -> None:
@@ -4068,7 +4025,6 @@ class LauncherApp:
         return secrets_out
 
     def _stop_all_internal(self, include_external: bool) -> None:
-        self._ecosystem_health = {}
         self._tunnel_gen += 1
         with self._get_beacon_lock():
             self._beacon_gen += 1

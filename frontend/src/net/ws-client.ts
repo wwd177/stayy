@@ -255,68 +255,6 @@ export function resetWorkspacePhase2State(): void {
   }
   actions.renderDeskMonitorBar();
   actions.renderDeskWindowsBar();
-  if (state.aiCleanerPlan?.planId || state.aiCleanerPlanLoading) {
-    safeWsSend({ type: 'ai_cleaner_daily_cancel', plan_id: state.aiCleanerPlan?.planId || '' });
-  }
-  if (state.aiCleanerPlanExpireTimer) {
-    clearTimeout(state.aiCleanerPlanExpireTimer);
-    state.aiCleanerPlanExpireTimer = null;
-  }
-  if (state.aiCleanerLoadTimer) {
-    clearTimeout(state.aiCleanerLoadTimer);
-    state.aiCleanerLoadTimer = null;
-  }
-  state.aiCleanerLoadTimedOut = false;
-  state.aiCleanerOverview = null;
-  state.aiCleanerScanning = false;
-  state.aiCleanerScanId = '';
-  state.aiCleanerActiveZone = null;
-  state.aiCleanerSelectedZoneTab = 'all';
-  state.aiCleanerSelectedCandidateIds = [];
-  state.aiCleanerPlanLoading = false;
-  state.aiCleanerPlan = null;
-  state.aiCleanerPlanSelectedIds = [];
-  state.aiCleanerPlanConfirming = false;
-  state.aiCleanerLargeConfirmPending = false;
-  state.aiCleanerLargeConfirmPrompt = '';
-  state.aiCleanerApplying = false;
-  state.aiCleanerPartialBlocked = null;
-  state.aiCleanerLastApplyResult = null;
-  actions.syncDrawerCleanerBadge();
-  if (state.superTeamsLoadTimer) {
-    clearTimeout(state.superTeamsLoadTimer);
-    state.superTeamsLoadTimer = null;
-  }
-  state.superTeamsLoadTimedOut = false;
-  state.superTeamsState = null;
-  state.superTeamsActiveChatId = '';
-  state.superTeamsActiveChat = null;
-  state.superTeamsActiveTab = 'chat';
-  state.superTeamsForceReadOnly = true;
-  state.superTeamsSelectedAgents = [];
-  state.superTeamsPipeline = null;
-  state.superTeamsSending = false;
-  state.superTeamsDrafts = {};
-  state.superTeamsPinboardDraft = null;
-  state.superTeamsPinboardConflict = null;
-  state.superTeamsWorkspaces = [];
-  state.superTeamsActiveSubModal = '';
-  state.superTeamsEditingAgentId = '';
-  state.superTeamsTestingAgentId = '';
-  state.superTeamsAgentTestResult = null;
-  state.superTeamsSnapshotLoading = false;
-  state.superTeamsSnapshotDiff = null;
-  state.superTeamsSnapshotReverting = false;
-  state.superTeamsRevertConfirming = false;
-  state.superTeamsPendingConfirmAction = '';
-  actions.closeAiCleanerModal();
-  actions.closeSuperTeamsModal();
-  $('aiCleanerModal')?.classList.remove('show');
-  $('superTeamsModal')?.classList.remove('show');
-  const aiBody = $('aiCleanerBody');
-  if (aiBody) aiBody.innerHTML = '';
-  const stBody = $('superTeamsBody');
-  if (stBody) stBody.innerHTML = '';
   const wsBody = $('wsBody');
   if (wsBody) wsBody.innerHTML = '';
   actions.revokeDeskBlobUrl();
@@ -363,55 +301,6 @@ function reconcileLiveWorkspaceOnDisconnect(): void {
       actions.renderWsInspector();
     }
   }
-  // Reset transient ecosystem operation states on disconnect so buttons/plans never stay stuck
-  let cleanerChanged = false;
-  if (state.aiCleanerPlanExpireTimer) {
-    clearTimeout(state.aiCleanerPlanExpireTimer);
-    state.aiCleanerPlanExpireTimer = null;
-  }
-  if (
-    state.aiCleanerPlanLoading ||
-    state.aiCleanerApplying ||
-    state.aiCleanerPlan ||
-    state.aiCleanerScanning ||
-    state.aiCleanerLargeConfirmPending
-  ) {
-    state.aiCleanerPlanLoading = false;
-    state.aiCleanerApplying = false;
-    state.aiCleanerPlan = null;
-    state.aiCleanerPlanSelectedIds = [];
-    state.aiCleanerPlanConfirming = false;
-    state.aiCleanerLargeConfirmPending = false;
-    state.aiCleanerLargeConfirmPrompt = '';
-    state.aiCleanerScanning = false;
-    state.aiCleanerScanId = '';
-    state.aiCleanerActiveZone = null;
-    cleanerChanged = true;
-  }
-  actions.syncDrawerCleanerBadge();
-  if (cleanerChanged && $('aiCleanerModal')?.classList.contains('show')) {
-    actions.renderAiCleanerModal();
-  }
-  let stChanged = false;
-  if (
-    state.superTeamsSending ||
-    state.superTeamsTestingAgentId ||
-    state.superTeamsSnapshotLoading ||
-    state.superTeamsSnapshotReverting ||
-    state.superTeamsPipeline ||
-    state.superTeamsState?.online
-  ) {
-    state.superTeamsSending = false;
-    state.superTeamsTestingAgentId = '';
-    state.superTeamsSnapshotLoading = false;
-    state.superTeamsSnapshotReverting = false;
-    state.superTeamsPipeline = null;
-    if (state.superTeamsState) state.superTeamsState.online = false;
-    stChanged = true;
-  }
-  if (stChanged && $('superTeamsModal')?.classList.contains('show')) {
-    actions.renderSuperTeamsModal();
-  }
 }
 
 export function syncCapabilityControls(): void {
@@ -453,12 +342,6 @@ export function syncCapabilityControls(): void {
       actions.requestTasksList();
     }
     actions.renderWsInspector();
-  }
-  if ($('aiCleanerModal')?.classList.contains('show') && !state.aiCleanerOverview) {
-    actions.renderAiCleanerModal();
-  }
-  if ($('superTeamsModal')?.classList.contains('show') && !state.superTeamsState) {
-    actions.renderSuperTeamsModal();
   }
   if (state.currentMainView === 'assistant') {
     actions.renderAssistantHub();
@@ -741,16 +624,6 @@ function purgeTransientSessionState(): void {
     state.olderHistoryTimer = null;
   }
   actions.clearPendingNewConversation('', false);
-  if (state.superTeamsLoadTimer) {
-    clearTimeout(state.superTeamsLoadTimer);
-    state.superTeamsLoadTimer = null;
-  }
-  state.superTeamsLoadTimedOut = false;
-  if (state.aiCleanerLoadTimer) {
-    clearTimeout(state.aiCleanerLoadTimer);
-    state.aiCleanerLoadTimer = null;
-  }
-  state.aiCleanerLoadTimedOut = false;
   state.totalConvMessages = 0;
   state.serverCapabilities = null;
   state.agentCatalog = [];
@@ -1451,22 +1324,6 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
         monitor_id: state.deskActiveMonitorId || 'all',
       });
     }
-    const stModalOpen = Boolean($('superTeamsModal')?.classList.contains('show'));
-    const drawerTeamsOpen = Boolean($('sidebarDrawer')?.classList.contains('show') && state.drawerMode === 'teams');
-    if (
-      (stModalOpen || drawerTeamsOpen) &&
-      (!state.serverCapabilities || state.serverCapabilities.super_teams?.enabled)
-    ) {
-      actions.syncSuperTeamsSubscription();
-      safeWsSend({ type: 'st_state' });
-      if (stModalOpen) safeWsSend({ type: 'st_workspaces' });
-    }
-    if (
-      $('aiCleanerModal')?.classList.contains('show') &&
-      (!state.serverCapabilities || state.serverCapabilities.ai_cleaner?.enabled)
-    ) {
-      safeWsSend({ type: 'ai_cleaner_overview', refresh_zones: true });
-    }
   };
 
   let pendingAsyncFrames = 0;
@@ -2058,17 +1915,6 @@ export function bindSocketEvents(wsInstance: WebSocket, epochToken: number): voi
       actions.handleTermError(data);
     } else if (data.type === 'mission_control_state') {
       actions.handleMissionControlState(data);
-    } else if (
-      data.type === 'ai_cleaner_overview' ||
-      data.type === 'ai_cleaner_scan_started' ||
-      data.type === 'ai_cleaner_scan_result' ||
-      data.type === 'ai_cleaner_daily_plan_result' ||
-      data.type === 'ai_cleaner_daily_apply_result' ||
-      data.type === 'ai_cleaner_daily_cancel_result'
-    ) {
-      actions.handleAiCleanerMessage(data);
-    } else if (typeof data.type === 'string' && data.type.startsWith('st_')) {
-      actions.handleSuperTeamsMessage(data);
     } else if (data.type === 'user_msg') {
       if (data.item?.id) clearUnackedSend(String(data.item.id));
       if (!isForActiveSlot(data)) return;

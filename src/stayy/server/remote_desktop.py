@@ -200,26 +200,6 @@ class RemoteDesktopMixin:
             "history_pagination": {
                 "enabled": True,
             },
-            "super_teams": {
-                "enabled": True,
-                "embedded": bool(
-                    getattr(self, "super_teams_service", None)
-                    and getattr(self.super_teams_service, "_embedded_mode", False)
-                ),
-            },
-            "ai_cleaner": {
-                "enabled": True,
-                "bundled": bool(
-                    getattr(self, "ai_cleaner_service", None)
-                    and (
-                        bool((getattr(self.ai_cleaner_service, "_cached_snap", None) or {}).get("bundled"))
-                        or (
-                            callable(getattr(self.ai_cleaner_service, "_bundled_exe_path", None))
-                            and self.ai_cleaner_service._bundled_exe_path() is not None
-                        )
-                    )
-                ),
-            },
         }
 
     async def _run_uninterruptible_input_barrier(self) -> tuple[bool, str, asyncio.CancelledError | None]:

@@ -250,27 +250,6 @@ async def test_bug07_and_bug10_capabilities_and_direct_sw_served(tmp_path: Path)
     env_file.write_text(f"WEB_ACCESS_TOKEN={cfg.web_access_token}\n", encoding="utf-8")
     sessions = SessionManager(cfg)
 
-    class _FakeSuperTeams:
-        _embedded_mode = True
-
-        def is_embedded_enabled(self) -> bool:
-            return False
-
-        def is_embedded_runtime(self) -> bool:
-            return True
-
-        def is_configured(self) -> bool:
-            return True
-
-        async def stop_embedded_daemon(self) -> None:
-            return None
-
-    class _FakeAiCleaner:
-        _cached_snap = {"bundled": True}
-
-        def _bundled_exe_path(self) -> Path:
-            return tmp_path / "ai-cleaner.exe"
-
     srv = WebPwaServer(
         cfg,
         sessions,
@@ -283,8 +262,6 @@ async def test_bug07_and_bug10_capabilities_and_direct_sw_served(tmp_path: Path)
         dsh_store_dir=tmp_path / "dsh_empty",
         workbuddy_store_dir=tmp_path / "wb_empty",
         copilot_store_dir=tmp_path / "cop_empty",
-        super_teams_service=_FakeSuperTeams(),  # type: ignore[arg-type]
-        ai_cleaner_service=_FakeAiCleaner(),  # type: ignore[arg-type]
     )
     stop_ev = asyncio.Event()
     srv_task = asyncio.create_task(srv.run(stop_ev))
@@ -311,8 +288,6 @@ async def test_bug07_and_bug10_capabilities_and_direct_sw_served(tmp_path: Path)
             assert hello["type"] == "hello"
             caps = hello["capabilities"]
             assert caps["history_pagination"] == {"enabled": True}
-            assert caps["super_teams"] == {"enabled": True, "embedded": True}
-            assert caps["ai_cleaner"] == {"enabled": True, "bundled": True}
     finally:
         stop_ev.set()
         await srv_task

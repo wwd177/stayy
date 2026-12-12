@@ -373,13 +373,6 @@ export function ensureAssistantRow(id: string): HTMLElement | null {
     speakBtn.innerHTML = svgIcon('volume-2', 13);
     speakBtn.title = '本机朗读此条回复';
 
-    const teamBtn = document.createElement('button');
-    teamBtn.type = 'button';
-    teamBtn.className = 'msg-act-btn team-review-msg-btn';
-    teamBtn.dataset.mid = safeId;
-    teamBtn.innerHTML = svgIcon('users', 13);
-    teamBtn.title = '交给团队群聊多智能体复核';
-
     const orig = document.createElement('span');
     orig.className = 'msg-origin-tag';
     orig.id = 'orig-' + safeId;
@@ -388,7 +381,6 @@ export function ensureAssistantRow(id: string): HTMLElement | null {
     act.appendChild(retryBtn);
     act.appendChild(branchBtn);
     act.appendChild(speakBtn);
-    act.appendChild(teamBtn);
     act.appendChild(orig);
     row.appendChild(thAcc);
     row.appendChild(bub);
@@ -1063,21 +1055,6 @@ export function initChatHistoryBindings(): void {
       } catch {
         speakBtn.classList.remove('speaking');
       }
-      return;
-    }
-    const teamBtn = target.closest('.team-review-msg-btn') as HTMLElement | null;
-    if (teamBtn && teamBtn.dataset.mid) {
-      const rawTxt = (state.rawMessageTexts.get(teamBtn.dataset.mid) || '').trim();
-      if (!rawTxt) {
-        showToast('当前回复暂无可供复核的文本');
-        return;
-      }
-      if (state.serverCapabilities && !state.serverCapabilities.super_teams?.enabled) {
-        showToast('当前电脑端网关版本不支持团队群聊联动');
-        return;
-      }
-      const snippet = rawTxt.length > 1800 ? rawTxt.slice(0, 1800) + '…' : rawTxt;
-      actions.openSuperTeamsWithDraft(`请帮我独立复核以下 Stayy 主会话回复的方案与边界风险：\n\n${snippet}`);
       return;
     }
     const msgBtn = target.closest('.copy-msg-btn') as HTMLElement | null;

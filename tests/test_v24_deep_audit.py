@@ -25,7 +25,6 @@ import stayy.launcher as launcher  # noqa: E402
 from stayy.agy_session import SessionManager  # noqa: E402
 from stayy.config import BridgeConfig  # noqa: E402
 from stayy.desktop_tools import is_safe_outbound_file, is_sensitive_path  # noqa: E402
-from stayy.ecosystem.ai_cleaner import AiCleanerService  # noqa: E402
 from stayy.server.http_protocol import _ALLOWED_POST_COMPAT_PATHS  # noqa: E402
 from stayy.web_pwa import WebPwaServer  # noqa: E402
 
@@ -199,55 +198,6 @@ async def test_b_p2_11_cli_adapter_cancel_kills_subprocess_cleanly(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_e_p1_1_ai_cleaner_disconnect_cancels_only_owner_ws_plan(tmp_path: Path) -> None:
-    """E-P1-1: cancel_plans_for_ws(ws_a) cancels ws_a's active plan without touching ws_b's plan."""
-    svc = AiCleanerService(project_dir=tmp_path, isolated_test=True)
-
-    class _FakeJob:
-        def __init__(self) -> None:
-            self.terminated = False
-
-        def terminate(self, *, pid_fallback: int = 0) -> None:
-            self.terminated = True
-
-    class _FakeProc:
-        def __init__(self) -> None:
-            self.pid = 0
-            self.stdin = None
-            self.returncode: int | None = None
-
-        async def wait(self) -> int:
-            self.returncode = -9
-            return -9
-
-    ws_a = object()
-    ws_b = object()
-    job_a = _FakeJob()
-    proc_a = _FakeProc()
-    svc._busy_kind = "plan"
-    svc._pending_plan = {
-        "plan_id": "plan-a",
-        "owner_ws": ws_a,
-        "state": "READY",
-        "proc": proc_a,
-        "job": job_a,
-        "stderr_task": None,
-        "expires_mono": time.monotonic() + 90.0,
-    }
-    # Cancelling ws_b must NOT touch ws_a's plan
-    await svc.cancel_plans_for_ws(ws_b, reason="client_disconnected")
-    assert svc._pending_plan is not None
-    assert svc._busy_kind == "plan"
-    assert job_a.terminated is False
-
-    # Cancelling ws_a must terminate & clear ws_a's plan
-    await svc.cancel_plans_for_ws(ws_a, reason="client_disconnected")
-    assert svc._pending_plan is None
-    assert svc._busy_kind == ""
-    assert job_a.terminated is True
-
-
-@pytest.mark.asyncio
 async def test_ws_v24_contracts_hello_pagination_cancel_queue_logout_and_lock_safety(
     tmp_path: Path,
 ) -> None:
@@ -322,18 +272,6 @@ async def test_ws_v24_contracts_hello_pagination_cancel_queue_logout_and_lock_sa
                     break
             assert slot_key not in srv._slot_followup_queue
 
-            # B-P1-1: st_snapshot_revert with write disabled denies cleanly without deadlocking _revoke_exec_lock
-            await ws.send(
-                json.dumps({"type": "st_snapshot_revert", "chat_id": "g1", "snapshot_id": "snap1"})
-            )
-            deny_seen = False
-            for _ in range(8):
-                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
-                if ev.get("type") in {"toast", "capability_disabled", "st_snapshot_revert_result"}:
-                    deny_seen = True
-                    break
-            assert deny_seen is True
-
             # B-P2-7: slash command exception emits stream_end reply instead of silently hanging
             async def _boom_slash(*_a: Any, **_kw: Any) -> bool:
                 raise RuntimeError("boom-slash-test")
@@ -400,16 +338,6 @@ async def test_ws_v24_contracts_hello_pagination_cancel_queue_logout_and_lock_sa
         assert cancel_ev.is_set(), "logout must cancel inflight agent turn owned by the logged-out session"
         rem = srv._slot_followup_queue.get("slot-logout-test", [])
         assert len(rem) == 1 and rem[0]["owner_sid"] == "other-sid-999"
-
-        # E-P1-4: _stop_super_teams_sse(force=False) must NOT stop when a subscriber still exists
-        fake_sub = object()
-        srv._st_subscribers.add(fake_sub)  # type: ignore[arg-type]
-        sentinel_task = asyncio.create_task(asyncio.sleep(30))
-        srv._st_sse_task = sentinel_task
-        await srv._stop_super_teams_sse(force=False)
-        assert srv._st_sse_task is sentinel_task and not sentinel_task.cancelled()
-        await srv._stop_super_teams_sse(force=True)
-        assert srv._st_sse_task is None
     finally:
         stop_ev.set()
         await asyncio.wait_for(srv_task, timeout=10)

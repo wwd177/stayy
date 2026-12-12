@@ -141,8 +141,6 @@ class BridgeConfig:
     doubao_ark_model: str = ""
     ollama_model: str = ""
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
-    ai_cleaner_exe: str = ""
-    super_teams_dir: str = ""
 
     def build_session_instructions(self) -> str:
         """Combine persona prompt and latest persistent user memory (re-read fresh per new session)."""
@@ -312,6 +310,4 @@ class BridgeConfig:
             doubao_ark_model=(_get("DOUBAO_ARK_MODEL") or "").strip(),
             ollama_model=(_get("OLLAMA_MODEL") or "").strip(),
             ollama_base_url=(_get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434/v1").strip().rstrip("/"),
-            ai_cleaner_exe=(_get("AI_CLEANER_EXE") or "").strip(),
-            super_teams_dir=(_get("SUPER_TEAMS_DIR") or "").strip(),
         )

@@ -17,8 +17,6 @@ from stayy.agents.openai_compat import validate_llm_endpoint_url
 from stayy.config import _parse_local_llm_ports
 from stayy.conversations import SAFE_CONV_ID_RE, _parse_any_ts_to_ms, is_safe_conv_id_segment
 from stayy.desktop_tools import _build_readonly_git_argv, _parse_diff_git_header_paths, get_workspace_file_diff
-from stayy.ecosystem.ai_cleaner import _drain_stream_capped, _read_capped_line, _redact_text_paths as _redact_aic_paths
-from stayy.ecosystem.super_teams import _redact_text_paths as _redact_st_paths
 from stayy.git_ops import git_stage_paths, validate_git_rel_path
 from stayy.launcher import LauncherApp
 from stayy.monitors import enumerate_monitors
@@ -79,7 +77,6 @@ def test_ops_p0_01_and_p1_06_launcher_health_poll_offline_and_log_secrets(tmp_pa
     app._active_pair_code = ""
     app._active_pair_issued_mono = 0.0
     app._auth_state_corrupted = False
-    app._ecosystem_health = {"stale": True}
     app._server_proc = None
     app._tunnel_proc = None
     app._tunnel_metrics_port = 0
@@ -115,7 +112,7 @@ def test_ops_p0_01_and_p1_06_launcher_health_poll_offline_and_log_secrets(tmp_pa
     app._tray_controller = None
     app._beacon_state = {}
     app._health_poll_once()
-    assert app._ecosystem_health == {}
+    assert app._active_ws_clients == 0
 
 
 def test_ops_p0_02_p1_05_p1_07_p1_10_git_env_diff_and_filters(tmp_path: Path) -> None:
@@ -184,34 +181,6 @@ def test_ops_p2_02_notifier_failure_preserves_original_kind() -> None:
 
     mn = MultiChannelNotifier()
     assert mn.enabled is False
-
-
-def test_eco_p1_07_08_12_stream_readers_over_64kb_and_path_redaction() -> None:
-    async def _run() -> None:
-        big_line = (b'{"items":"' + b"x" * 90000 + b'"}\nrest_bytes')
-        reader = asyncio.StreamReader()
-        reader.feed_data(big_line)
-        reader.feed_eof()
-        line, overflow = await _read_capped_line(reader, 256 * 1024)
-        assert overflow is False
-        assert len(line) > 90000
-        rest = await reader.read()
-        assert rest == b"rest_bytes"
-
-        err_reader = asyncio.StreamReader()
-        err_reader.feed_data(b"A" * 300000)
-        err_reader.feed_eof()
-        err_head, err_ov = await _drain_stream_capped(err_reader, 1024)
-        assert err_ov is True
-        assert len(err_head) == 1024
-
-    asyncio.run(_run())
-    sample = r"Access denied at C:\Users\alice\Documents\secret.txt and F:\SecretRoot\Confidential\Sub\key.pem"
-    red_a = _redact_aic_paths(sample)
-    red_s = _redact_st_paths(sample)
-    assert "alice" not in red_a and "alice" not in red_s
-    assert "SecretRoot" not in red_a and "SecretRoot" not in red_s
-    assert "Confidential" not in red_a and "Confidential" not in red_s
 
 
 def test_core_p2_and_ops_p2_parsers() -> None:

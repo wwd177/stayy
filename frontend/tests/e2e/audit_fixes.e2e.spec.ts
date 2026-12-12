@@ -424,8 +424,6 @@ test.describe('Stayy V2.1 Bug Audit E2E Regression Suite (#04, #05, #06, #13, #1
             active_slot: 'codex:old-codex-1',
             capabilities: {
               history_pagination: { enabled: true },
-              super_teams: { enabled: true, embedded: false },
-              ai_cleaner: { enabled: true, bundled: false },
             },
           })
         );
@@ -564,20 +562,6 @@ test.describe('Stayy V2.1 Bug Audit E2E Regression Suite (#04, #05, #06, #13, #1
       await expect(loadMoreBtn).toBeDisabled();
       await expect(loadMoreBtn).toContainText('升级');
       expect(olderRequests).toHaveLength(0);
-
-      await page.locator('#menuBtn').click();
-      await page.locator('#drawerNavAssistant').click();
-      await expect(page.locator('#hubOpenSuperTeamsBtn')).toContainText('需升级网关');
-      await expect(page.locator('#hubOpenAiCleanerBtn')).toContainText('需升级网关');
-
-      await page.locator('#hubOpenSuperTeamsBtn').click();
-      await expect(page.locator('#superTeamsModal')).toContainText('不支持');
-      await expect(page.locator('#superTeamsModal')).toContainText('升级');
-      await page.locator('#closeSuperTeamsBtn').click();
-
-      await page.locator('#hubOpenAiCleanerBtn').click();
-      await expect(page.locator('#aiCleanerModal')).toContainText('不支持');
-      await expect(page.locator('#aiCleanerModal')).toContainText('升级');
     } finally {
       await stayy.stop();
     }

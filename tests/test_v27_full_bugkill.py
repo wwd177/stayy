@@ -17,9 +17,6 @@ if str(SRC_DIR) not in sys.path:
 from stayy import desktop_tools  # noqa: E402
 from stayy.audit import AuditLogger  # noqa: E402
 from stayy.config import BridgeConfig  # noqa: E402
-from stayy.ecosystem import super_teams as st_mod  # noqa: E402
-from stayy.ecosystem.ai_cleaner import _redact_candidate_path  # noqa: E402
-from stayy.ecosystem.super_teams import SuperTeamsBridgeService  # noqa: E402
 from stayy.launcher import LauncherApp  # noqa: E402
 from stayy.notifier import MultiChannelNotifier, _scrub_url_secrets  # noqa: E402
 from stayy.server.chat_runtime import ChatRuntimeMixin  # noqa: E402
@@ -124,68 +121,6 @@ def test_is_https_request_respects_lan_http_even_when_public_https_configured(tm
     assert srv._is_https_request({"Host": "stayy.example.com"}) is True
     # Trusted proxy X-Forwarded-Proto: https -> True
     assert srv._is_https_request({"Host": "127.0.0.1:8766", "X-Forwarded-Proto": "https"}) is True
-
-
-def test_ai_cleaner_redact_candidate_path_boundary_and_username() -> None:
-    """EM-P0-6: Strict path boundary comparison and Windows username redaction."""
-    home = Path.home()
-    sibling_path = f"{str(home).rstrip(chr(92) + '/')}2\\secret-folder\\cache"
-    red_sibling = _redact_candidate_path(sibling_path)
-    assert not red_sibling.startswith("~\\")
-    assert f"{home.name}2" not in red_sibling
-    assert "<user>" in red_sibling
-
-    win_user_path = r"C:\Users\AlicePrivate\AppData\Local\Temp\demo"
-    red_win = _redact_candidate_path(win_user_path)
-    assert "AlicePrivate" not in red_win
-    assert "<user>" in red_win
-
-    inside_home = str(home / "Desktop" / "cache")
-    assert _redact_candidate_path(inside_home).startswith("~\\")
-
-
-def test_super_teams_annotate_workspaces_does_not_mislabel_same_name_deterministic_ids(tmp_path: Path) -> None:
-    """EM-P1-5: Deterministic ws-<12hex> IDs must not false-match another directory sharing basename."""
-    dir_a = tmp_path / "group_a" / "stayy"
-    dir_b = tmp_path / "group_b" / "stayy"
-    dir_a.mkdir(parents=True)
-    dir_b.mkdir(parents=True)
-
-    id_a = SuperTeamsBridgeService.compute_workspace_id(dir_a)
-    annotated, active_lbl = SuperTeamsBridgeService.annotate_workspaces_for_stayy(
-        [{"id": id_a, "label": "stayy"}],
-        dir_b,
-    )
-    assert active_lbl == "stayy"
-    assert annotated[0]["id"] == id_a
-    assert annotated[0]["is_stayy_active"] is False
-
-
-def test_super_teams_start_stop_race_cancelled_by_stop_seq(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """EM-P0-3: Concurrent stop() during start_embedded_daemon() invalidates stale startup via _stop_seq."""
-
-    async def _run() -> None:
-        svc = SuperTeamsBridgeService(
-            project_dir=ROOT,
-            embedded_data_dir=tmp_path / "st_data",
-            embedded_mode=True,
-            allowed_workspace_roots=[tmp_path],
-            isolated_test=True,
-        )
-
-        def _bump_stop_during_vault(_data_dir: Path) -> bytes:
-            svc._stop_seq += 1
-            return b"\x01" * 32
-
-        monkeypatch.setattr(st_mod, "ensure_or_load_vault_master_key", _bump_stop_during_vault)
-        res = await svc.start_embedded_daemon()
-        assert res["ok"] is False
-        assert res["error_code"] == "cancelled_by_stop"
-        assert svc._embedded_runtime is None
-
-    asyncio.run(_run())
 
 
 def test_cli_model_command_blocks_option_flag_injection() -> None:

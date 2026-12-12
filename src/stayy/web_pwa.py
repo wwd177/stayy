@@ -30,7 +30,6 @@ from .beacon import resolve_explicit_beacon_target
 from .config import BridgeConfig, resolve_agy_executable
 from .conversations import load_conversation_detail
 from .desktop_stream import AdaptiveStreamController, DesktopLatencyTracker
-from .ecosystem import AiCleanerService, SuperTeamsBridgeService
 from .desktop_tools import (
     PROJECT_INBOX_DIR,
     cancel_antigravity_ide_window_turn,
@@ -129,8 +128,6 @@ class WebPwaServer(
         codex_cli_path: Path | None = None,
         static_dir: Path | None = None,
         task_runner_config_path: Path | None = None,
-        ai_cleaner_service: AiCleanerService | None = None,
-        super_teams_service: SuperTeamsBridgeService | None = None,
     ) -> None:
         self.config = config
         self.sessions = session_manager
@@ -377,46 +374,7 @@ class WebPwaServer(
             local_app_data=local_app_data,
             has_pc_ide_sender=self._pc_window_sender is not None,
         )
-        self.ai_cleaner_service = ai_cleaner_service or AiCleanerService(
-            configured_exe=getattr(config, "ai_cleaner_exe", ""),
-            local_app_data=local_app_data,
-            project_dir=self._ecosystem_project_dir,
-            runtime_dir=self.runtime_dir,
-            isolated_test=isolated_test_dirs,
-            protected_paths_fn=self._collect_protected_inbox_paths,
-        )
-        self.super_teams_service = super_teams_service or SuperTeamsBridgeService(
-            configured_dir=getattr(config, "super_teams_dir", ""),
-            project_dir=self._ecosystem_project_dir,
-            embedded_data_dir=(self.runtime_dir / "super_teams") if isolated_test_dirs else None,
-            allow_agent_write_fn=lambda: bool(self.config.stayy_allow_agent_write),
-            allowed_workspace_roots=[self.config.agy_workspace],
-            allowed_local_llm_ports=getattr(self.config, "stayy_allow_local_llm_ports", (11434, 1234)),
-            isolated_test=isolated_test_dirs,
-            config=self.config,
-            agent_registry=self.agent_registry,
-            active_workspace_fn=lambda: self._session_for_slot(self._active_slot).workspace,
-        )
         self._isolated_test_dirs = bool(isolated_test_dirs)
-        self._auto_start_embedded_in_test: bool = False
-        self._st_subscribers: set[ServerConnection] = set()
-        self._st_sse_task: asyncio.Task[None] | None = None
-        self._st_sse_stop: asyncio.Event | None = None
-        self._st_sse_lock = asyncio.Lock()
-        self._st_chat_busy_state: dict[str, bool] = {}
-
-    def _collect_protected_inbox_paths(self) -> set[Path]:
-        """Collect Stayy active inbox & runtime paths to keep them immune during Space Cleaner runs."""
-        protected: set[Path] = {Path(PROJECT_INBOX_DIR), Path(self.runtime_dir)}
-        try:
-            active_ws = self._session_for_slot(self._active_slot).workspace
-            if active_ws:
-                ws_inbox = Path(active_ws) / "inbox"
-                if ws_inbox.exists():
-                    protected.add(ws_inbox)
-        except Exception:
-            pass
-        return protected
 
     @staticmethod
     def _callable_accepts_param(fn: Any, param_name: str, positional_index: int) -> tuple[bool, bool]:
@@ -594,14 +552,6 @@ class WebPwaServer(
                 self._admin_state_file = await asyncio.shield(admin_write_task)
                 self.admin_port = bound_admin_port
                 logger.info("Stayy loopback admin control plane listening on 127.0.0.1:%d", bound_admin_port)
-                if (
-                    self.super_teams_service.is_embedded_enabled()
-                    and not self._isolated_test_dirs
-                    and (not os.environ.get("PYTEST_CURRENT_TEST") or self._auto_start_embedded_in_test)
-                ):
-                    st_boot = asyncio.create_task(self.super_teams_service.start_embedded_daemon())
-                    self._tasks.add(st_boot)
-                    st_boot.add_done_callback(self._tasks.discard)
                 self._run_stop_event = stop_event if stop_event is not None else asyncio.Event()
                 await self._run_stop_event.wait()
         finally:
@@ -675,18 +625,6 @@ class WebPwaServer(
                     await asyncio.wait_for(asyncio.gather(*self._tasks, return_exceptions=True), timeout=2.0)
                 except Exception as exc:
                     logger.warning("Background tasks shutdown wait error: %s", exc)
-            try:
-                await asyncio.wait_for(self._stop_super_teams_sse(force=True), timeout=2.0)
-            except Exception as exc:
-                logger.warning("Super Teams SSE shutdown wait error: %s", exc)
-            try:
-                await asyncio.wait_for(self.super_teams_service.stop_embedded_daemon(), timeout=5.0)
-            except Exception as exc:
-                logger.warning("Super Teams embedded daemon shutdown wait error: %s", exc)
-            try:
-                await asyncio.wait_for(self.ai_cleaner_service.shutdown(), timeout=2.5)
-            except Exception as exc:
-                logger.warning("AI Cleaner shutdown wait error: %s", exc)
             if hasattr(self.sessions, "shutdown_all"):
                 try:
                     await asyncio.wait_for(self.sessions.shutdown_all(), timeout=3.0)

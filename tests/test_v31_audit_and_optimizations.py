@@ -27,23 +27,6 @@ from stayy.agents.openai_compat import validate_llm_endpoint_url
 from stayy.agents.registry import AgentRegistry
 from stayy.agy_session import SessionManager
 from stayy.config import BridgeConfig
-from stayy.ecosystem import cleaner_executor, cleaner_scanner
-from stayy.ecosystem.ai_cleaner import _redact_text_paths
-from stayy.ecosystem.cleaner_catalog import CleanerSandboxRoots, resolve_cleaner_roots
-from stayy.ecosystem.cleaner_executor import (
-    _inspect_recycle_directory,
-    build_frozen_plan_rows,
-    execute_frozen_rows,
-    freeze_sweep_targets,
-)
-from stayy.ecosystem.super_teams import SuperTeamsNativeService
-from stayy.ecosystem.teams_adapters import (
-    invoke_agent_adapter,
-    validate_and_resolve_api_url,
-)
-from stayy.ecosystem.teams_crypto import CredentialVault, ensure_or_load_vault_master_key
-from stayy.ecosystem.teams_orchestrator import NativeTeamsOrchestrator
-from stayy.ecosystem.teams_store import NativeTeamsStore
 from stayy.notifier import resolve_and_validate_webhook_url
 from stayy.tunnel_utils import build_cloudflared_launch
 from stayy.web_pwa import WebPwaServer
@@ -72,11 +55,6 @@ def test_tun_fakeip_allowed_only_for_https_domain_and_blocks_literals(monkeypatc
     assert pinned == ["198.18.0.42"]
     assert is_lb is False
 
-    norm_u, t_pinned, t_lb = validate_and_resolve_api_url("https://api.deepseek.com/v1")
-    assert norm_u == "https://api.deepseek.com/v1"
-    assert t_pinned == ["198.18.0.42"]
-    assert t_lb is False
-
     wh_ok, _, wh_pinned = resolve_and_validate_webhook_url("https://api.deepseek.com/hook")
     assert wh_ok is True
     assert wh_pinned == ["198.18.0.42"]
@@ -89,14 +67,7 @@ def test_tun_fakeip_allowed_only_for_https_domain_and_blocks_literals(monkeypatc
     assert resolve_and_validate_webhook_url("http://api.deepseek.com/hook")[0] is False
 
 
-# ---------------------------------------------------------------------------
-# 2. AgentRegistry custom API sharing + Teams cross-origin key revocation & .bak scrubbing
-# ---------------------------------------------------------------------------
-
-
-def test_registry_custom_api_shared_to_teams_and_url_change_revokes_key_and_scrubs_bak(
-    tmp_path: Path,
-) -> None:
+def test_agent_registry_and_concurrent_win32_proc_enum() -> None:
     reg = AgentRegistry.__new__(AgentRegistry)
     reg._lock = threading.RLock()
     custom_spec = AgentSpec(
@@ -120,399 +91,14 @@ def test_registry_custom_api_shared_to_teams_and_url_change_revokes_key_and_scru
     assert reg.get_spec("api:my_proxy") is custom_spec
     assert len(reg.list_specs()) == 1
 
-    data_dir = tmp_path / "teams_data"
-    ws_dir = tmp_path / "ws"
-    ws_dir.mkdir(parents=True)
-    master_key = ensure_or_load_vault_master_key(data_dir)
-    store = NativeTeamsStore(
-        data_dir,
-        master_key_bytes=master_key,
-        allowed_workspace_roots=[str(ws_dir)],
-        agent_registry=reg,
-    )
-
-    # Custom API from registry is automatically synced with a matching DM chat
-    shared_ag = store.get_agent("stayy-api-my_proxy")
-    assert shared_ag is not None
-    assert shared_ag["sharedFromStayy"] is True
-    assert store.get_chat("dm-stayy-api-my_proxy") is not None
-
-    # Create a custom API agent with hosted secret, rotate it (verifying .bak scrub), then change baseUrl origin
-    created = store.upsert_agent(
-        {
-            "id": "custom-ext",
-            "name": "External Model",
-            "adapter": "openai_api",
-            "baseUrl": "https://api-one.example.com/v1",
-            "model": "m1",
-            "apiKey": "sk-original-secret-111",
-        }
-    )
-    cred_ref = created["credentialRef"]
-    assert store.vault.get_secret(cred_ref) == "sk-original-secret-111"
-
-    # Overwriting existing secret must scrub old ciphertext from .bak so old secret cannot linger on disk
-    old_payload = store.vault.entries[cred_ref]["payload"]
-    store.vault.set_secret(cred_ref, "sk-rotated-secret-222")
-    assert store.vault.get_secret(cred_ref) == "sk-rotated-secret-222"
-    new_payload = store.vault.entries[cred_ref]["payload"]
-    bak_file = data_dir / "credentials.vault.json.bak"
-    if bak_file.exists():
-        bak_text = bak_file.read_text(encoding="utf-8")
-        assert old_payload not in bak_text
-        assert new_payload in bak_text
-
-    # Changing API baseUrl origin without providing a new apiKey MUST revoke old credentialRef
-    updated = store.upsert_agent(
-        {
-            "id": "custom-ext",
-            "baseUrl": "https://attacker-two.example.com/v1",
-        }
-    )
-    assert updated.get("credentialRef", "") == ""
-    assert updated.get("apiKey", "") == ""
-    assert store.vault.get_secret(cred_ref) == ""
-
-
-# ---------------------------------------------------------------------------
-# 3. Teams orchestrator: role alternation, extra_round_only, active stage, local CLI context & agy args
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_teams_orchestrator_context_roles_extra_round_and_active_pipeline(tmp_path: Path) -> None:
-    data_dir = tmp_path / "teams"
-    ws_dir = tmp_path / "proj"
-    ws_dir.mkdir()
-    master_key = ensure_or_load_vault_master_key(data_dir)
-    store = NativeTeamsStore(data_dir, master_key_bytes=master_key, allowed_workspace_roots=[str(ws_dir)])
-    store.upsert_agent(
-        {"id": "ag-lead", "name": "Alpha", "adapter": "openai_api", "enabled": True, "readOnlySafe": True}
-    )
-    store.upsert_agent(
-        {"id": "ag-rev", "name": "Beta", "adapter": "openai_api", "enabled": True, "readOnlySafe": True}
-    )
-    grp = store.create_group(
-        name="核验群",
-        member_ids=["ag-lead", "ag-rev"],
-        group_mode="dual_core",
-        max_rounds=1,
-        read_only=True,
-        workspace_dir=str(ws_dir),
-    )
-    chat_id = grp["id"]
-    # Seed prior messages: user, Alpha, Beta, and an error message (must be filtered out)
-    store.add_message(chat_id, {"id": "m-u", "role": "user", "senderName": "我", "content": "问题一", "timestamp": 1})
-    store.add_message(
-        chat_id,
-        {"id": "m-a", "role": "assistant", "agentId": "ag-lead", "senderName": "Alpha", "content": "[Alpha]: 方案A", "timestamp": 2},
-    )
-    store.add_message(
-        chat_id,
-        {"id": "m-b", "role": "assistant", "agentId": "ag-rev", "senderName": "Beta", "content": "建议B", "timestamp": 3},
-    )
-    store.add_message(
-        chat_id,
-        {"id": "m-err", "role": "assistant", "agentId": "ag-rev", "senderName": "Beta", "content": "报错噪音", "isError": True, "timestamp": 4},
-    )
-
-    recorded_calls: list[dict[str, Any]] = []
-    pipeline_events: list[dict[str, Any]] = []
-
-    async def _fake_adapter(**kwargs: Any) -> dict[str, Any]:
-        recorded_calls.append(
-            {
-                "agent_id": kwargs["agent"]["id"],
-                "messages": list(kwargs["messages"]),
-            }
-        )
-        if kwargs["agent"]["id"] == "ag-rev":
-            return {"text": "VERDICT: LGTM\n通过", "thought": "", "aborted": False, "touchedRelPaths": set()}
-        return {"text": "Alpha 确认回复", "thought": "", "aborted": False, "touchedRelPaths": set()}
-
-    def _on_ev(ch: str, pl: dict[str, Any]) -> None:
-        if ch == "chat:pipeline":
-            pipeline_events.append(pl)
-
-    orch = NativeTeamsOrchestrator(store, emit_event=_on_ev, adapter_invoker=_fake_adapter)
-
-    # Check context role alternation for Alpha: Alpha's own msg -> assistant (prefix stripped), Beta's -> user, error filtered
-    chat_obj = store.get_chat(chat_id)
-    assert chat_obj is not None
-    ctx_for_alpha = orch._build_conversation_context(chat_obj, current_agent=store.get_agent("ag-lead"))
-    assert all("报错噪音" not in m["content"] for m in ctx_for_alpha)
-    alpha_self_msgs = [m for m in ctx_for_alpha if m["role"] == "assistant"]
-    assert len(alpha_self_msgs) == 1
-    assert alpha_self_msgs[0]["content"] == "方案A"
-    assert any(m["role"] == "user" and "[队友 Beta]: 建议B" in m["content"] for m in ctx_for_alpha)
-    assert ctx_for_alpha[-1]["role"] == "user"
-
-    # Run extra_round_only and verify both members participate & pipeline emits "active" (never "running")
-    await orch.send_user_message(chat_id=chat_id, content="", extra_round_only=True, force_read_only_once=True)
-    for _ in range(50):
-        if not orch.is_busy(chat_id):
-            break
-        await asyncio.sleep(0.02)
-    assert [c["agent_id"] for c in recorded_calls] == ["ag-lead", "ag-rev"]
-    all_statuses = [st["status"] for ev in pipeline_events for st in ev.get("stages", [])]
-    assert "active" in all_statuses
-    assert "running" not in all_statuses
-
-
-@pytest.mark.asyncio
-async def test_local_cli_receives_full_transcript_and_agy_uses_real_flags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake_agy = tmp_path / "agy.exe"
-    fake_agy.write_bytes(b"MZ")
-    captured: dict[str, Any] = {}
-
-    async def _fake_subproc(cmd: list[str], **kwargs: Any) -> dict[str, Any]:
-        captured["cmd"] = list(cmd)
-        captured["prompt"] = kwargs.get("prompt", "")
-        return {"text": "ok", "thought": "", "aborted": False, "touchedRelPaths": set()}
-
-    monkeypatch.setattr("stayy.ecosystem.teams_adapters.resolve_agy_executable", lambda _x: str(fake_agy))
-    monkeypatch.setattr("stayy.ecosystem.teams_adapters._run_simple_cli_subprocess", _fake_subproc)
-
-    res = await invoke_agent_adapter(
-        agent={"id": "antigravity", "name": "Antigravity", "adapter": "antigravity_sdk", "model": "gemini-2.5-pro"},
-        messages=[
-            {"role": "user", "content": "历史第一句：上下文保留测试"},
-            {"role": "assistant", "content": "历史回复一句"},
-            {"role": "user", "content": "当前最新追问"},
-        ],
-        prompt="当前最新追问",
-        workspace_dir=str(tmp_path),
-        thinking_effort="high",
-        read_only=True,
-    )
-    assert res["text"] == "ok"
-    cmd = captured["cmd"]
-    assert "--print" in cmd
-    assert "--disable-slash-commands" in cmd
-    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "plan"
-    assert "--sandbox" in cmd
-    assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-2.5-pro"
-    assert "--effort" in cmd and cmd[cmd.index("--effort") + 1] == "high"
-    assert "chat" not in cmd and "--no-interactive" not in cmd and "-" not in cmd
-    # Full multi-turn transcript preserved instead of only last prompt
-    assert "历史第一句：上下文保留测试" in captured["prompt"]
-    assert "当前最新追问" in captured["prompt"]
-
-
-@pytest.mark.asyncio
-async def test_super_teams_dynamic_workspace_trust_streaming_delete_guard_and_abort_all(tmp_path: Path) -> None:
-    ws_a = tmp_path / "ws_a"
-    ws_b = tmp_path / "ws_b"
-    ws_evil = tmp_path / "ws_evil"
-    for d in (ws_a, ws_b, ws_evil):
-        d.mkdir()
-
-    active_holder = [str(ws_a)]
-    gate = asyncio.Event()
-
-    async def _slow_adapter(**kwargs: Any) -> dict[str, Any]:
-        cancel_ev = kwargs.get("cancel_event")
-        if cancel_ev is not None:
-            await cancel_ev.wait()
-            return {"text": "partial", "thought": "", "aborted": True, "touchedRelPaths": set()}
-        await gate.wait()
-        return {"text": "done", "thought": "", "aborted": False, "touchedRelPaths": set()}
-
-    svc = SuperTeamsNativeService(
-        project_dir=tmp_path,
-        embedded_data_dir=tmp_path / "st_data",
-        embedded_mode=True,
-        allow_agent_write_fn=lambda: False,
-        active_workspace_fn=lambda: active_holder[0],
-        adapter_invoker=_slow_adapter,
-    )
-    started = await svc.start_embedded_daemon()
-    assert started["ok"] is True
-    assert "last_error" in svc.health_summary()
-
-    # Switch active workspace from ws_a -> ws_b; historical ws_a stays trusted, ws_evil stays untrusted
-    active_holder[0] = str(ws_b)
-    ws_map, _ = svc._build_trusted_workspaces()
-    assert svc._is_chat_workspace_trusted({"workspaceDir": str(ws_a)}, ws_map) is True
-    assert svc._is_chat_workspace_trusted({"workspaceDir": str(ws_b)}, ws_map) is True
-    assert svc._is_chat_workspace_trusted({"workspaceDir": str(ws_evil)}, ws_map) is False
-
-    # Start an in-flight turn -> streaming message cannot be deleted -> abort_all_active_runs stops it cleanly
-    assert svc._store is not None
-    grp = svc._store.create_group(
-        name="在途测试群",
-        member_ids=["antigravity"],
-        group_mode="roundtable",
-        read_only=True,
-        workspace_dir=str(ws_a),
-    )
-    cid = grp["id"]
-    await svc.send_message(cid, "触发慢响应", force_read_only_once=True)
-    streaming_mid = ""
-    for _ in range(40):
-        ch = svc._store.get_chat(cid) or {}
-        for m in ch.get("messages") or []:
-            if m.get("streaming") is True:
-                streaming_mid = str(m["id"])
-                break
-        if streaming_mid:
-            break
-        await asyncio.sleep(0.02)
-    assert streaming_mid
-    del_res = await svc.delete_message(cid, streaming_mid)
-    assert del_res["ok"] is False
-    assert del_res["error_code"] == "message_streaming"
-
-    aborted_cnt = await svc.abort_all_active_runs()
-    assert aborted_cnt >= 1
-    assert svc._orchestrator is not None and not svc._orchestrator.is_busy(cid)
-    await svc.stop_embedded_daemon()
-
-
-# ---------------------------------------------------------------------------
-# 4. Native Space Cleaner: concurrent Win32 enum, MAX_PLAN_ENTRIES batching, .git immunity,
-#    real directory byte accounting & double-backslash/space path redaction
-# ---------------------------------------------------------------------------
-
-
-def test_space_cleaner_v31_optimizations_and_safety_fixes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 4a. Concurrent Win32 process enumeration never raises ctypes ArgumentError
     if sys.platform == "win32":
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(lambda _: _running_process_names_win32(), range(12)))
-            counts = list(pool.map(lambda _: cleaner_scanner.snapshot_running_processes_counts(), range(12)))
         assert all(isinstance(r, set) for r in results)
-        assert all(isinstance(c, dict) for c in counts)
-
-    # 4b. Redaction handles double-backslash escaped OSError paths & spaces in username
-    fake_home = Path(r"C:\Users\Alice Smith")
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    raw_err = r"PermissionError: [WinError 5] 'C:\\Users\\Alice Smith\\AppData\\Local\\Temp\\a.tmp'"
-    redacted = _redact_text_paths(raw_err)
-    assert "Alice Smith" not in redacted
-    assert r"C:\\Users" not in redacted
-
-    # 4c. _scan_gpt_codex skips workspace subdirectories containing `.git`
-    ws_root = tmp_path / "codex_ws"
-    git_repo = ws_root / "my_real_repo"
-    (git_repo / ".git").mkdir(parents=True)
-    (git_repo / "app.py").write_bytes(b"x" * 2048)
-    plain_tmp = ws_root / "scratch_cache"
-    plain_tmp.mkdir(parents=True)
-    (plain_tmp / "blob.bin").write_bytes(b"y" * 2048)
-    old_ts = time.time() - 86400 * 30
-    os.utime(git_repo, (old_ts, old_ts))
-    os.utime(plain_tmp, (old_ts, old_ts))
-    os.utime(git_repo / "app.py", (old_ts, old_ts))
-    os.utime(plain_tmp / "blob.bin", (old_ts, old_ts))
-
-    roots = resolve_cleaner_roots(
-        sandbox=CleanerSandboxRoots(
-            user_home=tmp_path,
-            roaming=tmp_path / "roaming",
-            local_app=tmp_path / "local",
-            downloads=tmp_path / "downloads",
-            system_drive=tmp_path,
-            windows_dir=tmp_path / "win",
-            program_data=tmp_path / "progdata",
-            extra_workspace_roots=(ws_root,),
-            workspace_min_size_mb=0,
-            running_processes_fn=lambda: {},
-            check_system_drives=False,
-        )
-    )
-    scanner = cleaner_scanner.NativeCleanerScanner(roots)
-    cands, _counters = scanner._scan_gpt_codex(False, None)
-    all_titles = " ".join(str(c.get("title") or "") + " " + str(c.get("path") or "") for c in cands)
-    assert "my_real_repo" not in all_titles
-
-    # 4d. MAX_PLAN_ENTRIES graceful batching (does not abort whole sweep to 0)
-    monkeypatch.setattr(cleaner_executor, "MAX_PLAN_ENTRIES", 3)
-    sweep_dir = tmp_path / "big_cache"
-    sweep_dir.mkdir()
-    for i in range(6):
-        f = sweep_dir / f"f{i}.tmp"
-        f.write_bytes(b"a" * 100)
-        os.utime(f, (old_ts, old_ts))
-    targets, acc_denied, io_errs = freeze_sweep_targets(
-        sweep_dir,
-        min_age_days=1,
-        roots=roots,
-        hard_protected=frozenset(),
-        recycle=False,
-    )
-    assert len(targets) == 3
-    assert acc_denied == 0 and io_errs == 0
-
-    # 4e. RecycleBatchDirectories accounts real recursive directory bytes (not 0 B)
-    batch_root = tmp_path / "batch_dirs"
-    sub_dir = batch_root / "old_session_dir"
-    (sub_dir / "nested").mkdir(parents=True)
-    (sub_dir / "nested" / "payload.bin").write_bytes(b"z" * 4096)
-    os.utime(sub_dir / "nested" / "payload.bin", (old_ts, old_ts))
-    os.utime(sub_dir / "nested", (old_ts, old_ts))
-    os.utime(sub_dir, (old_ts, old_ts))
-
-    ok_dir, real_bytes, file_cnt = _inspect_recycle_directory(
-        sub_dir,
-        hard_protected=frozenset(),
-        cutoff_ts=time.time() - 3600,
-    )
-    assert ok_dir is True
-    assert real_bytes == 4096
-    assert file_cnt == 1
-
-    def _fake_recycle(_path: Path, **_kwargs: Any) -> tuple[bool, str]:
-        return True, ""
-
-    roots_with_recycle = resolve_cleaner_roots(
-        sandbox=CleanerSandboxRoots(
-            user_home=tmp_path,
-            roaming=tmp_path / "roaming",
-            local_app=tmp_path / "local",
-            downloads=tmp_path / "downloads",
-            system_drive=tmp_path,
-            windows_dir=tmp_path / "win",
-            program_data=tmp_path / "progdata",
-            running_processes_fn=lambda: {},
-            recycle_fn=_fake_recycle,
-            check_system_drives=False,
-        )
-    )
-    rows, err_code = build_frozen_plan_rows(
-        "CustomSelection",
-        roots=roots_with_recycle,
-        custom_candidates=[
-            {
-                "id": "cand-batch-1",
-                "canSelect": True,
-                "actionType": "RecycleBatchDirectories",
-                "title": "Old Codex Dir",
-                "path": str(batch_root),
-                "_extraPaths": [str(sub_dir)],
-                "_minAgeDays": 1,
-            }
-        ],
-    )
-    assert err_code == ""
-    assert len(rows) == 1
-    assert rows[0].size_bytes == 4096
-    exec_res = execute_frozen_rows(
-        rows,
-        roots=roots_with_recycle,
-        abort_check_fn=lambda: "",
-        running_procs_fn=lambda: {},
-    )
-    assert exec_res["okCount"] == 1
-    assert exec_res["totalRecycledBytes"] == 4096
 
 
 # ---------------------------------------------------------------------------
-# 5. Graceful POST /admin/shutdown & revoke-all aborts in-flight Super Teams runs
+# 2. Graceful POST /admin/shutdown & global revoke-all
 # ---------------------------------------------------------------------------
 
 
@@ -523,7 +109,7 @@ def _free_port_local() -> int:
 
 
 @pytest.mark.asyncio
-async def test_admin_shutdown_and_revoke_all_abort_teams(tmp_path: Path) -> None:
+async def test_admin_shutdown_and_revoke_all(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("WEB_ACCESS_TOKEN=tok-admin-secret-v31\n", encoding="utf-8")
     rt_dir = tmp_path / ".runtime"
@@ -539,26 +125,6 @@ async def test_admin_shutdown_and_revoke_all_abort_teams(tmp_path: Path) -> None
         agy_workspace=ws_dir,
         agy_prewarm=False,
     )
-    aborted_called = {"count": 0}
-
-    class _FakeTeams:
-        _embedded_mode = True
-
-        def is_embedded_enabled(self) -> bool:
-            return False
-
-        def is_configured(self) -> bool:
-            return True
-
-        def health_summary(self) -> dict[str, Any]:
-            return {"configured": True, "online": True, "embedded": True, "busy_count": 0, "last_error": ""}
-
-        async def abort_all_active_runs(self) -> int:
-            aborted_called["count"] += 1
-            return 2
-
-        async def stop_embedded_daemon(self) -> None:
-            return None
 
     srv = WebPwaServer(
         cfg,
@@ -570,14 +136,11 @@ async def test_admin_shutdown_and_revoke_all_abort_teams(tmp_path: Path) -> None
         ide_store_dir=ide_dir,
         cli_store_dir=cli_dir,
         ecosystem_project_dir=tmp_path,
-        super_teams_service=_FakeTeams(),  # type: ignore[arg-type]
     )
     srv.ide_watch_interval = 3600.0
 
-    # Global revoke aborts all active Super Teams runs
     detail = await srv._revoke_all_tokens_detailed(actor_ip="127.0.0.1")
     assert detail["ok"] is True
-    assert aborted_called["count"] == 1
 
     # Real HTTP POST /admin/shutdown triggers graceful server exit
     stop_ev = asyncio.Event()

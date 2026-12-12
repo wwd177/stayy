@@ -74,8 +74,7 @@ $PyInstallerArgs = @(
     "--hidden-import", "stayy.terminal",
     "--collect-submodules", "stayy.server",
     "--collect-submodules", "stayy.agents",
-    "--collect-submodules", "stayy.beacon",
-    "--collect-submodules", "stayy.ecosystem"
+    "--collect-submodules", "stayy.beacon"
 )
 
 if (Test-Path (Join-Path $RepoRoot "assets")) {

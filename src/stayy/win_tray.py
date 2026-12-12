@@ -40,25 +40,16 @@ def build_tray_menu_items(
     *,
     running: bool,
     host_label: str = "Stayy",
-    ecosystem_summary: str = "",
 ) -> list[dict[str, Any]]:
     """Build deterministic tray menu metadata shared by UI and tests."""
     clean_host = str(host_label or "Stayy").strip() or "Stayy"
     state_txt = "运行中" if running else "已暂停"
-    items: list[dict[str, Any]] = [
+    return [
         {"id": CMD_SHOW_WINDOW, "kind": "item", "label": f"显示 {clean_host} 控制台"},
         {"id": 0, "kind": "status", "label": f"服务状态：{state_txt}", "enabled": False},
+        {"id": 0, "kind": "separator"},
+        {"id": CMD_EXIT_APP, "kind": "item", "label": "停止后台并退出 Stayy"},
     ]
-    clean_eco = str(ecosystem_summary or "").strip()
-    if clean_eco:
-        items.append({"id": 0, "kind": "status", "label": clean_eco[:72], "enabled": False})
-    items.extend(
-        [
-            {"id": 0, "kind": "separator"},
-            {"id": CMD_EXIT_APP, "kind": "item", "label": "停止后台并退出 Stayy"},
-        ]
-    )
-    return items
 
 
 class WindowsTrayController:
@@ -79,7 +70,6 @@ class WindowsTrayController:
         self._on_exit = on_exit
         self._icon_path = icon_path
         self._running = True
-        self._ecosystem_summary = ""
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -93,14 +83,10 @@ class WindowsTrayController:
     def set_service_running(self, running: bool) -> None:
         self._running = bool(running)
 
-    def set_ecosystem_summary(self, summary: str) -> None:
-        self._ecosystem_summary = str(summary or "").strip()[:72]
-
     def snapshot_menu(self) -> list[dict[str, Any]]:
         return build_tray_menu_items(
             running=self._running,
             host_label=self.host_label,
-            ecosystem_summary=self._ecosystem_summary,
         )
 
     def start(self) -> bool:

@@ -11,10 +11,6 @@ function closeOverlayById(overlayEl: HTMLElement): void {
   const id = overlayEl.id;
   if (id === 'deskModal') {
     actions.closeDesktopModal();
-  } else if (id === 'superTeamsModal') {
-    actions.closeSuperTeamsModal();
-  } else if (id === 'aiCleanerModal') {
-    actions.closeAiCleanerModal();
   } else if (id === 'voiceConsentModal') {
     overlayEl.classList.remove('show');
   } else if (id === 'canvasModal') {
@@ -34,8 +30,6 @@ export function initSheetSwipeGestures(): void {
     'wsPickerModal',
     'canvasModal',
     'deskModal',
-    'aiCleanerModal',
-    'superTeamsModal',
   ];
 
   sheetIds.forEach((oid) => {
@@ -88,12 +82,12 @@ export function initSheetSwipeGestures(): void {
         const target = ev.target as HTMLElement | null;
         if (!target) return;
         // Never interfere with desktop touch canvas, toolbars, code cards, diff viewers, or editable inputs
-        if (target.closest('#screenWrap, [data-no-drawer-pan], input, textarea, select, iframe, .diff-viewer, .task-log-box, .st-diff-pre')) {
+        if (target.closest('#screenWrap, [data-no-drawer-pan], input, textarea, select, iframe, .diff-viewer, .task-log-box')) {
           dragging = false;
           return;
         }
         const inHeaderOrHandle = Boolean(target.closest('.sheet-handle, .sheet-hdr'));
-        const scrollBody = target.closest('.insp-body, .st-msg-list, .st-subpanel, .st-drawer-body, .eco-plan-rows, .st-check-list') as HTMLElement | null;
+        const scrollBody = target.closest('.insp-body') as HTMLElement | null;
         const containerScroll = scrollBody ? scrollBody.scrollTop : sheet.scrollTop;
         if (!inHeaderOrHandle && containerScroll > 2) {
           dragging = false;

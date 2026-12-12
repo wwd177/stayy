@@ -103,16 +103,12 @@ describe('Stayy V3.3 new-page connection stability & reconnect preservation', ()
     });
     actions.closeDrawer = vi.fn();
     actions.setMainView = vi.fn();
-    actions.syncSuperTeamsSubscription = vi.fn();
     actions.closeConflictingMainSheets = vi.fn();
     actions.clearPendingNewConversation = clearPendingNewConversation;
-    actions.syncDrawerCleanerBadge = vi.fn();
     actions.renderDeskMonitorBar = vi.fn();
     actions.renderDeskWindowsBar = vi.fn();
     actions.revokeDeskBlobUrl = vi.fn();
     actions.refreshVoiceUi = vi.fn();
-    actions.closeAiCleanerModal = vi.fn();
-    actions.closeSuperTeamsModal = vi.fn();
     actions.renderConvList = vi.fn();
     actions.updateConvCounts = vi.fn();
     actions.renderWorkspaceChips = vi.fn();

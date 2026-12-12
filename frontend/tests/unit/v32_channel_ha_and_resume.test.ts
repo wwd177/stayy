@@ -149,13 +149,10 @@ describe('Stayy V3.2 dual-tunnel failover, STGZ ordering, ring-buffer resume & n
     actions.restoreSlotDraft = vi.fn();
     actions.renderHeroDeck = vi.fn();
     actions.resetRenderedHistoryState = vi.fn();
-    actions.syncDrawerCleanerBadge = vi.fn();
     actions.renderDeskMonitorBar = vi.fn();
     actions.renderDeskWindowsBar = vi.fn();
     actions.revokeDeskBlobUrl = vi.fn();
     actions.refreshVoiceUi = vi.fn();
-    actions.closeAiCleanerModal = vi.fn();
-    actions.closeSuperTeamsModal = vi.fn();
     actions.renderPendingAttachments = vi.fn();
     actions.refreshSendBtnVisual = vi.fn();
     actions.clearConversationLoading = vi.fn();

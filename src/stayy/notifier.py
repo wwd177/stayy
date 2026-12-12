@@ -23,8 +23,6 @@ SAFE_NOTIFY_TEMPLATES: dict[str, str] = {
     "approval": "电脑端有待查看的确认请求，请打开 Stayy 查看。",
     "turn_done": "电脑端 AI 任务已完成，请打开 Stayy 查看。",
     "task_done": "电脑端白名单任务已结束，请打开 Stayy 查看。",
-    "super_teams_done": "Super Teams 多智能体讨论已完成，请打开 Stayy 查看。",
-    "ai_cleaner_done": "AI 清理助手空间体检已完成，请打开 Stayy 查看。",
 }
 SAFE_NOTIFY_BODY = SAFE_NOTIFY_TEMPLATES["approval"]
 

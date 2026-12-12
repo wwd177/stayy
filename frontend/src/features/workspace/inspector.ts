@@ -475,7 +475,7 @@ export function renderDiffDetail(data: { path?: string; diff?: string }): void {
   const bar = document.createElement('div');
   bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap';
   bar.innerHTML =
-    '<button id="backFromDiff" class="pill-btn">← 返回</button><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="teamReviewDiffBtn" type="button" class="pill-btn">团队复核</button><button id="askReviewBtn" class="pill-btn is-primary">审阅整个文件改动</button></div>';
+    '<button id="backFromDiff" class="pill-btn">← 返回</button><div style="display:flex;gap:6px;flex-wrap:wrap"><button id="askReviewBtn" class="pill-btn is-primary">审阅整个文件改动</button></div>';
   body.appendChild(bar);
 
   const raw = String(data.diff || '');
@@ -535,16 +535,6 @@ export function renderDiffDetail(data: { path?: string; diff?: string }): void {
 
   const backBtn = $('backFromDiff');
   if (backBtn) backBtn.onclick = renderWsInspector;
-  const teamDiffBtn = $('teamReviewDiffBtn');
-  if (teamDiffBtn) {
-    teamDiffBtn.onclick = () => {
-      const snippet = raw.slice(0, 1800);
-      $('wsModal')?.classList.remove('show');
-      actions.openSuperTeamsWithDraft(
-        `请多智能体独立审查 \`${data.path || '变更文件'}\` 的代码 Diff 是否存在安全、并发或边界问题：\n\`\`\`diff\n${snippet}\n\`\`\``
-      );
-    };
-  }
   const reviewBtn = $('askReviewBtn');
   if (reviewBtn) {
     reviewBtn.onclick = () => {
