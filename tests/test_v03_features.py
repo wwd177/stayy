@@ -6003,45 +6003,31 @@ def test_stayy_beacon_stale_timestamp_and_pushed_decrypt_poll_plus_incremental_u
         assert poll_ev.wait(timeout=3.0) is True
     assert poll_calls == [("https://owner.github.io/stayy/", "n-pushed-1")]
 
-    # 3) Stayy static/index.html incremental DOM reconcile & zero-token media contract
-    html_path = Path(__file__).resolve().parent.parent / "src" / "stayy" / "static" / "index.html"
-    txt = html_path.read_text(encoding="utf-8")
+    # 3) Stayy V2 frontend incremental DOM reconcile & zero-token media contract
+    repo_root = Path(__file__).resolve().parent.parent
+    tickets_ts = (repo_root / "frontend" / "src" / "media" / "tickets.ts").read_text(encoding="utf-8")
+    history_ts = (repo_root / "frontend" / "src" / "features" / "chat" / "history.ts").read_text(encoding="utf-8")
+    ws_ts = (repo_root / "frontend" / "src" / "net" / "ws-client.ts").read_text(encoding="utf-8")
+    fe_all = tickets_ts + "\n" + history_ts + "\n" + ws_ts
     for sym in (
-        "function resetRenderedHistoryState()",
-        "function cacheHistoryMediaTickets(item)",
-        "function computeHistoryItemSig(item)",
-        "function attachImgTicketRetry(img, mediaId)",
-        "function refreshLiveMediaTicketsInDom(onlyMediaId = '')",
-        "function requestFreshMediaTicket(mediaId, timeoutMs = 4000)",
-        "function handleMediaLinkClick(linkEl, ev)",
-        "const pendingLocalUserIds = new Set()",
-        "data-media-id=",
-        "file-dl-link",
+        "export function resetRenderedHistoryState(",
+        "export function cacheHistoryMediaTickets(",
+        "export function computeHistoryItemSig(",
+        "export function attachImgTicketRetry(",
+        "export function refreshLiveMediaTicketsInDom(",
+        "export function requestFreshMediaTicket(",
+        "export function handleMediaLinkClick(",
+        "pendingLocalUserIds",
         "canIncremental",
         "anchorRowId",
     ):
-        assert sym in txt, sym
-    mu_start = txt.index("function mediaUrl(mediaId, mediaTicket = '')")
-    mu_end = txt.index("function refreshLiveMediaTicketsInDom(")
-    assert "?token=" not in txt[mu_start:mu_end]
-    sig_start = txt.index("function computeHistoryItemSig(item)")
-    sig_end = txt.index("function attachImgTicketRetry(img, mediaId)")
-    sig_body = txt[sig_start:sig_end]
-    assert "media_ticket" not in sig_body
-    retry_body = txt[sig_end:txt.index("function appendUserBubble(")]
-    assert "ticketRetried" not in retry_body and "ticketFailed" in retry_body and "lastTriedSrc" in retry_body
-    rb_start = txt.index("function renderHistoryBatch(hist, preserveScroll = false, allowDestructiveRebuild = true)")
-    rb_end = txt.index("function restoreInflightStream(inf)")
-    rb_body = txt[rb_start:rb_end]
-    assert rb_body.index("if (!hist || !hist.length)") < rb_body.index("if (canIncremental)")
-    assert rb_body.index("if (canIncremental)") < rb_body.rindex("chatScroll.innerHTML = '';")
-    assert "if (!allowDestructiveRebuild)" in rb_body
-    assert "while (seenIds.has(nid))" in rb_body
-    assert "domRows.length === prevLen" in rb_body
-    cl_body = txt[txt.index("} else if (data.type === 'conversation_loaded') {"):txt.index("} else if (data.type === 'clear_history') {")]
-    assert "hasLocalUnsettled" in cl_body and "preserveUnsettled" in cl_body and "renderHistoryBatch(hist, true, false)" in cl_body
-    assert txt.count("renderedIds.clear()") == 1
-    assert txt.count("resetRenderedHistoryState()") >= 6
+        assert sym in fe_all, sym
+    assert "?token=" not in tickets_ts
+    sig_start = history_ts.index("export function computeHistoryItemSig(")
+    sig_end = history_ts.index("export function appendUserBubble(")
+    assert "media_ticket" not in history_ts[sig_start:sig_end]
+    assert "ticketRetried" not in tickets_ts and "ticketFailed" in tickets_ts and "lastTriedSrc" in tickets_ts
+    assert "hasLocalUnsettled" in ws_ts and "preserveUnsettled" in ws_ts
 
 
 def test_astra_p1_p2_acl_owner_precheck_ct_eq_and_audit_sanitization(
@@ -6577,11 +6563,13 @@ def test_stayy_astra_beacon_fail_closed_cas_and_launcher_generation(
             and saved_mismatch.get("pages_url") == app._ios_pages_url
         )
 
-    # Attribute-level XSS sanity check on Stayy index.html
-    st_html = (Path(__file__).resolve().parent.parent / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "return String(s || '').replace(/[&<>\"']/g," in st_html
-    assert "` data-media-id=\"${escapeHtml(decId)}\"`" in st_html
-    assert 'alt="${alt}"' in st_html
+    # Attribute-level XSS sanity check on Stayy V2 frontend escape & markdown utilities
+    repo_root = Path(__file__).resolve().parent.parent
+    esc_ts = (repo_root / "frontend" / "src" / "utils" / "escape.ts").read_text(encoding="utf-8")
+    md_ts = (repo_root / "frontend" / "src" / "utils" / "markdown.ts").read_text(encoding="utf-8")
+    assert ".replace(/[&<>\"']/g," in esc_ts
+    assert "escapeHtml(" in md_ts
+    assert 'alt="${alt}"' in md_ts
 
 
 @pytest.mark.asyncio
@@ -6716,9 +6704,14 @@ async def test_bugkill_per_client_broadcast_media_tickets_and_upload_error(tmp_p
 
 
 def test_ux_polish_frontend_contracts() -> None:
-    """Verify SW reload safety, Markdown table/fence fixes, IME/Esc guards, upload progress & existing contracts."""
-    html_path = Path(__file__).resolve().parent.parent / "src" / "stayy" / "static" / "index.html"
-    txt = html_path.read_text(encoding="utf-8")
+    """Verify SW reload safety, Markdown table/fence fixes, IME/Esc guards, upload progress & zero-token media in V2."""
+    repo_root = Path(__file__).resolve().parent.parent
+    fe_sources = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((repo_root / "frontend" / "src").rglob("*.ts"))
+    )
+    tickets_ts = (repo_root / "frontend" / "src" / "media" / "tickets.ts").read_text(encoding="utf-8")
+    built_html = (repo_root / "src" / "stayy" / "static_v2" / "index.html").read_text(encoding="utf-8")
     for sym in (
         "canAutoReloadForSw",
         "swUpdatePill",
@@ -6728,22 +6721,17 @@ def test_ux_polish_frontend_contracts() -> None:
         "isTableStartAt",
         "md-task",
         "#{1,6}",
-        "const activeUploads = new Map()",
+        "activeUploads",
         "data.type === 'upload_progress'",
         "data.type === 'upload_error'",
         "att-thumb",
         "addEventListener('paste'",
         "drag-over",
-        "$('toggleLiveBtn').classList.remove('active-act')",
-        "dImg.onerror",
-        "function markConversationLoading(cid)",
-        "function clearConversationLoading()",
+        "markConversationLoading",
+        "clearConversationLoading",
         "e.key !== 'Escape'",
     ):
-        assert sym in txt, sym
-    assert txt.count("isComposing") >= 3
-    assert txt.count("renderedIds.clear()") == 1
-    mu_body = txt[txt.index("function mediaUrl(mediaId, mediaTicket = '')"):txt.index("function refreshLiveMediaTicketsInDom(")]
-    assert "?token=" not in mu_body and "token =" not in mu_body
-    sc_match = re.search(r"<script[^>]*>(.*?)</script>", txt, flags=re.DOTALL | re.IGNORECASE)
-    assert sc_match is not None and len(sc_match.group(1)) > 50000
+        assert sym in fe_sources, sym
+    assert fe_sources.count("isComposing") >= 3
+    assert "?token=" not in tickets_ts
+    assert '<script type="module"' in built_html

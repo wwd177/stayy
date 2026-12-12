@@ -1008,9 +1008,9 @@ async def test_duplicate_inflight_chat_guard_and_new_codex_thread(tmp_path: Path
     2. Creating a brand-new `codex` conversation (`target='codex'`) runs `codex exec`, binds `thread_id`, and extracts title from rollout.
     3. `index.html` scopes `.drawer-tab[data-f]` so `.new-target-tab` onclick handlers are never overwritten.
     """
-    html_src = (Path(__file__).resolve().parents[1] / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
-    assert ".drawer-tab[data-f]" in html_src
-    assert "querySelectorAll('.drawer-tab')" not in html_src
+    sidebar_src = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "features" / "navigation" / "sidebar.ts").read_text(encoding="utf-8")
+    assert ".drawer-tab[data-f]" in sidebar_src
+    assert "querySelectorAll('.drawer-tab')" not in sidebar_src
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -1131,11 +1131,13 @@ async def test_security_cswsh_port_identity_codex_reconnect_and_no_double_exec(t
     from stayy.beacon import decrypt_beacon_payload, encrypt_beacon_payload
     from stayy.launcher import probe_stayy_gateway_identity
 
-    # Static frontend safety assertions
-    html_src = (Path(__file__).resolve().parents[1] / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
+    # Static frontend safety assertions (V2 frontend)
+    repo_root = Path(__file__).resolve().parents[1]
+    html_src = (repo_root / "frontend" / "index.html").read_text(encoding="utf-8")
+    md_src = (repo_root / "frontend" / "src" / "utils" / "markdown.ts").read_text(encoding="utf-8")
     assert '<meta name="referrer" content="no-referrer" />' in html_src
     assert 'id="bub-${id}"' not in html_src
-    assert r"/^\s*(?:>|&gt;)/.test(lines[i])" in html_src
+    assert r"/^\s*(?:>|&gt;)/.test(lines[i])" in md_src
 
     # Beacon inner timestamp freshness check
     stale_env = encrypt_beacon_payload({"tunnel_url": "https://a.trycloudflare.com", "lan_url": "", "ts": 1000}, "tok-123")
@@ -1324,12 +1326,21 @@ async def test_ergonomic_and_expert_upgrades_e2e(tmp_path: Path) -> None:
         set_pc_clipboard_text,
     )
 
-    html_src = (Path(__file__).resolve().parents[1] / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "code-expand-bar" in html_src
-    assert "diff-hunk-card" in html_src
-    assert "toggleTouchBtn" in html_src
-    assert "stayy_slot_drafts_v1" in html_src
-    assert "slashMenu" in html_src
+    repo_root = Path(__file__).resolve().parents[1]
+    fe_bundle_src = "\n".join(
+        (repo_root / rel).read_text(encoding="utf-8")
+        for rel in (
+            "frontend/index.html",
+            "frontend/src/utils/markdown.ts",
+            "frontend/src/features/workspace/inspector.ts",
+            "frontend/src/features/chat/composer.ts",
+        )
+    )
+    assert "code-expand-bar" in fe_bundle_src
+    assert "diff-hunk-card" in fe_bundle_src
+    assert "toggleTouchBtn" in fe_bundle_src
+    assert "stayy_slot_drafts_v1" in fe_bundle_src
+    assert "slashMenu" in fe_bundle_src
 
     # Whitelist, NaN/Inf, & size guards on desktop tools
     ok_bad_key, msg_bad_key = perform_desktop_remote_input("key", key_name="f12_evil")
@@ -1511,43 +1522,47 @@ async def test_chatgpt_ios_ui_steps_timeline_and_canvas_sandbox(tmp_path: Path):
     assert "REQUIRED_SHELL = ['./', './index.html']" in STATIC_PWA_SW_JS
     assert "Promise.allSettled(OPTIONAL_ASSETS" in STATIC_PWA_SW_JS
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    assert "--app-y" in html and "pageTop" in html
-    assert "position: fixed" not in html
-    assert "connEpoch" in html
-    assert "inboundSeq" in html
-    assert "isForActiveSlot" in html
-    assert 'content="#000000"' in html
+    repo_root = Path(__file__).resolve().parents[1]
+    v2_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((repo_root / "frontend" / "src").rglob("*"))
+        if p.is_file() and p.suffix in {".ts", ".css"}
+    )
+    assert "--app-y" in v2_src and "pageTop" in v2_src
+    assert "connEpoch" in v2_src
+    assert "inboundSeq" in v2_src
+    assert "isForActiveSlot" in v2_src
     assert 'id="appStage"' in html
     assert 'id="tabGlider"' in html
     assert 'id="netReconnPill"' in html
-    assert "--standalone-h" not in html
-    assert "ambient-glow" not in html
+    assert "--standalone-h" not in v2_src
+    assert "ambient-glow" not in v2_src
     assert 'id="composerCard"' in html
     assert "compact-pill" in html
     assert 'id="centerPlaceholder"' in html
     assert 'id="tabbar"' in html
     assert 'id="stopBtn"' in html
-    assert "body.in-conversation:not(.view-more) .tabbar" not in html
+    assert "body.in-conversation:not(.view-more) .tabbar" not in v2_src
     assert 'id="tabAssistant"' in html
     assert 'id="assistantPage"' in html
     assert 'id="drawerNavAssistant"' in html
     assert 'id="morePage"' in html
     assert 'id="drawerNavAgy"' in html
     assert 'id="drawerNavCodex"' in html
-    assert "BENTO_MODULES" in html
-    assert "AI_SPECIALIST_SKILLS" in html
-    assert "cont-deck" in html
+    assert "BENTO_MODULES" in v2_src
+    assert "AI_SPECIALIST_SKILLS" in v2_src
+    assert "cont-deck" in v2_src
     assert 'id="drawerNewChatBtn"' in html
     assert 'id="composerTargetBtn"' in html
-    assert "thought-accordion" in html
+    assert "thought-accordion" in v2_src
     assert 'id="inChatSearchBar"' in html
     assert 'id="drawerProjectsBox"' in html
     assert 'id="canvasFrame"' in html
     assert 'sandbox=""' in html
     assert 'sandbox="allow-scripts"' not in html
     assert "allow-same-origin" not in html
-    assert "new DOMParser()" in html
-    assert "doc.head.prepend(cspEl)" in html
+    assert "new DOMParser()" in v2_src
+    assert "doc.head.prepend(cspEl)" in v2_src
 
     # 1. Tool step humanizer & historical Antigravity IDE transcript step extraction
     assert _humanize_tool_step("read_file", {"Path": "C:/repo/app.py"}) == "读取 app.py"

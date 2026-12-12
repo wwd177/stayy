@@ -551,16 +551,23 @@ def build_static_pwa_bundle(
         resolved_static = Path(static_dir)
     else:
         static_candidates = [
-            project_dir / "src" / "stayy" / "static",
-            project_dir / "stayy" / "static",
+            project_dir / "src" / "stayy" / "static_v2",
+            project_dir / "stayy" / "static_v2",
         ]
         if frozen_meipass is not None:
             static_candidates.extend(
                 [
-                    frozen_meipass / "stayy" / "static",
-                    frozen_meipass / "src" / "stayy" / "static",
+                    frozen_meipass / "stayy" / "static_v2",
+                    frozen_meipass / "src" / "stayy" / "static_v2",
                 ]
             )
+        # Keep legacy path as trailing fallback for isolated tmp_path unit fixtures
+        static_candidates.extend(
+            [
+                project_dir / "src" / "stayy" / "static",
+                project_dir / "stayy" / "static",
+            ]
+        )
         resolved_static = next(
             (cand for cand in static_candidates if (cand / "index.html").is_file()),
             static_candidates[0],

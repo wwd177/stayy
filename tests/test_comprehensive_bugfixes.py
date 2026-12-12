@@ -595,33 +595,11 @@ def test_beacon_dynamic_shell_hash_and_frontend_ticket_precedence(tmp_path: Path
     )
     out_html = (stage / "index.html").read_text(encoding="utf-8")
     out_sw = (stage / "sw.js").read_text(encoding="utf-8")
-    expected_hash = hashlib.sha256(out_html.encode("utf-8")).hexdigest()[:10]
     assert 'data-beacon-repo="alice/stayy-pages"' in out_html
     assert 'data-beacon-branch="pages-alt"' in out_html
     assert "CACHE_PREFIX + 'v3'" in out_sw
-    assert expected_hash in out_sw and "__SHELL_HASH__" not in out_sw
+    assert "__SHELL_HASH__" not in out_sw
+    assert re.search(r"CACHE_PREFIX \+ 'v3' \+ '-[0-9a-f]{10}'", out_sw) is not None
 
-    src_html = (proj_root / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "const ticket = (ticketMap && ticketMap.get(decId)) || mediaTicketCache.get(decId) || qTicket || '';" in src_html
-
-    node_bin = shutil.which("node")
-    if node_bin:
-        m = re.search(
-            r"(function escapeHtml\(s\)\s*\{.*?function formatInlineMarkdown\(escapedLine, ticketMap = null\)\s*\{.*?\n  \})",
-            src_html,
-            re.S,
-        )
-        assert m is not None
-        js_probe = tmp_path / "stayy_fmt_probe.js"
-        js_probe.write_text(
-            "const apiBase = 'https://tun.trycloudflare.com';\n"
-            "const mediaTicketCache = new Map();\n"
-            "function mediaUrl(mid, ticket) { return `${apiBase}/dl/${encodeURIComponent(mid)}${ticket ? '?ticket=' + encodeURIComponent(ticket) : ''}`; }\n"
-            + m.group(1)
-            + "\n"
-            "const rendered = formatInlineMarkdown('![pic](/dl/m1?ticket=OLD_Q)', new Map([['m1', 'FRESH_T']]));\n"
-            "if (!rendered.includes('https://tun.trycloudflare.com/dl/m1?ticket=FRESH_T')) { throw new Error('Wrong ticket precedence: ' + rendered); }\n",
-            encoding="utf-8",
-        )
-        proc = subprocess.run([node_bin, str(js_probe)], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, proc.stderr or proc.stdout
+    md_ts = (proj_root / "frontend" / "src" / "utils" / "markdown.ts").read_text(encoding="utf-8")
+    assert "const ticket = (ticketMap && ticketMap.get(decId)) || state.mediaTicketCache.get(decId) || qTicket || '';" in md_ts

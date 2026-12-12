@@ -24,8 +24,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="无桌面模式（Linux/SSH/无头主机：强制禁用桌面画面与剪贴板控制）",
     )
     ui_grp = parser.add_mutually_exclusive_group()
-    ui_grp.add_argument("--v2-ui", action="store_true", help="强制启用 Vite V2 前端产物")
-    ui_grp.add_argument("--legacy-ui", action="store_true", help="强制回退至内置稳定版单页前端")
+    ui_grp.add_argument("--v2-ui", action="store_true", help="（兼容选项）默认已使用现代模块化 Vite 前端")
+    ui_grp.add_argument("--legacy-ui", action="store_true", help="（已退役兼容选项）v1.0.0 起旧单页前端已退役，将忽略并继续使用默认前端")
     return parser.parse_args(argv)
 
 
@@ -41,7 +41,10 @@ def _apply_cli_overrides(config: BridgeConfig, args: argparse.Namespace) -> Brid
     if bool(getattr(args, "v2_ui", False)):
         updates["stayy_frontend_v2"] = True
     elif bool(getattr(args, "legacy_ui", False)):
-        updates["stayy_frontend_v2"] = False
+        logging.getLogger("stayy").warning(
+            "--legacy-ui 已在 v1.0.0 退役，Stayy 将继续提供默认现代 Vite 前端 (src/stayy/static_v2)。"
+        )
+        updates["stayy_frontend_v2"] = True
     return dataclasses.replace(config, **updates) if updates else config
 
 

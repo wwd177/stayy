@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  LEGACY_STATIC_DIR,
   startPagesMockServer,
   startStayyTestServer,
   V2_STATIC_DIR,
@@ -124,10 +123,16 @@ test.describe('GitHub Pages /stayy/ subpath, Vite assets, and SW lifecycle E2E',
   }) => {
     await abortRemoteGithubLookups(page);
 
-    // Phase 1: Start on v1 bundle (legacy single-file shell) and verify offline reload succeeds
+    // Phase 1: Start on previous Vite shell build and verify offline reload succeeds
+    const prevStaticSrc = path.join(tmpRoot, 'static_v2_prev');
+    await fs.cp(V2_STATIC_DIR, prevStaticSrc, { recursive: true });
+    const prevHtmlPath = path.join(prevStaticSrc, 'index.html');
+    const prevHtml = await fs.readFile(prevHtmlPath, 'utf-8');
+    await fs.writeFile(prevHtmlPath, `${prevHtml}\n<!-- stayy-sw-prev-release -->\n`, 'utf-8');
+
     const v1Stage = path.join(tmpRoot, 'stage_v1');
     const v2Stage = path.join(tmpRoot, 'stage_v2');
-    await stayy.buildPagesBundle({ staticDir: LEGACY_STATIC_DIR, stageDir: v1Stage });
+    await stayy.buildPagesBundle({ staticDir: prevStaticSrc, stageDir: v1Stage });
     await stayy.buildPagesBundle({ staticDir: V2_STATIC_DIR, stageDir: v2Stage });
     pages.setStageDir(v1Stage);
 

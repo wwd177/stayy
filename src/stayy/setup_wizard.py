@@ -727,29 +727,22 @@ def run_doctor(
         }
     )
 
-    v2_flag = bool(parsed_cfg.stayy_frontend_v2) if parsed_cfg else (
-        str(env_vals.get("STAYY_FRONTEND_V2") or "").strip().lower() in {"1", "true", "yes", "on"}
-    )
     v2_dist_ready = (
         (project_dir / "src" / "stayy" / "static_v2" / "index.html").is_file()
         or (project_dir / "frontend" / "dist" / "index.html").is_file()
     )
-    frontend_ui_channel = "v2" if (v2_flag and v2_dist_ready) else "legacy"
+    frontend_ui_channel = "v2"
     checks.append(
         {
             "name": "frontend_ui",
             "ok": True,
             "channel": frontend_ui_channel,
-            "v2_requested": v2_flag,
+            "v2_requested": True,
             "v2_dist_ready": v2_dist_ready,
             "detail": (
-                "前端通道: V2 (src/stayy/static_v2)"
-                if frontend_ui_channel == "v2"
-                else (
-                    "前端通道: 内置稳定单页版（STAYY_FRONTEND_V2=true 但未构建 static_v2，已安全回退）"
-                    if v2_flag
-                    else "前端通道: 内置稳定单页版 (STAYY_FRONTEND_V2=false)"
-                )
+                "前端产物就绪: Vite SPA (src/stayy/static_v2)"
+                if v2_dist_ready
+                else "未检测到前端产物 src/stayy/static_v2（请执行 cd frontend && npm run build）"
             ),
         }
     )

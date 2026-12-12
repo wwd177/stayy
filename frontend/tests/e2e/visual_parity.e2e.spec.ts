@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { LEGACY_STATIC_DIR, startStayyTestServer, V2_STATIC_DIR, type StayyTestServer } from './helpers/server';
+import { startStayyTestServer, V2_STATIC_DIR, type StayyTestServer } from './helpers/server';
 
 const VISUAL_OUT_DIR = process.env.STAYY_VISUAL_OUT_DIR || path.join(os.tmpdir(), 'stayy-e2e-visual-parity');
 
@@ -94,47 +94,35 @@ async function captureSuiteForVariant(
   await page.locator('#closeDeskBtn').click();
 }
 
-test.describe('Legacy vs V2 Visual Parity Capture & Layout Invariants', () => {
-  let legacySrv: StayyTestServer;
+test.describe('V2 Visual Capture & Layout Invariants', () => {
   let v2Srv: StayyTestServer;
 
   test.beforeAll(async () => {
     await fs.mkdir(VISUAL_OUT_DIR, { recursive: true });
-    legacySrv = await startStayyTestServer({ staticDir: LEGACY_STATIC_DIR });
     v2Srv = await startStayyTestServer({ staticDir: V2_STATIC_DIR });
   });
 
   test.afterAll(async () => {
-    await Promise.all([legacySrv?.stop(), v2Srv?.stop()]);
+    await v2Srv?.stop();
   });
 
-  test('captures mobile (390x844) parity views for legacy and v2', async ({ browser }) => {
-    for (const [variant, srv] of [
-      ['legacy', legacySrv],
-      ['v2', v2Srv],
-    ] as const) {
-      const ctx = await browser.newContext();
-      try {
-        const page = await ctx.newPage();
-        await captureSuiteForVariant(page, srv, variant, 'mobile', { width: 390, height: 844 });
-      } finally {
-        await ctx.close();
-      }
+  test('captures mobile (390x844) layout views for v2', async ({ browser }) => {
+    const ctx = await browser.newContext();
+    try {
+      const page = await ctx.newPage();
+      await captureSuiteForVariant(page, v2Srv, 'v2', 'mobile', { width: 390, height: 844 });
+    } finally {
+      await ctx.close();
     }
   });
 
-  test('captures desktop (1280x800) parity views for legacy and v2', async ({ browser }) => {
-    for (const [variant, srv] of [
-      ['legacy', legacySrv],
-      ['v2', v2Srv],
-    ] as const) {
-      const ctx = await browser.newContext();
-      try {
-        const page = await ctx.newPage();
-        await captureSuiteForVariant(page, srv, variant, 'desktop', { width: 1280, height: 800 });
-      } finally {
-        await ctx.close();
-      }
+  test('captures desktop (1280x800) layout views for v2', async ({ browser }) => {
+    const ctx = await browser.newContext();
+    try {
+      const page = await ctx.newPage();
+      await captureSuiteForVariant(page, v2Srv, 'v2', 'desktop', { width: 1280, height: 800 });
+    } finally {
+      await ctx.close();
     }
   });
 });

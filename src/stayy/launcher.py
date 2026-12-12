@@ -495,7 +495,7 @@ class LauncherSettings:
     cloudflare_tunnel_token: str = ""
     tailscale_https_url: str = ""
     host_label: str = ""
-    stayy_frontend_v2: bool = False
+    stayy_frontend_v2: bool = True
     web_pwa_host: str = "0.0.0.0"
 
 
@@ -526,7 +526,7 @@ def load_settings() -> LauncherSettings:
     cloudflare_tunnel_token = str(env_data.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
     tailscale_https_url = str(env_data.get("TAILSCALE_HTTPS_URL") or "").strip().rstrip("/")
     host_label = str(env_data.get("HOST_LABEL") or "").strip()
-    stayy_frontend_v2 = _bool_env(env_data.get("STAYY_FRONTEND_V2"), False)
+    stayy_frontend_v2 = _bool_env(env_data.get("STAYY_FRONTEND_V2"), True)
 
     return LauncherSettings(
         active_model=active_model,
@@ -2279,31 +2279,21 @@ class LauncherApp:
         return True
 
     def _resolve_beacon_static_dir(self) -> Path | None:
-        """若启用 STAYY_FRONTEND_V2 且 static_v2 构建产物就绪，则返回供信标同步的 V2 目录；冻结态回退 _MEIPASS 静态目录。"""
+        """返回供 GitHub Pages 信标同步的现代 Vite 前端构建目录 (static_v2)，兼容开发态与冻结态。"""
         is_frozen = bool(getattr(sys, "frozen", False))
         meipass_raw = getattr(sys, "_MEIPASS", None)
         bundle_root = Path(meipass_raw) if meipass_raw else BUNDLE_DIR
-        if bool(getattr(self.settings, "stayy_frontend_v2", False)):
-            candidates = [Path(self.settings.project_dir) / "src" / "stayy" / "static_v2"]
-            if is_frozen:
-                candidates.extend(
-                    [
-                        bundle_root / "stayy" / "static_v2",
-                        bundle_root / "src" / "stayy" / "static_v2",
-                    ]
-                )
-            for cand in candidates:
-                if (cand / "index.html").is_file():
-                    return cand
+        candidates = [Path(self.settings.project_dir) / "src" / "stayy" / "static_v2"]
         if is_frozen:
-            v1_candidates = [
-                Path(self.settings.project_dir) / "src" / "stayy" / "static",
-                bundle_root / "stayy" / "static",
-                bundle_root / "src" / "stayy" / "static",
-            ]
-            for cand in v1_candidates:
-                if (cand / "index.html").is_file():
-                    return cand
+            candidates.extend(
+                [
+                    bundle_root / "stayy" / "static_v2",
+                    bundle_root / "src" / "stayy" / "static_v2",
+                ]
+            )
+        for cand in candidates:
+            if (cand / "index.html").is_file():
+                return cand
         return None
 
     def _enable_permanent_app_worker(

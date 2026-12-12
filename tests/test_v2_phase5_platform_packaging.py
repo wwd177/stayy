@@ -144,7 +144,7 @@ async def test_frontend_v2_canary_toggle_and_missing_dist_fallback(
     )
     (v2_dir / "assets" / "app-abc12345.js").write_text("console.log('V2_ASSET_OK');", encoding="utf-8")
 
-    # 1) Default BridgeConfig has stayy_frontend_v2=False -> serves legacy src/stayy/static/index.html
+    # 1) Default BridgeConfig has stayy_frontend_v2=True -> serves Vite static_v2 bundle by default
     cfg_default = BridgeConfig(
         agy_executable=sys.executable,
         agy_workspace=ws_dir,
@@ -153,52 +153,13 @@ async def test_frontend_v2_canary_toggle_and_missing_dist_fallback(
         web_pwa_port=_free_port(),
         web_access_token="phase5-ui-secret",
     )
-    assert cfg_default.stayy_frontend_v2 is False
+    assert cfg_default.stayy_frontend_v2 is True
     monkeypatch.setattr("stayy.web_pwa.FRONTEND_V2_DIST_DIR", v2_dir)
 
-    srv_legacy = WebPwaServer(
+    srv_v2 = WebPwaServer(
         cfg_default,
         SessionManager(cfg_default),
         cfg_default.web_access_token,
-        env_path=tmp_path / ".env.leg",
-        runtime_dir=tmp_path / ".rt_leg",
-        admin_secret="adm-leg",
-        ide_store_dir=tmp_path / "ide_leg",
-        cli_store_dir=tmp_path / "cli_leg",
-    )
-    stop_leg = asyncio.Event()
-    task_leg = asyncio.create_task(srv_legacy.run(stop_leg))
-    try:
-        while srv_legacy.admin_port == 0:
-            await asyncio.sleep(0.03)
-        html_leg = await asyncio.to_thread(
-            lambda: urllib.request.urlopen(
-                f"http://127.0.0.1:{cfg_default.web_pwa_port}/", timeout=3.0
-            )
-            .read()
-            .decode("utf-8")
-        )
-        assert "STAYY_V2_CANARY_MARKER" not in html_leg
-        assert "Stayy" in html_leg
-    finally:
-        stop_leg.set()
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait_for(task_leg, timeout=4.0)
-
-    # 2) STAYY_FRONTEND_V2=true with valid dist serves V2 index + assets
-    cfg_v2 = BridgeConfig(
-        agy_executable=sys.executable,
-        agy_workspace=ws_dir,
-        web_pwa_enabled=True,
-        web_pwa_host="127.0.0.1",
-        web_pwa_port=_free_port(),
-        web_access_token="phase5-ui-secret",
-        stayy_frontend_v2=True,
-    )
-    srv_v2 = WebPwaServer(
-        cfg_v2,
-        SessionManager(cfg_v2),
-        cfg_v2.web_access_token,
         env_path=tmp_path / ".env.v2",
         runtime_dir=tmp_path / ".rt_v2",
         admin_secret="adm-v2",
@@ -212,7 +173,7 @@ async def test_frontend_v2_canary_toggle_and_missing_dist_fallback(
             await asyncio.sleep(0.03)
         html_v2 = await asyncio.to_thread(
             lambda: urllib.request.urlopen(
-                f"http://127.0.0.1:{cfg_v2.web_pwa_port}/", timeout=3.0
+                f"http://127.0.0.1:{cfg_default.web_pwa_port}/", timeout=3.0
             )
             .read()
             .decode("utf-8")
@@ -220,7 +181,7 @@ async def test_frontend_v2_canary_toggle_and_missing_dist_fallback(
         assert "STAYY_V2_CANARY_MARKER" in html_v2
         js_v2 = await asyncio.to_thread(
             lambda: urllib.request.urlopen(
-                f"http://127.0.0.1:{cfg_v2.web_pwa_port}/assets/app-abc12345.js", timeout=3.0
+                f"http://127.0.0.1:{cfg_default.web_pwa_port}/assets/app-abc12345.js", timeout=3.0
             )
             .read()
             .decode("utf-8")
@@ -231,10 +192,10 @@ async def test_frontend_v2_canary_toggle_and_missing_dist_fallback(
         with suppress(asyncio.CancelledError):
             await asyncio.wait_for(task_v2, timeout=4.0)
 
-    # 3) STAYY_FRONTEND_V2=true with missing dist falls back gracefully to legacy without 500
+    # 2) Missing custom FRONTEND_V2_DIST_DIR falls back cleanly to STATIC_DIR (static_v2) without 500
     missing_dir = tmp_path / "nonexistent_dist"
     monkeypatch.setattr("stayy.web_pwa.FRONTEND_V2_DIST_DIR", missing_dir)
-    assert srv_v2._resolve_static_dir().name == "static"
+    assert srv_v2._resolve_static_dir().name == "static_v2"
 
 
 def test_main_cli_flags_headless_and_run_doctor_fields(
@@ -254,9 +215,10 @@ def test_main_cli_flags_headless_and_run_doctor_fields(
     assert overridden.stayy_frontend_v2 is True
     assert overridden.web_pwa_port == 9123
 
+    # Deprecated --legacy-ui flag is accepted gracefully without crashing and keeps V2 active
     args_leg = _parse_args(["--legacy-ui"])
     leg_cfg = _apply_cli_overrides(overridden, args_leg)
-    assert leg_cfg.stayy_frontend_v2 is False
+    assert leg_cfg.stayy_frontend_v2 is True
 
     # Headless preflight must allow startup even without local IDE binaries
     monkeypatch.setattr(
@@ -354,15 +316,15 @@ def test_launcher_beacon_static_dir_respects_frontend_v2_toggle(tmp_path) -> Non
 
     app = LauncherApp.__new__(LauncherApp)
 
-    # 1. STAYY_FRONTEND_V2=false 时回退 None（使用默认 V1 目录）
-    app.settings = _make_settings(proj, False)
-    assert app._resolve_beacon_static_dir() is None
-
-    # 2. STAYY_FRONTEND_V2=true 且 static_v2/index.html 就绪时返回 V2 目录
+    # 1. static_v2/index.html 就绪时始终返回 V2 目录
     app.settings = _make_settings(proj, True)
     assert app._resolve_beacon_static_dir() == v2_dir
 
-    # 3. STAYY_FRONTEND_V2=true 但缺少 static_v2/index.html 时安全回退 None
+    # 2. 即使旧配置留有 stayy_frontend_v2=False，只要 static_v2 就绪也始终返回 V2 目录
+    app.settings = _make_settings(proj, False)
+    assert app._resolve_beacon_static_dir() == v2_dir
+
+    # 3. 缺少 static_v2/index.html 时安全回退 None
     (v2_dir / "index.html").unlink()
     assert app._resolve_beacon_static_dir() is None
 

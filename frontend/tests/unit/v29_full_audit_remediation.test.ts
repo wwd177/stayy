@@ -81,7 +81,7 @@ describe('Stayy V2.9 Full Audit Frontend Remediation', () => {
     expect(texts.some((t) => t.includes('older B'))).toBe(true);
   });
 
-  it('FE-P0-02, FE-P1-10, FE-P0-01, FE-P0-03: CSS overflow, sheet scroll, zoom-hud guard, and V1 security invariants', () => {
+  it('FE-P0-02, FE-P1-10, FE-P0-01, FE-P0-03: CSS overflow, sheet scroll, zoom-hud guard, and V2 security invariants', () => {
     const stylesDir = path.resolve(__dirname, '../../src/styles');
     const navCss = fs.readFileSync(path.join(stylesDir, 'navigation.css'), 'utf8');
     const modalsCss = fs.readFileSync(path.join(stylesDir, 'modals.css'), 'utf8');
@@ -93,11 +93,9 @@ describe('Stayy V2.9 Full Audit Frontend Remediation', () => {
     const desktopTs = fs.readFileSync(path.resolve(__dirname, '../../src/features/remote/desktop.ts'), 'utf8');
     expect(desktopTs).toContain("closest('.desk-zoom-hud')");
 
-    const v1Html = fs.readFileSync(path.resolve(__dirname, '../../../src/stayy/static/index.html'), 'utf8');
-    expect(v1Html).toContain('http-equiv="Content-Security-Policy"');
-    expect(v1Html).toContain('sandbox=""');
-    expect(v1Html).not.toContain('sandbox="allow-scripts"');
-    expect(v1Html).toContain("closest('.desk-zoom-hud')");
-    expect(v1Html).toContain('ext-img-gate');
+    const v2Html = fs.readFileSync(path.resolve(__dirname, '../../index.html'), 'utf8');
+    expect(v2Html).toContain('http-equiv="Content-Security-Policy"');
+    const markdownTs = fs.readFileSync(path.resolve(__dirname, '../../src/utils/markdown.ts'), 'utf8');
+    expect(markdownTs).toContain('ext-img-gate');
   });
 });

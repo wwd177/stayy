@@ -51,7 +51,7 @@ if (-not $SkipFrontendBuild) {
                 Pop-Location
             }
         } else {
-            Write-Warning "[Stayy] 未检测到 npm.cmd，已跳过 V2 前端构建（将继续使用内置稳定版静态前端）。"
+            Write-Warning "[Stayy] 未检测到 npm.cmd，已跳过前端重新构建（将使用仓库内预构建的 src/stayy/static_v2）。"
         }
     }
 }
@@ -61,17 +61,6 @@ if (-not [string]::IsNullOrWhiteSpace($Workspace)) {
     $WizArgs += @("--workspace", $Workspace)
 }
 Invoke-Checked -Exe $VenvPy -ArgList $WizArgs -StepName "stayy.setup_wizard configure"
-
-$EnvPath = Join-Path $RepoRoot ".env"
-if ($EnableV2Ui -and (Test-Path $EnvPath)) {
-    [string[]]$Lines = @(Get-Content -LiteralPath $EnvPath -Encoding UTF8)
-    if ($Lines -match '^STAYY_FRONTEND_V2=') {
-        [string[]]$Lines = @($Lines -replace '^STAYY_FRONTEND_V2=.*$', 'STAYY_FRONTEND_V2=true')
-    } else {
-        [string[]]$Lines = @($Lines + 'STAYY_FRONTEND_V2=true')
-    }
-    [System.IO.File]::WriteAllLines($EnvPath, $Lines, [System.Text.UTF8Encoding]::new($false))
-}
 
 Invoke-Checked -Exe $VenvPy -ArgList @("-m", "stayy.setup_wizard", "--doctor") -StepName "stayy.setup_wizard --doctor"
 Write-Host "[Stayy] Windows 初始化完成。可运行 .\.venv\Scripts\pythonw.exe -X utf8 -m stayy.launcher 启动控制台。"

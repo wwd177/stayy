@@ -64,10 +64,9 @@ class HttpRoutesMixin:
         override = getattr(self, "_static_dir", None)
         if override is not None:
             return Path(override)
-        if bool(getattr(self.config, "stayy_frontend_v2", False)):
-            v2_dir = Path(wp_attr("FRONTEND_V2_DIST_DIR", FRONTEND_V2_DIST_DIR))
-            if (v2_dir / "index.html").is_file():
-                return v2_dir
+        v2_dir = Path(wp_attr("FRONTEND_V2_DIST_DIR", FRONTEND_V2_DIST_DIR))
+        if (v2_dir / "index.html").is_file():
+            return v2_dir
         return Path(wp_attr("STATIC_DIR", STATIC_DIR))
 
     def _build_direct_sw_js(self) -> str:

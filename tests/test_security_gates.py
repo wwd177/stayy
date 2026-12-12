@@ -303,9 +303,9 @@ def test_m1_multi_host_isolation_and_explicit_beacon(tmp_path: Path) -> None:
 
     # Build synthetic git repo pointing to protected upstream repo
     proj = tmp_path / "repo_a"
-    (proj / "src" / "stayy" / "static").mkdir(parents=True)
-    real_static = Path(__file__).resolve().parents[1] / "src" / "stayy" / "static" / "index.html"
-    (proj / "src" / "stayy" / "static" / "index.html").write_text(
+    (proj / "src" / "stayy" / "static_v2").mkdir(parents=True)
+    real_static = Path(__file__).resolve().parents[1] / "src" / "stayy" / "static_v2" / "index.html"
+    (proj / "src" / "stayy" / "static_v2" / "index.html").write_text(
         real_static.read_text(encoding="utf-8"), encoding="utf-8"
     )
     subprocess.run(["git", "init", "-b", "main"], cwd=str(proj), check=True, capture_output=True)

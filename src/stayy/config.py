@@ -128,7 +128,7 @@ class BridgeConfig:
     wecom_webhook_url: str = ""
     notify_allow_private_host: bool = False
     notify_min_turn_seconds: int = 15
-    stayy_frontend_v2: bool = False
+    stayy_frontend_v2: bool = True
     headless: bool = False
     # Multi-Agent ecosystem security & optional API provider configuration
     stayy_allow_agent_write: bool = False
@@ -298,7 +298,7 @@ class BridgeConfig:
             wecom_webhook_url=(_get("WECOM_WEBHOOK_URL") or "").strip(),
             notify_allow_private_host=_parse_bool(_get("NOTIFY_ALLOW_PRIVATE_HOST"), False),
             notify_min_turn_seconds=max(0, _parse_int(_get("NOTIFY_MIN_TURN_SECONDS"), 15)),
-            stayy_frontend_v2=_parse_bool(_get("STAYY_FRONTEND_V2"), False),
+            stayy_frontend_v2=_parse_bool(_get("STAYY_FRONTEND_V2"), True),
             headless=_parse_bool(_get("STAYY_HEADLESS"), False),
             stayy_allow_agent_write=_parse_bool(_get("STAYY_ALLOW_AGENT_WRITE"), False),
             stayy_allow_local_llm_ports=_parse_local_llm_ports(_get("STAYY_ALLOW_LOCAL_LLM_PORTS")),

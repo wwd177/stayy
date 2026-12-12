@@ -65,7 +65,6 @@ $PyInstallerArgs = @(
     "--paths", "src",
     "--distpath", $DistOut,
     "--workpath", $WorkOut,
-    "--add-data", "src\stayy\static;stayy\static",
     "--add-data", "prompts;prompts",
     "--hidden-import", "stayy.main",
     "--hidden-import", "stayy.win_tray",
@@ -88,6 +87,8 @@ if (Test-Path (Join-Path $RepoRoot ".env.example")) {
 }
 if (Test-Path (Join-Path $RepoRoot "src\stayy\static_v2\index.html")) {
     $PyInstallerArgs += @("--add-data", "src\stayy\static_v2;stayy\static_v2")
+} else {
+    throw "Missing frontend build output at src\stayy\static_v2\index.html. Run 'npm run build' in frontend/ first."
 }
 if ($OneFile) {
     $PyInstallerArgs += "--onefile"

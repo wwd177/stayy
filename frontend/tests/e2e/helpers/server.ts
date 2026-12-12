@@ -11,7 +11,6 @@ const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, '../../../..');
 export const VENV_PYTHON = path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe');
 export const RUNNER_PY = path.join(__dirname, 'e2e_server_runner.py');
-export const LEGACY_STATIC_DIR = path.join(REPO_ROOT, 'src', 'stayy', 'static');
 export const V2_STATIC_DIR = path.join(REPO_ROOT, 'src', 'stayy', 'static_v2');
 
 export interface StartedServerInfo {

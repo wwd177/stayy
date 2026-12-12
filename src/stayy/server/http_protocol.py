@@ -49,16 +49,13 @@ def _pick_bundle_or_root(*rel_candidates: tuple[str, ...]) -> Path:
     return _BUNDLE_ROOT.joinpath(*rel_candidates[0])
 
 
-STATIC_DIR = (
-    _pick_bundle_or_root(("stayy", "static"), ("src", "stayy", "static"))
-    if _FROZEN
-    else Path(__file__).resolve().parents[1] / "static"
-)
 FRONTEND_V2_DIST_DIR = (
     _pick_bundle_or_root(("stayy", "static_v2"), ("src", "stayy", "static_v2"))
     if _FROZEN
     else Path(__file__).resolve().parents[1] / "static_v2"
 )
+# Unified static frontend directory (legacy V1 single-file shell retired in v1.0.0)
+STATIC_DIR = FRONTEND_V2_DIST_DIR
 ASSETS_DIR = _pick_bundle_or_root(("assets",)) if _FROZEN else (PROJECT_ROOT / "assets")
 CONTINUATION_MAP_FILE = PROJECT_ROOT / ".continuation_map.json"
 

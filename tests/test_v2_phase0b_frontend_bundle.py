@@ -370,7 +370,13 @@ def test_beacon_multifile_bundle_sw_injection_cleanup_and_git_publish(
     m_hash_mut = re.search(r"CACHE_PREFIX \+ 'v3' \+ '-([0-9a-f]{10})'", sw_mut)
     assert m_hash_mut is not None and m_hash_mut.group(1) != shell_hash_a
 
-    # Reusing the same stage_dir back on legacy single-file static dir MUST remove stale assets/
+    # Reusing the same stage_dir back on a single-file static dir MUST remove stale assets/
+    single_file_static = tmp_path / "single_file_static"
+    single_file_static.mkdir(parents=True, exist_ok=True)
+    (single_file_static / "index.html").write_text(
+        '<!doctype html><html lang="zh-CN"><head></head><body>single-file-shell</body></html>',
+        encoding="utf-8",
+    )
     beacon_mod.build_static_pwa_bundle(
         PROJECT_ROOT,
         stage_dir,
@@ -381,7 +387,7 @@ def test_beacon_multifile_bundle_sw_injection_cleanup_and_git_publish(
         lan_url="http://192.168.1.10:8766",
         host_id="host-0b-1",
         nonce="nonce-c",
-        static_dir=STATIC_LEGACY_DIR,
+        static_dir=single_file_static,
     )
     assert not (stage_dir / "assets").exists()
 

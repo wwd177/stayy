@@ -749,10 +749,14 @@ async def test_reg6_ws_ping_never_blocked_by_slow_handler_and_tunnel_zombie_prob
         srv.shutdown()
         srv.server_close()
 
-    # 3. Client static/index.html retains resilient heartbeat & parallel beacon race markers
-    index_html = (Path(__file__).resolve().parent.parent / "src" / "stayy" / "static" / "index.html").read_text(encoding="utf-8")
+    # 3. Client V2 frontend retains resilient heartbeat & parallel beacon race markers
+    repo_root = Path(__file__).resolve().parent.parent
+    ws_ts = (repo_root / "frontend" / "src" / "net" / "ws-client.ts").read_text(encoding="utf-8")
+    beacon_ts = (repo_root / "frontend" / "src" / "net" / "beacon.ts").read_text(encoding="utf-8")
+    composer_ts = (repo_root / "frontend" / "src" / "features" / "chat" / "composer.ts").read_text(encoding="utf-8")
+    combined_client = ws_ts + "\n" + beacon_ts + "\n" + composer_ts
     for marker in ("missedPongCount", "15000", "65536", "Promise.any(sourcePromises)", "wasHidden"):
-        assert marker in index_html, f"missing client stability marker: {marker}"
+        assert marker in combined_client, f"missing client stability marker: {marker}"
 
 
 @pytest.mark.asyncio
