@@ -852,7 +852,7 @@ def test_audit_28_to_34_launcher_scripts_wizard_linux_ports_and_tray(
 
     # #28: PS query AST valid & prefix-safe boundary checks
     ps_src = launcher_mod._build_external_server_query_ps(
-        target_port=8766, project_dir=Path(r"F:\Projects\stayy")
+        target_port=8766, project_dir=tmp_path / "stayy"
     )
     assert "--run-server" in ps_src and "stayy.main" in ps_src and "stayy.launcher" in ps_src
     assert "pidPorts" in ps_src and "childPortsByParent" in ps_src
