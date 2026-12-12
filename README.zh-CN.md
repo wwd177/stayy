@@ -1,89 +1,180 @@
+<div align="center">
+
 # Stayy
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+**本地优先（Local-First）的 AI 编程移动驾驶舱与高精度电脑远控中枢**
 
-> **人离开电脑时，用手机安全监控 AI 编程会话、执行受控任务与 Git 操作、通过二进制桌面流与 `3.2×` 放大镜精准干预——本地优先，绝不把主机交给第三方云端机器人。**
+人离开电脑时，用手机优雅接管本机 **Antigravity IDE**、**OpenAI Codex**、**Claude Code** 与开发工作台——安全、顺滑、零第三方云端接管风险。
 
-**Stayy** 是一套面向开发者打造的**本地优先（Local-First）移动 AI 编程与高精度电脑远控中枢**（支持 **Windows 10/11 桌面主机** 与 **Linux Headless 服务器**），统一接入 **Google Antigravity IDE**、**OpenAI Codex Desktop**、**`agy` CLI** 及多生态代理，兼顾极致的移动端操作手感与纵深安全边界。
+[English](README.md) · [简体中文](README.zh-CN.md) · [AI 自动部署指南](INSTALL_FOR_AI.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
 
----
+[![Release](https://img.shields.io/badge/release-v1.0.0-10b981?style=flat-square)](https://github.com/wwd177/stayy/releases/tag/v1.0.0)
+[![CI](https://github.com/wwd177/stayy/actions/workflows/ci.yml/badge.svg)](https://github.com/wwd177/stayy/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)](pyproject.toml)
+[![Frontend](https://img.shields.io/badge/frontend-Vite%206%20%2B%20TypeScript-646cff?style=flat-square)](frontend/package.json)
 
-## V2.0 核心架构演进
-
-1. **模块化 V2 前端与零停机灰度回滚（`STAYY_FRONTEND_V2`）**
-   - 将原单页前端拆分为 `frontend/` 现代工程（Vite 6 + TypeScript 5.7 + 严格 CSP `script-src 'self'` 零内联脚本 + 双层沙箱 Canvas 预览），编译输出至 `src/stayy/static_v2/`。
-   - 默认仍保留稳定单页版（`STAYY_FRONTEND_V2=false`），支持 `--v2-ui` / `--legacy-ui` 命令行临时切换与 `static_v2` 缺失自动回退，按 [iOS 真机验收清单](docs/IOS_PWA_VERIFICATION_CHECKLIST.md) 验完即可一键切流或秒级回滚。
-2. **两阶段零凭据建连与多主机强隔离**
-   - 严禁携 Token 并发竞速探测：Phase 1 仅以零凭据 `GET /ping`（`credentials: 'omit'`）验明 `host_id`，按 `tailscale > named_tunnel > tunnel > direct > lan` 仅向唯一胜出主机鉴权；HTTPS 壳下硬拦截明文降级。
-   - 客户端按 `stayy_h:<hostId>:` 命名空间完全隔离多主机凭据、草稿、置顶与活跃会话，切换主机具备 `connEpoch` 原子防串台屏障。
-3. **三级风险分级远程执行与统一 `SessionExecutionGuard` 屏障**
-   - **Tier 1 — 白名单 Task Runner（默认关闭 `REMOTE_TASK_RUNNER_ENABLED=false`）**：仅认主机受信 `config/tasks.json`，禁 `shell=True`，Windows 绑定 **Win32 Job Object** 实现超时/取消/断连/单设备吊销时整棵进程树即时清理。
-   - **Tier 2 — 受控 Git 写闭环（默认关闭 `REMOTE_GIT_WRITE_ENABLED=false`）**：开放 `stage`/`unstage`/`discard`/`commit`，强制 `--literal-pathspecs`、空目录锁定 `core.hooksPath`、`core.fsmonitor=false`、`--no-verify`、敏感文件拦阻与跨工作区漂移拒绝。
-   - **Tier 3 — 交互式受控终端（默认关闭 `REMOTE_TERMINAL_ENABLED=false`）**：Windows ConPTY / POSIX PTY，强制显式风险确认、凭据环境变量清洗与单设备 `4001` 吊销即时全树回收。
-4. **`STF1` 二进制桌面流、`3.2×` 光学放大镜与 P50/P95 自适应遥测**
-   - 连续实时屏幕升级为 WebSocket 二进制帧（`STF1`），内置 `DesktopLatencyTracker` 实时统计 `capture`/`e2e` P50/P95 并按 `high`/`balanced`/`eco` 三档滞回自适应调质；同时完整保留单帧 `/dl/` 票据容错契约。
-   - 配备 **`3.2×` 触摸放大镜**、**虚拟触控板** 及安全开发者快捷键（`Ctrl+Shift+P`、`Ctrl+F`、``Ctrl+` ``、`Ctrl+S`、`Ctrl+W`、`Home`、`End`）。
-5. **多渠道防 SSRF 脱敏通知、Mission Control 看板与语音隐私门禁**
-   - 支持 **Bark / ntfy / Telegram / 飞书 / 企业微信** 脱敏提醒（零回复原文外泄），全渠道复用单次 DNS 禁私网 IP、固定 IP+SNI、禁重定向与域名白名单。
-   - **Mission Control** 只读聚合多会话状态（严格零盲目自动审批）；云端 STT 上传前强制按主机弹出显式授权且支持设置内一键撤回，本地播报纯走设备端 `speechSynthesis`。
-6. **跨平台适配与 Win32 原生托盘**
-   - 抽离 `PlatformAdapter`：Windows 完整支持桌面操控、剪贴板与纯 `ctypes` Win32 托盘；Linux 无桌面主机支持 `--headless` 自动降级运行。
+</div>
 
 ---
 
-## 核心特性与安全基线
+## 实机界面一览
 
-- **抗 TOCTOU 安全审批**：只读扫描待确认卡片上下文并一键跳转 `3.2×` 光学屏亲手确认，拒绝盲目自动点击。
-- **控制面物理隔离与单设备吊销**：`/admin/*` 仅绑定 `127.0.0.1` 随机端口与当前用户独占 ACL（`.runtime/admin.json`）；支持撤销单台设备（`4001`，零波及同伴设备）或全端换密踢出。
-- **多生态 Agent 统一中枢**：内置 `src/stayy/agents/` 适配 **Antigravity IDE**、**Codex Desktop**、**`agy` CLI**、**DeepSeek Harness (`dsh`)**、**WorkBuddy**、**GitHub Copilot CLI** 及 OpenAI 兼容端点（`agents.local.json`），默认只读（`STAYY_ALLOW_AGENT_WRITE=false`）。
-- **多种网络接入**：原生支持同 Wi-Fi 局域网、**Tailscale Serve HTTPS（`.ts.net`）**、**Cloudflare Named / Quick Tunnel** 以及显式开启的自托管加密 GitHub Pages 永久信标（默认 `BEACON_ENABLED=false`）。
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/media/mobile-chat-dark.png" alt="曜石暗夜手机端 AI 驾驶舱" width="260" /><br />
+      <b>曜石暗夜手机端驾驶舱</b><br />
+      <sub>折叠思考链、Markdown 表格与语法高亮</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/mobile-remote-loupe.png" alt="3.2 倍光学放大镜与实时桌面流" width="260" /><br />
+      <b>3.2× 光学放大镜与 STF1 实时流</b><br />
+      <sub>毫米级精准点按与实时 P50/P95 延迟遥测</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/media/mobile-home-light.png" alt="瓷白浅色手机端首页" width="260" /><br />
+      <b>瓷白浅色主题首页</b><br />
+      <sub>电脑端会话一键无缝接力与快捷入口</sub>
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+  <img src="docs/media/desktop-workbench.png" alt="工作区 Git 检视与受控操作台" width="880" /><br />
+  <sub><b>全栈工作区中枢</b> — Git Diff 与禁 Hook 受控提交、白名单任务、代码检索与按需终端</sub>
+</div>
 
 ---
 
-## 快速开始
+## 为什么选择 Stayy？
 
-### Windows 10 / 11
+当你离开工位而本地 AI 编程代理仍在运行，传统方案往往陷入两难：要么把电脑权限交给第三方云端机器人，要么在手机小屏上费力盲点桌面按钮。
+
+**Stayy** 100% 运行在你自己的电脑上，为开发者打造原生手感的移动 PWA 驾驶舱：
+
+- **`3.2×` 光学放大镜 + 虚拟触控板**：按住屏幕任意微小按钮立即浮现 `3.2×` 高清光学放大镜（智能边缘翻转 + 拖出边界防误触取消）；支持惯性虚拟触控板、`1×–5×` 双指缩放、直接 Unicode 中文输入及开发者快捷键（`Ctrl+Shift+P`、`Ctrl+S`、`Home`、`End` 等）。
+- **抗 TOCTOU 安全审批（拒绝盲目自动点击）**：绝不让过期通知盲目代点弹窗。Stayy 只读扫描待确认卡片上下文，一键拉起 `3.2×` 光学桌面流，由你亲眼确认并精准点击目标按钮。
+- **双活隧道高可用与断网防串台**：支持主备双 Cloudflare 隧道自动故障切换；全链路单调 `connEpoch` 屏障自动丢弃旧通道迟到帧；Wi-Fi / 5G 切网时按消息序号无重复续传；断网期间新建对话自动排队并在握手完成后投递。
+- **两阶段零凭据建连与单设备精准吊销**：Phase 1 仅以零凭据 `GET /ping`（`credentials: 'omit'`）验明 `host_id`，仅向唯一胜出主机使用一次性短时配对码（`?pair=`）换取 `HttpOnly` Cookie；支持从电脑端独立吊销单台手机会话（`4001`）而不影响同伴设备。
+
+---
+
+## 核心能力矩阵
+
+| 模块 | 关键特性 |
+| :--- | :--- |
+| **多 Agent 统一驾驶舱** (`src/stayy/agents/`) | 原生同步 **Antigravity IDE**、**OpenAI Codex**、**`agy` CLI**、**DeepSeek Harness (`dsh`)**、**WorkBuddy**、**GitHub Copilot CLI** 及 OpenAI 兼容端点（**Ollama**、**DeepSeek API**、**豆包 Ark**，通过 `agents.local.json` 扩展）。默认只读安全基线（`STAYY_ALLOW_AGENT_WRITE=false`）。 |
+| **高精度电脑远控** | `STF1` WebSocket 二进制桌面流，基于实时 `P50/P95` 延迟遥测自动切换 `high` / `balanced` / `eco` 画质档位；支持多显示器/多窗口切换、`3.2×` 光学放大镜、虚拟触控板以及一键截屏发给 AI 诊断。 |
+| **工作区开发工作台** | 默认只读的文件浏览器与全仓检索（支持选行引用 `path:L1-L2`）、Git Diff 与近期提交审阅；按需开启 **Tier 1** 白名单任务执行器（Win32 Job Object 整树回收）、**Tier 2** 禁 Hook 受控 Git 写入（`--no-verify` + 空 `core.hooksPath`）以及 **Tier 3** ConPTY / POSIX PTY 终端。 |
+| **纵深安全边界** | 严格 CSP（`script-src 'self'` 零内联脚本）、`sandbox=""` Canvas 预览隔离、CSWSH WebSocket `Origin` 强校验、物理隔离的 `127.0.0.1` 回环 `/admin/*` 控制面（独占 ACL + 一键换密踢出）、防 SSRF 脱敏锁屏通知（Bark / ntfy / Telegram / 飞书 / 企业微信）及云端语音 STT 显式授权门禁。 |
+| **跨平台主机支持** | **Windows 10 / 11** 毛玻璃桌面控制台 + Win32 原生托盘（`python -m stayy.launcher`），以及 **Linux Headless** 轻量网关（`python -m stayy.main --headless`）。 |
+
+---
+
+## 安全边界与双活连接架构
+
+```mermaid
+flowchart LR
+    Phone["手机 / 桌面 PWA\n(Vite 6 + TypeScript V2\n严格 CSP · sandbox=''\nHttpOnly Cookie)"]
+
+    subgraph Discovery["Phase 1: 零凭据主机发现"]
+        Ping["GET /ping (credentials: omit)\n验明 host_id 并按优先级择优"]
+    end
+
+    subgraph Transport["高可用传输通道"]
+        LAN["同 Wi-Fi 局域网 / Tailscale (.ts.net)"]
+        HA["主备双活\nCloudflare 隧道"]
+    end
+
+    subgraph Host["本地主机工作站 (默认端口 :8766)"]
+        GW["Stayy 网关 (WebPwaServer)\nCSWSH Origin 校验 · Epoch 屏障\nSTF1 二进制桌面流 · 序号断点续传"]
+        Admin["物理隔离控制面\n127.0.0.1:<随机端口>\n.runtime/admin.json (当前用户独占 ACL)\n/admin/pair · /admin/revoke"]
+        Agents["多 Agent 适配层\nAntigravity · Codex · CLI · OpenAI API"]
+        WS["工作区中枢\n文件 · 检索 · Git · 白名单任务 · PTY"]
+        Desk["高精度桌面操控\nGDI+ 截屏 · 3.2× 放大镜 · 键鼠输入"]
+    end
+
+    Phone --> Ping
+    Ping --> LAN
+    Ping --> HA
+    LAN --> GW
+    HA --> GW
+    GW --> Agents
+    GW --> WS
+    GW --> Desk
+    Admin -. "仅限本机桌面控制台调用\n(永不暴露至公网或局域网)" .- GW
+```
+
+---
+
+## 30 秒极速上手
+
+### Windows 10 / 11（完整桌面控制台与远控）
+
 ```powershell
 git clone https://github.com/wwd177/stayy.git
 cd stayy
-powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
-```
-或使用 `uv` 锁定安装：
-```powershell
-uv sync --locked --dev
-.\.venv\Scripts\python.exe -X utf8 -m stayy.setup_wizard --non-interactive --doctor --json
-```
-双击桌面 **`Stayy.lnk`**（或运行 `.\.venv\Scripts\pythonw.exe -X utf8 -m stayy.launcher`）后手机扫码配对。如需不改 `.env` 直接临时体验 V2 前端：
-```powershell
-.\.venv\Scripts\python.exe -X utf8 -u -m stayy.main --v2-ui
+uv sync --locked
+.\.venv\Scripts\python.exe -X utf8 -m stayy.setup_wizard --non-interactive --with-tunnel --create-shortcut --doctor --json
 ```
 
-### Linux Headless（服务器 / SSH 主机）
+启动桌面毛玻璃控制台（或直接双击桌面 **`Stayy.lnk`**），用手机扫描窗口中的**一次性配对二维码**即可连接：
+
+```powershell
+.\.venv\Scripts\pythonw.exe -X utf8 -m stayy.launcher
+```
+
+> 也支持一键脚本安装：`powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1`。
+> 如果由 AI 编程代理自动部署，请直接阅读 [INSTALL_FOR_AI.md](INSTALL_FOR_AI.md)。
+
+### Linux Headless（服务器远程 AI 编程、Git、任务与 PTY）
+
 ```bash
 git clone https://github.com/wwd177/stayy.git
 cd stayy
 bash ./scripts/install_linux_headless.sh
-./.venv/bin/python -X utf8 -u -m stayy.main --headless --v2-ui
+./.venv/bin/python -X utf8 -u -m stayy.main --headless
 ```
-
-> 更多自动化配置与分阶段上线指引见：[INSTALL_FOR_AI.md](INSTALL_FOR_AI.md)、[iOS 真机验收清单](docs/IOS_PWA_VERIFICATION_CHECKLIST.md) 与 [V2.0 灰度发布与替代验证手册](docs/RELEASE_V2_ROLLOUT_GUIDE.md)。
 
 ---
 
-## 全量测试与门禁验证
+## 连接模式对比
+
+| 连接方式 | 适用场景 | 无需外部中继？ | 启用方式 |
+| :--- | :--- | :---: | :--- |
+| **同 Wi-Fi 局域网（LAN）** | 办公室 / 居家零延迟直连 | 是 | 开箱即用，默认监听 `8766` |
+| **Tailscale Serve（`.ts.net`）** | 私有零信任全网 HTTPS 直连 | 是（自有组网） | 自动探测或配置 `PUBLIC_BASE_URL` |
+| **Cloudflare 隧道（Named / Quick）** | 5G 外网访问，支持主备双活容灾 | 可选 | `stayy.launcher` 内一键启停与自愈 |
+| **自托管 GitHub Pages 永久信标** | 固定 iOS 主屏 PWA 入口地址 | 默认关闭（按需开启） | 在自有仓库开启 `BEACON_ENABLED=true` |
+
+---
+
+## 工程门禁与本地验证
+
+仓库配置 3-Job 跨平台 GitHub Actions CI（`frontend-ci`、`backend-windows`、`backend-linux-headless`），本地可一键运行全量真实行为测试与安全门禁：
 
 ```powershell
-# 后端全量行为测试与安全门禁（128 项用例）
+# 后端全量行为测试与安全门禁（189 项用例）
+uv lock --check
+.\.venv\Scripts\python.exe -X utf8 -m compileall -q src tests
 .\.venv\Scripts\pytest.exe -q
 
-# 前端类型检查、生产构建与单元测试（23 项用例）
+# 前端类型检查、74 项 Vitest 单元测试、Vite 生产构建与 21 项 Playwright 端到端测试
 cd frontend
 npm ci
-npx tsc --noEmit
+npm run typecheck
+npx vitest run --maxWorkers=2 --testTimeout=20000
 npm run build
-npx vitest run
+npx playwright test
 ```
+
+架构目录与贡献流程请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)，安全威胁模型与漏洞披露请参阅 [SECURITY.md](SECURITY.md)。
+
+---
 
 ## 开源协议
 
-[MIT License](LICENSE)
+基于 [MIT License](LICENSE) 开源发布。
+
+<sub>v1.0 开源瘦身前的历史单体快照完整不可变保留在 Git Tag [`archive/v3.3-monolith`](https://github.com/wwd177/stayy/releases/tag/archive/v3.3-monolith)。</sub>

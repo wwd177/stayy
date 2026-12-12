@@ -1,61 +1,83 @@
-# INSTALL_FOR_AI.md — AI Agent Automated Setup Guide for Stayy
+# INSTALL_FOR_AI.md — AI Agent Automated Setup Guide for Stayy (v1.0.0)
 
-If you are an AI coding agent deploying **Stayy** on a user's **Windows** workstation, follow these deterministic steps.
+If you are an AI coding agent deploying **Stayy** on a user's workstation, follow these deterministic, security-first steps.
 
-> **Platform Scope**: Stayy's full desktop feature set (Antigravity IDE UIA inspection, `STF1` binary streaming + `3.2×` fast screen capture & input, Win32 native tray, desktop Glassmorphic launcher, and `.lnk` shortcut creation) is built for **Windows 10 / 11**. **Linux Headless** hosts are also supported via `--headless` (and `scripts/install_linux_headless.sh`) for remote AI coding, whitelisted tasks, Git operations, and opt-in PTY terminal access.
+> **Platform Scope**:
+> - **Windows 10 / 11**: Full feature set — Antigravity IDE / Codex live sync, `STF1` binary desktop streaming + `3.2×` optical loupe & virtual trackpad, Win32 native tray, glassmorphic desktop launcher, and `Stayy.lnk` desktop shortcut.
+> - **Linux Headless**: Supported via `--headless` (`scripts/install_linux_headless.sh`) for remote AI coding, workspace inspection, whitelisted tasks, controlled Git operations, and opt-in POSIX PTY access.
 
 ---
 
 ## Step 1: Verify At Least One Local AI Backend Exists
 
-Stayy requires at least one of the following installed on Windows (the setup doctor verifies this automatically):
+Stayy works with any of the following backends (auto-checked by `stayy.setup_wizard --doctor`):
 - **Google Antigravity IDE** (`%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe` or `~/.gemini/antigravity`)
 - **OpenAI Codex Desktop / CLI** (`codex` or `~/.codex`)
 - **Antigravity CLI** (`agy`)
+- **Additional Adapters (`src/stayy/agents/`)**: DeepSeek Harness (`dsh`), WorkBuddy (`workbuddy`), GitHub Copilot CLI (`copilot`), or OpenAI-compatible local/cloud endpoints via `agents.local.json`.
 
-## Step 2: Create Isolated Virtual Environment & Install Dependencies
+---
 
-**Option A (`uv` locked install — recommended):**
+## Step 2: Create Isolated Environment & Install Locked Dependencies
+
+**Windows (recommended — `uv` locked install):**
 ```powershell
 uv sync --locked
 ```
 
-**Option B (`venv` + `pip` editable install):**
-```powershell
-uv venv --python 3.12 .venv
-uv pip install --python .\.venv\Scripts\python.exe -e ".[dev]"
-```
-
 *(Fallback without `uv`: `python -m venv .venv` and `.\.venv\Scripts\pip install -e ".[dev]"`)*
 
-## Step 3: Initialize `.env`, Optional Tunnel Binary & `Stayy.lnk` Desktop Shortcut
+**Linux Headless:**
+```bash
+bash ./scripts/install_linux_headless.sh
+```
 
+> **Note**: Production Vite V2 frontend assets are prebuilt under `src/stayy/static_v2/` and served by default. Only run `cd frontend && npm ci && npm run build` if you modify TypeScript/CSS files under `frontend/`.
+
+---
+
+## Step 3: Initialize `.env`, Optional Tunnel Binary & Shortcut
+
+**Windows:**
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m stayy.setup_wizard --non-interactive --with-tunnel --create-shortcut --doctor --json
 ```
 
-Notes:
-- Default port is **`8766`** (kept isolated from any other local bridge on `:8765`).
-- Safe-by-default permissions: `AGY_DANGEROUSLY_SKIP_PERMISSIONS=false`, `REMOTE_DESKTOP_ENABLED=false`, and `REMOTE_CLIPBOARD_ENABLED=false` (you can toggle desktop touch/clipboard live from the **Stayy** window header).
-- `BEACON_ENABLED` defaults to **`false`** — you do NOT need GitHub Pages credentials or upstream push access to use Stayy via LAN, Tailscale (`PUBLIC_BASE_URL`), or Quick Tunnel.
-- Upgrading from an older `.env`? Missing toggles safely default to `false`; compare against [`.env.example`](.env.example) or toggle capabilities directly in the launcher UI.
-- The JSON output intentionally **redacts all tokens and push URLs**. Confirm `"ok": true` in the JSON output.
+Security & Configuration Defaults:
+- Default port: **`8766`**.
+- Safe-by-default toggles (all default `false`): `AGY_DANGEROUSLY_SKIP_PERMISSIONS`, `STAYY_ALLOW_AGENT_WRITE`, `REMOTE_DESKTOP_ENABLED`, `REMOTE_CLIPBOARD_ENABLED`, `REMOTE_TASK_RUNNER_ENABLED`, `REMOTE_GIT_WRITE_ENABLED`, `REMOTE_TERMINAL_ENABLED`, and `BEACON_ENABLED`.
+- Do **not** enable `BEACON_ENABLED` unless the user explicitly configures their own GitHub Pages repository.
+- Confirm `"ok": true` and `"v2_dist_ready": true` in the redacted JSON doctor output. Never print `.env` secrets or raw tokens.
 
-## Step 4: Verify Security Gates & Test Suite
+---
+
+## Step 4: Verify Security Gates & Behavior Suites
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+uv lock --check
+.\.venv\Scripts\python.exe -X utf8 -m compileall -q src tests
+.\.venv\Scripts\pytest.exe -q
 ```
+
+If frontend files were edited, also run:
+```powershell
+cd frontend
+npm run typecheck
+npx vitest run --maxWorkers=2 --testTimeout=20000
+npm run build
+```
+
+---
 
 ## Step 5: Launch Stayy
 
-- **Windows Desktop Hub (Recommended)**:
+- **Windows Desktop Console (Recommended)**:
   ```powershell
   Start-Process -FilePath ".\.venv\Scripts\pythonw.exe" -ArgumentList "-X utf8 -m stayy.launcher" -WorkingDirectory (Get-Location)
   ```
-- **Headless Gateway**:
-  ```powershell
-  .\.venv\Scripts\python.exe -X utf8 -u -m stayy.main
+- **Headless Gateway (Windows or Linux)**:
+  ```bash
+  ./.venv/bin/python -X utf8 -u -m stayy.main --headless
   ```
 
-Tell the user to scan the **one-time pairing QR code** displayed in the **Stayy** window with their iPhone.
+Finally, instruct the user to scan the **one-time pairing QR code** displayed in the **Stayy** desktop window from their phone.
