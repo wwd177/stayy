@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-beacon-repo="wwd177/stayy" data-beacon-branch="gh-pages">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self' https: http: wss: ws:; font-src 'self' data:; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'self' data: blob:;" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090a0d" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Stayy" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <title>Stayy</title>
+  <script type="module" crossorigin src="./assets/app-sX9NQe1u.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-BeSDVN9v.css">
+</head>
+<body class="is-home-empty">
+  <div class="ios-top-black-guard" aria-hidden="true"></div>
+  <div id="toast" class="toast"></div>
+  <button id="swUpdatePill" class="sw-update-pill" type="button">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.9 3.2 12 8l4.8 2.1L12 12.2 9.9 17l-2.1-4.8L3 10.1 7.8 8z"/></svg>
+    <span>发现新版本，点击刷新</span>
+  </button>
+
+  <!-- Slide-Over Sidebar Drawer with Real-Time Finger Tracking -->
+  <div id="drawerBackdrop" class="drawer-backdrop"></div>
+  <aside id="sidebarDrawer" class="sidebar-drawer">
+    <div class="drawer-primary-nav">
+      <button id="drawerNavHome" type="button" class="drawer-nav-row active">
+        <span class="drawer-nav-ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">首页</span>
+      </button>
+      <button id="drawerNavAgy" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico brand-agy">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8l2.5 5.7 5.7 2.5-5.7 2.5-2.5 5.7-2.5-5.7-5.7-2.5 5.7-2.5z"/><circle cx="19" cy="5" r="1.2" fill="currentColor" stroke="none"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">Antigravity</span>
+        <span id="drawerAgyCnt" class="drawer-nav-cnt" style="display:none"></span>
+      </button>
+      <button id="drawerNavCodex" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico brand-codex">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+        </span>
+        <span class="drawer-nav-lbl">Codex</span>
+        <span id="drawerCodexCnt" class="drawer-nav-cnt" style="display:none"></span>
+      </button>
+      <button id="drawerNavAssistant" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico brand-assist">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 3.2 12 8l4.8 2.1L12 12.2 9.9 17l-2.1-4.8L3 10.1 7.8 8z"/><path d="M18.5 14.5 19.6 17l2.5 1.1-2.5 1.1-1.1 2.5-1.1-2.5-2.5-1.1 2.5-1.1z"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">AI 助手</span>
+      </button>
+      <button id="drawerNavMore" type="button" class="drawer-nav-row">
+        <span class="drawer-nav-ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="7" r="3"/><circle cx="7" cy="17" r="3"/><circle cx="17" cy="17" r="3"/></svg>
+        </span>
+        <span class="drawer-nav-lbl">更多</span>
+      </button>
+    </div>
+
+    <div id="drawerFilterBox" class="drawer-filter-collapse">
+      <div class="drawer-search-row">
+        <span class="drawer-search-ico">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
+        </span>
+        <input id="convSearchInput" class="drawer-search" type="search" placeholder="搜索全部电脑与手机会话..." />
+      </div>
+      <div id="drawerProjectsBox" class="drawer-projects"></div>
+      <div class="drawer-tabs" id="drawerFilterTabs" style="flex-wrap:wrap;gap:5px">
+        <button class="drawer-tab active" data-f="all">全部 <span id="cntAll"></span></button>
+        <button class="drawer-tab" data-f="active">待看 <span id="cntActive"></span></button>
+        <button class="drawer-tab" data-f="ide">Antigravity <span id="cntIde"></span></button>
+        <button id="fltCodexBtn" class="drawer-tab" data-f="codex">Codex <span id="cntCodex"></span></button>
+        <button id="fltDshBtn" class="drawer-tab" data-f="dsh" style="display:none">DeepSeek <span id="cntDsh"></span></button>
+        <button id="fltWbBtn" class="drawer-tab" data-f="workbuddy" style="display:none">WorkBuddy <span id="cntWb"></span></button>
+        <button id="fltEcoBtn" class="drawer-tab" data-f="eco_other" style="display:none">生态/API <span id="cntEco"></span></button>
+        <button class="drawer-tab" data-f="cli">远程 <span id="cntCli"></span></button>
+      </div>
+    </div>
+
+    <div class="drawer-scroll-zone">
+      <div id="convList" class="drawer-conv-list">
+        <div style="text-align:center;color:var(--text-muted);padding:24px;font-size:13px">正在加载会话...</div>
+      </div>
+      <div id="drawerBottomFade" class="drawer-bottom-fade" aria-hidden="true"></div>
+
+      <div class="drawer-float-bar">
+        <button id="drawerNewChatBtn" type="button" class="drawer-new-pill">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+          </svg>
+          <span>新建</span>
+        </button>
+
+        <div class="drawer-right-pill">
+          <button id="drawerSearchToggleBtn" type="button" class="drawer-pill-ico" title="搜索与筛选聊天">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
+          </button>
+          <button id="drawerSettingsBtn" type="button" class="drawer-pill-ico" title="设置与工作台">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main Edge-to-Edge Stage -->
+  <div id="appStage" class="app-stage">
+    <!-- Crisp Floating / Liquid Top Controls -->
+    <header id="topbar" class="topbar">
+      <button id="menuBtn" class="nav-circle-btn" title="打开侧边导航">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+          <line x1="5" y1="9.5" x2="19" y2="9.5"></line>
+          <line x1="5" y1="14.5" x2="13.5" y2="14.5"></line>
+        </svg>
+        <span id="connDot" class="conn-dot"></span>
+        <span id="activityBadge" class="activity-badge"></span>
+      </button>
+
+      <button id="modelBtn" class="center-model-btn" title="切换模型与查看连接">
+        <div class="header-title-row">
+          <span id="headerTitle" class="header-title">Stayy</span>
+          <span class="header-chevron">▾</span>
+        </div>
+        <div id="subInfo" class="header-sub">正在连接...</div>
+      </button>
+
+      <div class="right-nav-group">
+        <!-- Quick Command Palette Hub (⌘K) -->
+        <button id="cmdPaletteBtn" type="button" class="nav-icon-btn" title="快捷命令 (Ctrl+K)" aria-label="打开快捷命令">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>
+          </svg>
+        </button>
+        <!-- Shown inside active multi-turn conversations -->
+        <button id="chatSearchToggleBtn" class="nav-icon-btn" style="display:none" title="在本会话中查找">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
+        </button>
+        <button id="syncPcBtn" class="nav-icon-btn" style="display:none" title="同步电脑端最新消息">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+        </button>
+        <button id="newChatTopBtn" class="nav-icon-btn" style="display:none" title="发起新对话">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+          </svg>
+        </button>
+        <!-- Shown on Empty Home -->
+        <button id="topWaveBtn" type="button" class="nav-circle-btn" title="电脑实时触控桌面与快捷中枢">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="5" y1="10" x2="5" y2="14"></line>
+            <line x1="9.5" y1="6" x2="9.5" y2="18"></line>
+            <line x1="14" y1="8.5" x2="14" y2="15.5"></line>
+            <line x1="18.5" y1="10.5" x2="18.5" y2="13.5"></line>
+          </svg>
+        </button>
+        <!-- Shown on More / AI Assistant Page -->
+        <button id="topSettingsBtn" type="button" class="nav-circle-btn" style="display:none" title="连接与偏好设置">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="netReconnPill" class="net-reconn-pill" aria-live="polite">
+      <span class="net-reconn-dot"></span>
+      <span id="netReconnTxt">正在自动重连电脑...</span>
+    </div>
+
+    <div id="inChatSearchBar" class="inchat-search-bar">
+      <input id="inChatSearchInput" class="inchat-search-input" type="search" placeholder="在本会话中查找消息..." />
+      <span id="inChatSearchCount" class="inchat-search-count">0/0</span>
+      <button type="button" id="inChatPrevBtn" class="pill-btn inchat-nav-btn">↑</button>
+      <button type="button" id="inChatNextBtn" class="pill-btn inchat-nav-btn">↓</button>
+      <button type="button" id="inChatCloseBtn" class="pill-btn inchat-nav-btn">✕</button>
+    </div>
+
+    <div id="iosInstallBanner" class="ios-install-banner" style="display:none">
+      <span id="iosInstallBannerText" class="ios-install-text">点底部 <b>分享 → 添加到主屏幕</b>，即可生成独立全屏手机 App</span>
+      <button id="pwaInstallNowBtn" type="button" class="pill-btn ios-install-cta" style="display:none">安装 App</button>
+      <button id="closeIosBannerBtn" type="button" class="ios-install-close">✕</button>
+    </div>
+
+  <!-- Main Chat Stream -->
+  <div class="chat-wrap">
+    <div id="activeSlotsBanner" class="active-slots-banner" hidden></div>
+    <main id="chatScroll" class="chat-scroll">
+      <div id="emptyHero" class="empty-hero"></div>
+    </main>
+    <button id="jumpBottomBtn" type="button" class="jump-bottom-btn" title="回到底部">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><polyline points="19 12 12 19 5 12"></polyline></svg>
+      <span id="jumpBtnTxt" style="display:none">有新内容</span>
+    </button>
+  </div>
+
+  <!-- Dedicated Center Module: Smart AI Assistant Studio -->
+  <section id="assistantPage" class="assistant-page" aria-label="AI 智能助手中枢">
+    <div id="aiHubRoot" class="ai-hub-container"></div>
+  </section>
+
+  <!-- 2x4 Bento Space Grid ("More" View) -->
+  <section id="morePage" class="more-page" aria-label="更多功能空间">
+    <div id="moreGrid" class="more-grid"></div>
+    <div id="moreSearchResults" class="more-search-results"></div>
+    <p class="more-hint">轻触任意模块直达电脑工作空间与远程控制中心</p>
+  </section>
+
+  <!-- Plus Action Popover -->
+  <div id="plusPopover" class="plus-popover">
+    <button id="popUploadBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg></span>
+      <span>照片与文件</span>
+    </button>
+    <button id="popShotBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg></span>
+      <span>截取电脑画面</span>
+    </button>
+    <button id="popLiveDeskBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg></span>
+      <span>触控远程桌面</span>
+    </button>
+    <button id="popDiffBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg></span>
+      <span>工作区与 Git Diff</span>
+    </button>
+    <button id="popClipSysBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="4" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path></svg></span>
+      <span>电脑状态与剪贴板</span>
+    </button>
+    <button id="popWsSwitchBtn" class="pop-item">
+      <span class="pop-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg></span>
+      <span>新建电脑 Agent 会话</span>
+    </button>
+    <div class="pop-divider"></div>
+    <button type="button" class="pop-item" data-qprompt="继续推进完成剩余步骤">
+      <span class="pop-ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
+      <span>继续推进当前任务</span>
+    </button>
+    <button type="button" class="pop-item" data-qprompt="请仔细自查刚才的改动是否存在边界 Bug 或遗漏，发现直接优化">
+      <span class="pop-ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg></span>
+      <span>自查改动并直接优化</span>
+    </button>
+  </div>
+
+  <!-- Three-State Adaptive Pill Composer + More Search Pill -->
+  <footer class="composer-outer">
+    <div id="slashMenu" class="slash-menu">
+      <button type="button" class="slash-item active" data-scmd="/screen"><span class="slash-cmd">/screen</span><span class="slash-desc">立即截取电脑桌面画面</span></button>
+      <button type="button" class="slash-item" data-scmd="/desk"><span class="slash-cmd">/desk</span><span class="slash-desc">打开实时触控远程桌面</span></button>
+      <button type="button" class="slash-item" data-scmd="/git"><span class="slash-cmd">/git</span><span class="slash-desc">查看工作区 Git 变更、历史与 Diff</span></button>
+      <button type="button" class="slash-item" data-scmd="/files"><span class="slash-cmd">/files</span><span class="slash-desc">全仓搜索工作区文件与源码</span></button>
+      <button type="button" class="slash-item" data-scmd="/tasks"><span class="slash-cmd">/tasks</span><span class="slash-desc">打开受控白名单任务运行器</span></button>
+      <button type="button" class="slash-item" data-scmd="/term"><span class="slash-cmd">/term</span><span class="slash-desc">打开隔离交互式终端 (PTY)</span></button>
+      <button type="button" class="slash-item" data-scmd="/export"><span class="slash-cmd">/export</span><span class="slash-desc">导出当前对话为 Markdown 文件</span></button>
+      <button type="button" class="slash-item" data-scmd="/theme"><span class="slash-cmd">/theme</span><span class="slash-desc">切换外观主题（曜石 / 纯黑 / 浅色）</span></button>
+      <button type="button" class="slash-item" data-scmd="/status"><span class="slash-cmd">/status</span><span class="slash-desc">查看当前模型与容灾额度池</span></button>
+      <button type="button" class="slash-item" data-sfill="/model "><span class="slash-cmd">/model</span><span class="slash-desc">切换模型 (balanced / fast / smart / gemini)</span></button>
+      <button type="button" class="slash-item" data-scmd="/new"><span class="slash-cmd">/new</span><span class="slash-desc">开启全新对话上下文</span></button>
+      <button type="button" class="slash-item" data-scmd="/clean"><span class="slash-cmd">/clean</span><span class="slash-desc">清理 Stayy 临时截图缓存</span></button>
+    </div>
+
+    <!-- Search Pill Shown on "More" Tab -->
+    <div id="moreSearchPill" class="more-search-pill">
+      <span class="more-search-ico">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
+      </span>
+      <input id="moreSearchInput" class="more-search-input" type="search" placeholder="搜索" aria-label="搜索功能与会话" />
+      <button id="moreClearOrVoiceBtn" type="button" class="mic-btn more-voice-btn" title="清空或语音">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+          <line x1="12" y1="19" x2="12" y2="23"></line>
+        </svg>
+      </button>
+    </div>
+
+    <input id="filePicker" type="file" multiple hidden />
+    <div id="composerCard" class="composer-card compact-pill">
+      <div id="ideApproveInline" style="display:none;gap:6px;flex-wrap:wrap;padding-bottom:2px"></div>
+      <div id="attStrip" class="att-strip"></div>
+
+      <div class="input-slot">
+        <textarea id="msgInput" class="input-box" rows="1" placeholder="有问题，随便问" aria-label="有问题，随便问"></textarea>
+        <span id="centerPlaceholder" class="center-ph" aria-hidden="true">有问题，随便问</span>
+      </div>
+
+      <div class="composer-toolbar">
+        <div class="composer-tools-left">
+          <button id="plusBtn" type="button" class="plus-btn" title="添加附件与快捷操作">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+          </button>
+          <button id="composerTargetBtn" type="button" class="composer-pill-btn active-target composer-extra-chip" title="切换发送目标引擎或工作区">
+            <span id="composerTargetLbl">Antigravity</span>
+            <span style="font-size:10px;opacity:0.75">▾</span>
+          </button>
+          <button id="qClipSysBtn" type="button" class="composer-pill-btn composer-extra-chip" hidden title="浏览工作区文件、Git Diff 与电脑剪贴板">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+            <span>工作区</span>
+          </button>
+          <button id="qCheckIdeBtn" type="button" class="composer-pill-btn composer-extra-chip" title="扫描电脑端待确认按钮">
+            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span>确认</span>
+          </button>
+        </div>
+
+        <div class="composer-tools-right">
+          <button id="voiceBtn" type="button" class="mic-btn" title="语音听写">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+            </svg>
+          </button>
+          <button id="stopBtn" type="button" class="stop-inline-btn" title="中断当前生成">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="4" y="4" width="16" height="16" rx="2.5"></rect>
+            </svg>
+          </button>
+          <button id="sendBtn" type="button" class="send-btn empty" title="发送">
+            <svg id="sendIconUp" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="19" x2="12" y2="5"></line>
+              <polyline points="5 12 12 5 19 12"></polyline>
+            </svg>
+            <svg id="sendIconStop" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="display:none">
+              <rect x="4" y="4" width="16" height="16" rx="2.5"></rect>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Minimalist Three-Slot Tab Bar with Spring Glider -->
+  <nav id="tabbar" class="tabbar" aria-label="主导航">
+    <span id="tabGlider" class="tab-glider" aria-hidden="true"></span>
+    <button id="tabHome" type="button" class="tab-item active" aria-current="page" title="对话首页">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.1 3.2 10.3V20.5a1 1 0 0 0 1 1h5.3v-5.8h5v5.8h5.3a1 1 0 0 0 1-1V10.3z"/></svg>
+      <span>对话</span>
+    </button>
+    <button id="tabAssistant" type="button" class="tab-item" title="AI 助手">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9.9 3.2 12 8l4.8 2.1L12 12.2 9.9 17l-2.1-4.8L3 10.1 7.8 8z"/>
+        <path d="M18.5 14.5 19.6 17l2.5 1.1-2.5 1.1-1.1 2.5-1.1-2.5-2.5-1.1 2.5-1.1z"/>
+      </svg>
+      <span>AI 助手</span>
+    </button>
+    <button id="tabMore" type="button" class="tab-item" title="更多空间">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+        <circle cx="7.5" cy="7.5" r="3"/><circle cx="16.5" cy="7.5" r="3"/><circle cx="7.5" cy="16.5" r="3"/><circle cx="16.5" cy="16.5" r="3"/>
+      </svg>
+      <span>更多</span>
+    </button>
+  </nav>
+  </div><!-- /#appStage -->
+
+  <!-- Quick Command Palette (Ctrl+K / Mobile Spotlight) -->
+  <div id="cmdPaletteModal" class="overlay center" style="z-index:78">
+    <div class="sheet cmd-palette-panel">
+      <div class="cmd-palette-search-row">
+        <span class="cmd-palette-search-ico">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        </span>
+        <input id="cmdPaletteInput" class="cmd-palette-input" type="search" placeholder="输入命令、主机、会话或主题..." aria-label="快捷命令搜索" autocomplete="off" />
+        <button id="cmdPaletteCloseBtn" type="button" class="pill-btn cmd-palette-close">Esc</button>
+      </div>
+      <div id="cmdPaletteList" class="cmd-palette-list"></div>
+      <div class="cmd-palette-footer">
+        <span>↑↓ 选择</span>
+        <span>↵ 执行</span>
+        <span>Ctrl+K / Esc 关闭</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Quick Preferences Sheet -->
+  <div id="settingsModal" class="overlay">
+    <div class="sheet" style="max-width:460px">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr">
+        <h3>设置与连接中心</h3>
+        <button id="closeSettingsBtn" type="button" class="pill-btn">完成</button>
+      </div>
+      <div id="settingsStatusCard" class="settings-status-card">
+        正在检测电脑网关连接状态...
+      </div>
+      <div class="settings-quick-grid">
+        <button type="button" id="setOpenModelBtn" class="model-opt settings-quick-card">
+          <span class="settings-quick-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 3.2 12 8l4.8 2.1L12 12.2 9.9 17l-2.1-4.8L3 10.1 7.8 8z"/></svg>
+            <b>切换 AI 模型</b>
+          </span>
+          <span class="settings-quick-sub">Sonnet / Opus / Gemini</span>
+        </button>
+        <button type="button" id="setOpenNewWsBtn" class="model-opt settings-quick-card">
+          <span class="settings-quick-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4.5l2 2.2H19a2 2 0 0 1 2 2v9.8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></svg>
+            <b>新建电脑会话</b>
+          </span>
+          <span class="settings-quick-sub">选目录与引擎开启</span>
+        </button>
+        <button type="button" id="setOpenSysBtn" class="model-opt settings-quick-card">
+          <span class="settings-quick-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
+            <b>电脑与剪贴板</b>
+          </span>
+          <span class="settings-quick-sub">CPU / 端口 / 剪贴板</span>
+        </button>
+        <button type="button" id="setCleanCacheBtn" class="model-opt settings-quick-card">
+          <span class="settings-quick-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m13 11 9-9"/><path d="M9.6 14.4 13 11"/><path d="M4.2 14.8c2.2-1.8 4.8-2.2 7.2-.8l.6.4c1.4 2.4 1 5-.8 7.2-.5.6-1.4.7-2 .2l-5.2-4.2c-.6-.5-.5-1.5.2-2.8z"/></svg>
+            <b>清理过期缓存</b>
+          </span>
+          <span class="settings-quick-sub">释放 Stayy 临时截图</span>
+        </button>
+      </div>
+
+      <!-- Appearance Theme & Reading Density -->
+      <div class="host-section">
+        <div class="host-sec-hdr">
+          <span class="sec-hdr-with-ico">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="M2 12h2"/><path d="M20 12h2"/></svg>
+            <span>外观与阅读体验</span>
+          </span>
+        </div>
+        <div id="themeSegGroup" class="seg-control" role="group" aria-label="外观主题">
+          <button type="button" class="seg-opt" data-theme-opt="obsidian">曜石暗夜</button>
+          <button type="button" class="seg-opt" data-theme-opt="oled">极夜纯黑</button>
+          <button type="button" class="seg-opt" data-theme-opt="light">瓷白浅色</button>
+          <button type="button" class="seg-opt" data-theme-opt="auto">跟随系统</button>
+        </div>
+        <div id="densitySegGroup" class="seg-control seg-control-3" role="group" aria-label="阅读字号" style="margin-top:7px">
+          <button type="button" class="seg-opt" data-density-opt="compact">紧凑 14.5px</button>
+          <button type="button" class="seg-opt" data-density-opt="standard">标准 15.5px</button>
+          <button type="button" class="seg-opt" data-density-opt="relaxed">舒展 16.5px</button>
+        </div>
+      </div>
+
+      <div id="hostSwitcherSection" class="host-section">
+        <div class="host-sec-hdr">
+          <span class="sec-hdr-with-ico">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+            <span>电脑主机列表</span>
+          </span>
+          <button type="button" id="addHostToggleBtn" class="pill-btn" style="padding:4px 10px;font-size:12px">+ 添加主机</button>
+        </div>
+        <div id="hostList" class="host-list"></div>
+        <div id="addHostForm" class="add-host-form">
+          <input id="hostLabelInput" class="token-input host-inp" type="text" placeholder="主机备注名（可选，自动从主机名读取）" />
+          <input id="hostTailscaleInput" class="token-input host-inp" type="url" placeholder="Tailscale HTTPS 地址（例 https://pc.tail.ts.net）" />
+          <input id="hostNamedInput" class="token-input host-inp" type="url" placeholder="固定域名 / 直连地址（例 https://stayy.example.com）" />
+          <input id="hostTokenInput" class="token-input host-inp" type="password" placeholder="该主机的 WEB_ACCESS_TOKEN（零凭据验证后保存）" />
+          <div id="hostProbeResult" class="host-probe-result" style="display:none"></div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button type="button" id="hostProbeBtn" class="pill-btn" style="flex:1">零凭据探测</button>
+            <button type="button" id="hostSaveBtn" class="primary-btn" style="flex:1;padding:8px 12px;font-size:13px">保存并切换连接</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="host-section">
+        <div class="host-sec-hdr">
+          <span class="sec-hdr-with-ico">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+            <span>语音隐私与播报控制</span>
+          </span>
+        </div>
+        <div id="voicePrivacyRow" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span id="voiceConsentStatusLbl" style="font-size:12px;color:var(--text-sec)">云端语音识别：未授权（未获同意前禁止外传录音）</span>
+          <div style="display:flex;gap:6px">
+            <button type="button" id="voiceConsentActionBtn" class="pill-btn" style="padding:4px 10px;font-size:12px">授权设置</button>
+            <button type="button" id="ttsToggleBtn" class="pill-btn" style="padding:4px 10px;font-size:12px">播报：关</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" id="setResetTokenBtn" class="pill-btn settings-danger-btn">重新输入或更换访问密钥 (WEB_ACCESS_TOKEN)</button>
+    </div>
+  </div>
+
+  <!-- Auth Token Modal -->
+  <div id="authModal" class="overlay center" style="z-index:80">
+    <div class="sheet" style="max-width:380px">
+      <div class="sheet-hdr"><h3>连接 Stayy</h3></div>
+      <p id="authModalDesc" style="font-size:13.5px; color:var(--text-sec); margin:0 0 14px; line-height:1.55">
+        请在电脑端打开「Stayy」直接扫描右侧一次性配对二维码进入，或在此输入访问密钥：
+      </p>
+      <div id="pairConfirmBox" style="display:none;margin-bottom:12px">
+        <div class="auth-pair-note">
+          将把当前浏览器配对至电脑端网关（<span id="pairConfirmOrigin"></span>）。<br/>若非本人主动扫码，请取消并勿授权。
+        </div>
+        <button id="pairConfirmBtn" type="button" class="primary-btn" style="margin-bottom:8px">确认配对此设备</button>
+        <button id="pairCancelBtn" type="button" class="pill-btn" style="width:100%;padding:9px">改用访问密钥登录</button>
+      </div>
+      <input id="tokenInput" class="token-input" style="margin-bottom:12px" type="password" placeholder="粘贴 WEB_ACCESS_TOKEN" />
+      <button id="saveTokenBtn" class="primary-btn">继续</button>
+    </div>
+  </div>
+
+  <!-- New PC Agent Chat & Workspace Sheet -->
+  <div id="wsPickerModal" class="overlay">
+    <div class="sheet" style="max-width:500px">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr">
+        <h3>新建 AI Agent 会话</h3>
+        <button id="closeWsPickerBtn" class="pill-btn">关闭</button>
+      </div>
+      <div id="wsPickerTargetTabs" class="drawer-tabs" style="margin-bottom:12px;flex-wrap:wrap;gap:6px">
+        <button type="button" class="drawer-tab new-target-tab active" data-t="ide">Antigravity 电脑窗口</button>
+        <button type="button" class="drawer-tab new-target-tab" data-t="codex">Codex 电脑会话</button>
+        <button type="button" class="drawer-tab new-target-tab" data-t="cli">远程后台</button>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">选择工作目录（点击项目直接新建）：</div>
+      <div id="wsChips" style="display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px"></div>
+      <div style="display:flex;gap:8px">
+        <input id="customWsInput" class="token-input" placeholder="可选：自定义目录路径（留空用当前目录）" />
+        <button id="confirmNewChatBtn" class="pill-btn is-primary" style="flex-shrink:0">立即新建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Model Selector Bottom Sheet -->
+  <div id="modelModal" class="overlay">
+    <div class="sheet" style="max-width:460px">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr">
+        <h3>选择模型</h3>
+        <button id="closeModelBtn" class="pill-btn">完成</button>
+      </div>
+      <button class="model-opt" data-m="balanced"><b>Claude Sonnet 5.5 · 均衡（默认）</b><br/><span style="font-size:12.5px;color:var(--text-muted)">日常开发、代码审阅与电脑操控最佳平衡</span></button>
+      <button class="model-opt" data-m="fast"><b>Claude Sonnet 5.5 · 极速</b><br/><span style="font-size:12.5px;color:var(--text-muted)">低延迟快速响应，适合轻量问答与快捷指令</span></button>
+      <button class="model-opt" data-m="smart"><b>Claude Opus 5.5 · 深度推理</b><br/><span style="font-size:12.5px;color:var(--text-muted)">适合复杂架构重构与疑难 Bug 诊断</span></button>
+      <button class="model-opt" data-m="gemini"><b>Gemini 4 Neon · 独立额度池</b><br/><span style="font-size:12.5px;color:var(--text-muted)">多模态与超长上下文支持，额度满自动无缝切换</span></button>
+    </div>
+  </div>
+
+  <!-- Precision Live Desktop Remote Control Sheet -->
+  <div id="deskModal" class="overlay">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr desk-sheet-hdr">
+        <div class="desk-hdr-title-col">
+          <h3>电脑实时操控</h3>
+          <span id="deskLatencyBadge" class="desk-latency-badge" style="display:none"></span>
+        </div>
+        <div class="desk-hdr-actions">
+          <button id="toggleTouchBtn" type="button" class="pill-btn" style="display:none">触控点按</button>
+          <button id="toggleImmersiveBtn" type="button" class="pill-btn">全屏</button>
+          <button id="toggleLiveBtn" type="button" class="pill-btn">实时跟随</button>
+          <button id="refreshDeskBtn" type="button" class="pill-btn">刷新</button>
+          <button id="closeDeskBtn" type="button" class="pill-btn">关闭</button>
+        </div>
+      </div>
+
+      <!-- 3-Mode Precision Selector: Optical Loupe Touch | Virtual Trackpad | Safe View/Zoom -->
+      <div class="desk-mode-bar" role="tablist" aria-label="操控模式">
+        <button type="button" class="desk-mode-seg active" data-dmode="loupe" id="deskModeLoupe">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>放大直触</span>
+        </button>
+        <button type="button" class="desk-mode-seg" data-dmode="trackpad" id="deskModeTrackpad">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="3" y1="14" x2="21" y2="14"/><line x1="12" y1="14" x2="12" y2="20"/></svg>
+          <span>虚拟触控板</span>
+        </button>
+        <button type="button" class="desk-mode-seg" data-dmode="view" id="deskModeView">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>缩放预览</span>
+        </button>
+      </div>
+
+      <div id="deskMonitorBar" class="desk-monitor-bar" style="display:none" role="tablist" aria-label="切换显示器"></div>
+      <div id="deskWindowsBar" class="desk-monitor-bar desk-windows-bar" style="display:none" role="tablist" aria-label="切换电脑窗口"></div>
+
+      <div id="deskApproveBar" style="display:none;gap:6px;flex-wrap:wrap;margin-bottom:8px;flex-shrink:0"></div>
+
+      <div id="screenWrap" class="screen-wrap touch-active" data-no-drawer-pan="1">
+        <div id="deskCanvasStage" class="desk-canvas-stage">
+          <img id="deskImg" class="screen-frame" alt="正在获取电脑画面..." draggable="false" />
+        </div>
+
+        <!-- Live High-DPI Optical Magnifier Loupe -->
+        <div id="deskLoupe" class="desk-loupe" aria-hidden="true">
+          <canvas id="deskLoupeCanvas" width="272" height="272"></canvas>
+          <div id="deskLoupeBadge" class="desk-loupe-badge">瞄准中</div>
+        </div>
+
+        <!-- Precision Crosshair Reticle & Virtual Trackpad Cursor -->
+        <div id="deskReticle" class="desk-reticle" aria-hidden="true"></div>
+        <div id="deskVCursor" class="desk-vcursor" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M3.2 2.4L19.6 10.6L11.8 12.9L8.9 20.6L3.2 2.4Z" fill="#ffffff" stroke="#09090b" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <div class="desk-zoom-hud">
+          <button type="button" id="deskZoom1xBtn" class="desk-zoom-chip active">1×</button>
+          <button type="button" id="deskZoom2xBtn" class="desk-zoom-chip">2.5×</button>
+        </div>
+      </div>
+
+      <!-- Click Button Type + Direct Text Input Toggle + Window Approval Scan -->
+      <div class="desk-click-bar" data-no-drawer-pan="1">
+        <button type="button" class="pill-btn desk-cact active-act" data-cact="click">左键单击</button>
+        <button type="button" class="pill-btn desk-cact" data-cact="right_click">右键菜单</button>
+        <button type="button" class="pill-btn desk-cact" data-cact="double_click">双击打开</button>
+        <button type="button" class="pill-btn desk-cact" data-cact="move">仅移动悬停</button>
+        <button type="button" class="pill-btn" id="deskToggleTypeBtn">文字直输</button>
+        <button type="button" class="pill-btn" id="deskWindowsBtn">切换窗口</button>
+        <button type="button" class="pill-btn is-primary" id="deskAttachAiBtn">截屏发给 AI</button>
+        <button type="button" class="pill-btn" id="deskDetectBtn">扫描确认框</button>
+      </div>
+
+      <!-- Direct Mobile-to-PC Unicode Text Input Strip -->
+      <div id="deskTypeBar" class="desk-type-bar">
+        <input id="deskTypeInput" class="token-input" style="padding:8px 11px;font-size:16px" type="text" placeholder="输入文字直敲到当前桌面焦点窗口（发送前请确认焦点窗口）..." />
+        <button type="button" id="deskSendTextBtn" class="pill-btn" style="flex-shrink:0">输入</button>
+        <button type="button" id="deskSendTextEnterBtn" class="pill-btn is-primary" style="flex-shrink:0">输入+↵</button>
+      </div>
+
+      <div class="desk-key-bar" data-no-drawer-pan="1">
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="enter">↵ Enter</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="esc">Esc</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="backspace">⌫ 退格</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="tab">Tab</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="space">Space</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+c">Ctrl+C</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+v">Ctrl+V</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+z">Ctrl+Z</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="alt+tab">Alt+Tab</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="win+d">Win+D</button>
+        <button type="button" class="pill-btn desk-sbtn" data-dact="scroll_up">滚轮 ↑</button>
+        <button type="button" class="pill-btn desk-sbtn" data-dact="scroll_down">滚轮 ↓</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="up">↑</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="down">↓</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="left">←</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="right">→</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="home">Home</button>
+        <button type="button" class="pill-btn desk-kbtn" data-dkey="end">End</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+shift+p">Ctrl+Shift+P</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+s">Ctrl+S</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+w">Ctrl+W</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+f">Ctrl+F</button>
+        <button type="button" class="pill-btn desk-hkbtn" data-dhk="ctrl+`">Ctrl+`</button>
+      </div>
+      <div id="deskTs" class="desk-status-hint">按住画面弹出放大镜微调准星，松手精准点击（拖出边界取消）</div>
+    </div>
+  </div>
+
+  <!-- Workspace File Explorer, Git Diff & PC System/Clipboard Sheet -->
+  <div id="wsModal" class="overlay">
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr">
+        <h3 id="wsModalTitle">工作区与电脑中枢</h3>
+        <div style="display:flex; gap:7px">
+          <button id="refreshWsBtn" class="pill-btn">刷新</button>
+          <button id="closeWsBtn" class="pill-btn">关闭</button>
+        </div>
+      </div>
+
+      <div class="ws-tabs-bar">
+        <div class="ws-tabs-row">
+          <button id="wsTabGit" class="pill-btn is-active">Git 变更 (<span id="gitCntBadge">0</span>)</button>
+          <button id="wsTabFiles" class="pill-btn">目录文件</button>
+          <button id="wsTabTasks" class="pill-btn">任务 (<span id="taskRunBadge">0</span>)</button>
+          <button id="wsTabTerm" class="pill-btn">_&gt; 终端</button>
+          <button id="wsTabSys" class="pill-btn">电脑与剪贴板</button>
+        </div>
+        <span id="gitBranchLbl" class="git-branch-lbl"></span>
+      </div>
+
+      <div id="wsBody" class="insp-body"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Image Lightbox -->
+  <div id="lightbox" class="overlay center" style="background:rgba(0,0,0,0.92);z-index:82">
+    <img id="lightboxImg" style="max-width:98vw; max-height:94dvh; border-radius:8px; object-fit:contain" />
+  </div>
+
+  <!-- ChatGPT Canvas Sandboxed Preview Sheet (Null-Origin + Strict CSP) -->
+  <div id="canvasModal" class="overlay" style="z-index:68">
+    <div class="sheet" style="max-width:740px">
+      <div class="sheet-handle"></div>
+      <div class="sheet-hdr">
+        <h3 id="canvasTitle">Canvas 实时预览</h3>
+        <div style="display:flex;gap:6px">
+          <button type="button" id="canvasTabPrev" class="pill-btn is-active">预览</button>
+          <button type="button" id="canvasTabSrc" class="pill-btn">源码</button>
+          <button type="button" id="closeCanvasBtn" class="pill-btn">关闭</button>
+        </div>
+      </div>
+      <iframe id="canvasFrame" class="canvas-frame" sandbox="" referrerpolicy="no-referrer"></iframe>
+      <div id="canvasSrcView" class="diff-viewer" style="display:none;max-height:68dvh;overflow:auto"></div>
+    </div>
+  </div>
+
+  <!-- Voice Cloud STT Explicit Privacy Consent Modal (R-005) -->
+  <div id="voiceConsentModal" class="overlay center" style="z-index:85">
+    <div class="sheet" style="max-width:420px">
+      <div class="sheet-hdr">
+        <h3>语音输入隐私授权</h3>
+        <button id="voiceConsentCloseBtn" type="button" class="pill-btn">取消</button>
+      </div>
+      <p style="font-size:13px;color:var(--text-sec);line-height:1.55;margin:0 0 10px">
+        在未获得您的明确授权前，Stayy <b>不会向任何云端语音服务发送录音数据</b>。若当前浏览器不支持纯本机离线识别，点击语音输入需经由浏览器/云端语音转写服务，请确认您本人同意：
+      </p>
+      <label class="voice-consent-label">
+        <input id="voiceConsentAgreeCheck" type="checkbox" style="margin-top:3px;flex-shrink:0" />
+        <span>我已了解并同意仅在我主动点击语音按钮时发送本次录音用于转写，并可随时在设置中撤回授权。</span>
+      </label>
+      <div style="display:flex;gap:8px">
+        <button id="voiceConsentCancelBtn" type="button" class="pill-btn" style="flex:1;padding:10px">仅保留本机</button>
+        <button id="voiceConsentConfirmBtn" type="button" class="primary-btn" style="flex:1;padding:10px" disabled>同意并启用</button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>
